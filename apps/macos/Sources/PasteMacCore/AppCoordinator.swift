@@ -7,9 +7,17 @@ public final class AppCoordinator {
     public let engine: PasteEngine
     public let icons: AppIconCache
     public let executor: PasteExecutor
+    public let panelViewModel: PanelViewModel
+    public private(set) var panel: PastePanelController?
     private let monitor: ClipboardMonitor
+    private let eventForwarder: EngineEventForwarder
     public var onShowPanel: () -> Void = {}
     public var onShowSettings: () -> Void = {}
+    public var onOpenSettings: () -> Void {
+        get { onShowSettings }
+        set { onShowSettings = newValue }
+    }
+    public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onPauseChanged: (Bool) -> Void = { _ in }
     public private(set) lazy var hotkeys = GlobalHotkeyManager { [weak self] in self?.onShowPanel() }
     private var status: StatusBarController?
@@ -18,11 +26,25 @@ public final class AppCoordinator {
 
     public init(dataDirectory: URL, eventListener: (any EngineEventListener)? = nil,
                 board: NSPasteboard = .general) throws {
+        let forwarder = EngineEventForwarder(passthrough: eventListener)
+        eventForwarder = forwarder
         engine = try PasteEngine.open(dataDir: dataDirectory.path, deviceId: DataDirectory.deviceID(in: dataDirectory),
-                                      eventListener: eventListener)
+                                      eventListener: forwarder)
         icons = AppIconCache(dataDirectory: dataDirectory)
         monitor = ClipboardMonitor(board: board, engine: engine, icons: icons)
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
+        let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
+        let pasteExecutor = executor
+        panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) { id, plainText, dismiss in
+            try await pasteExecutor.paste(id: id, asPlainText: plainText, dismiss: dismiss)
+        }
+        forwarder.attach(panelViewModel)
+        onShowPanel = { [weak self] in self?.togglePanel() }
+        panelViewModel.onResumeCapture = { [weak self] in self?.setPaused(until: nil) }
+        panelViewModel.onRequestPreview = { [weak self] card in self?.onRequestPreview(card) }
+        monitor.onItemCaptured = { [weak panelViewModel] _, bundleID in
+            panelViewModel?.notifyAppIconCached(bundleID: bundleID)
+        }
     }
 
     public func start() throws {
@@ -31,6 +53,7 @@ public final class AppCoordinator {
         let paused = try engine.isCapturePaused()
         NSApp.setActivationPolicy(.accessory)
         status = StatusBarController(coordinator: self)
+        panel = PastePanelController(viewModel: panelViewModel)
         reflectPause(paused)
         do { try hotkeys.register(settings.shortcut) }
         catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
@@ -48,6 +71,13 @@ public final class AppCoordinator {
         }
     }
 
+    public func togglePanel() {
+        if panel == nil {
+            panel = PastePanelController(viewModel: panelViewModel)
+        }
+        panel?.toggle()
+    }
+
     func clearHistory() {
         do { try engine.clearHistory() }
         catch { NSApp.presentError(error) }
@@ -63,6 +93,7 @@ public final class AppCoordinator {
 
     private func reflectPause(_ paused: Bool) {
         status?.update(paused: paused)
+        panelViewModel.setPaused(paused)
         onPauseChanged(paused)
         pauseExpiry?.cancel()
         guard paused else { return }
@@ -81,6 +112,8 @@ public final class AppCoordinator {
         hotkeys.stop()
         maintenance?.cancel()
         pauseExpiry?.cancel()
+        panel?.hide(animated: false)
+        panel = nil
         status?.remove()
         status = nil
     }

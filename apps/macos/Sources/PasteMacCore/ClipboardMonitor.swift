@@ -14,6 +14,7 @@ public final class ClipboardMonitor {
     private let icons: AppIconCache
     private let source: @MainActor () -> SourceApplication
     private let feedback: @MainActor () -> Void
+    var onItemCaptured: (@MainActor (_ card: CardSummary, _ sourceAppID: String) -> Void)?
     private var lastChange: Int
     private var polling: Task<Void, Never>?
 
@@ -58,7 +59,17 @@ public final class ClipboardMonitor {
         if try engine.getSettings().soundEnabled { feedback() }
         do { try icons.cache(app) }
         catch { Logger.paste.error("Could not cache application icon: \(error.localizedDescription)") }
+        notifyCaptured(result, sourceAppID: app.id)
         return result
+    }
+
+    private func notifyCaptured(_ result: IngestResult, sourceAppID: String) {
+        switch result {
+        case let .inserted(card), let .bumped(card):
+            onItemCaptured?(card, sourceAppID)
+        case .ignored:
+            break
+        }
     }
 
     @concurrent

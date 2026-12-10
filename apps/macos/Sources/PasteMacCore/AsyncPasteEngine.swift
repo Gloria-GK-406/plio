@@ -1,0 +1,63 @@
+import Foundation
+import PasteCoreBridge
+
+public protocol PanelDataSource: Sendable {
+    func queryCards(filter: QueryFilter) async throws -> CardPage
+    func listSourceApps() async throws -> [SourceAppSummary]
+    func deleteItem(id: String) async throws
+    func loadItemDetail(id: String) async throws -> ItemDetail
+    func isCapturePaused() async throws -> Bool
+    func getSettings() async throws -> Settings
+    func blobURL(for hash: String) -> URL?
+}
+
+/// Offloads every synchronous Rust FFI call off `@MainActor` via `@concurrent` so
+/// background ingest locks (e.g. large 5K image encoding) never stall panel presentation or typing.
+public struct PasteEngineBackend: PanelDataSource {
+    private let engine: PasteEngine
+    private let blobsDirectory: URL
+
+    public init(engine: PasteEngine, dataDirectory: URL) {
+        self.engine = engine
+        blobsDirectory = dataDirectory.appendingPathComponent("blobs", isDirectory: true)
+    }
+
+    @concurrent
+    public func queryCards(filter: QueryFilter) async throws -> CardPage {
+        try engine.queryCards(filter: filter)
+    }
+
+    @concurrent
+    public func listSourceApps() async throws -> [SourceAppSummary] {
+        try engine.listSourceApps()
+    }
+
+    @concurrent
+    public func deleteItem(id: String) async throws {
+        try engine.deleteItem(id: id)
+    }
+
+    @concurrent
+    public func loadItemDetail(id: String) async throws -> ItemDetail {
+        try engine.loadItemDetail(id: id)
+    }
+
+    @concurrent
+    public func isCapturePaused() async throws -> Bool {
+        try engine.isCapturePaused()
+    }
+
+    @concurrent
+    public func getSettings() async throws -> Settings {
+        try engine.getSettings()
+    }
+
+    public func blobURL(for hash: String) -> URL? {
+        guard hash.count == 64,
+              hash.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+            return nil
+        }
+        let shard = String(hash.prefix(2))
+        return blobsDirectory.appendingPathComponent(shard, isDirectory: true).appendingPathComponent(hash)
+    }
+}

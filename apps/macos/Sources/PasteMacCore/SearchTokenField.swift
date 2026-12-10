@@ -1,0 +1,244 @@
+import AppKit
+import SwiftUI
+
+/// Owns the persistent `NSTextField` mounted inside the panel so the very first printable
+/// keystroke in browsing mode can synchronously enable, focus, and forward the raw
+/// `NSEvent` through `NSTextInputContext` (preserving Chinese IME pinyin composition).
+@MainActor
+final class SearchFieldBridge {
+    let field: FocusableSearchTextField
+
+    init() {
+        field = FocusableSearchTextField(string: "")
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 13, weight: .regular)
+        field.textColor = .labelColor
+        field.lineBreakMode = .byTruncatingHead
+        field.usesSingleLineMode = true
+        field.isSearchInteractive = false
+        field.applyInteractiveState()
+    }
+
+    @discardableResult
+    func focus(in window: NSWindow) -> NSTextView? {
+        field.isSearchInteractive = true
+        field.wantsFocus = true
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard field.window === window,
+              window.makeFirstResponder(field),
+              let editor = field.currentEditor() as? NSTextView else {
+            return nil
+        }
+        let end = (field.stringValue as NSString).length
+        editor.selectedRange = NSRange(location: end, length: 0)
+        return editor
+    }
+
+    @discardableResult
+    func focusAndForward(event: NSEvent, in window: NSWindow) -> Bool {
+        field.stringValue = ""
+        guard let editor = focus(in: window) else { return false }
+        if let context = editor.inputContext, context.handleEvent(event) {
+            return true
+        }
+        editor.keyDown(with: event)
+        return true
+    }
+
+    func resignFocus(in window: NSWindow) {
+        field.wantsFocus = false
+        field.isSearchInteractive = false
+        let editor = field.currentEditor()
+        if window.firstResponder === field || (editor != nil && window.firstResponder === editor) {
+            window.makeFirstResponder(nil)
+        }
+    }
+}
+
+@MainActor
+final class FocusableSearchTextField: NSTextField {
+    var isSearchInteractive = false {
+        didSet {
+            guard isSearchInteractive != oldValue else { return }
+            applyInteractiveState()
+        }
+    }
+    var wantsFocus = false
+
+    override var acceptsFirstResponder: Bool {
+        isSearchInteractive && super.acceptsFirstResponder
+    }
+
+    override var canBecomeKeyView: Bool {
+        isSearchInteractive && super.canBecomeKeyView
+    }
+
+    func applyInteractiveState() {
+        isEditable = isSearchInteractive
+        isSelectable = isSearchInteractive
+        refusesFirstResponder = !isSearchInteractive
+        if !isSearchInteractive {
+            wantsFocus = false
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard wantsFocus, isSearchInteractive, window != nil else { return }
+        Task { @MainActor [weak self] in
+            self?.syncFocusIfNeeded()
+        }
+    }
+
+    func syncFocusIfNeeded() {
+        guard let window else { return }
+        let currentlyFocused = isCurrentlyFocused(in: window)
+        let shouldFocus = wantsFocus && isSearchInteractive
+        if shouldFocus, !currentlyFocused {
+            focusAndMoveCaretToEnd(in: window)
+        } else if !shouldFocus, currentlyFocused {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    private func isCurrentlyFocused(in window: NSWindow) -> Bool {
+        if window.firstResponder === self { return true }
+        guard let editor = currentEditor() else { return false }
+        return window.firstResponder === editor
+    }
+
+    private func focusAndMoveCaretToEnd(in window: NSWindow) {
+        window.makeFirstResponder(self)
+        guard let activeEditor = currentEditor() else { return }
+        let end = (stringValue as NSString).length
+        activeEditor.selectedRange = NSRange(location: end, length: 0)
+    }
+}
+
+/// AppKit `NSTextField` bridge with explicit Chinese IME (`hasMarkedText()`) protection.
+/// While IME composition is active, `Enter`, `Tab`, `Esc`, arrow keys, and `Backspace`
+/// are left to AppKit's input manager so candidate selection never triggers paste or token actions.
+struct SearchTokenField: NSViewRepresentable {
+    let bridge: SearchFieldBridge
+    let text: String
+    let isFocused: Bool
+    let hasHighlightedSuggestion: Bool
+    let placeholder: String
+    let onTextChange: (String) -> Void
+    let onMoveSuggestion: (Int) -> Void
+    let onMoveSelection: (Int) -> Void
+    let onCommitSuggestion: (Bool) -> Void
+    let onConfirmPrimary: (_ plainText: Bool, _ hasMarkedText: Bool) -> Void
+    let onBackspaceWhenEmpty: (Bool) -> Void
+    let onEscape: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> FocusableSearchTextField {
+        let field = bridge.field
+        field.placeholderString = placeholder
+        field.delegate = context.coordinator
+        field.isSearchInteractive = isFocused
+        field.wantsFocus = isFocused
+        return field
+    }
+
+    func updateNSView(_ nsView: FocusableSearchTextField, context: Context) {
+        context.coordinator.parent = self
+        nsView.delegate = context.coordinator
+        nsView.placeholderString = placeholder
+        nsView.isSearchInteractive = isFocused
+        nsView.wantsFocus = isFocused
+
+        let editor = nsView.currentEditor() as? NSTextView
+        let isComposing = editor?.hasMarkedText() == true
+        if !isComposing, nsView.stringValue != text {
+            nsView.stringValue = text
+            if let editor, isFocused {
+                let end = (text as NSString).length
+                editor.selectedRange = NSRange(location: end, length: 0)
+            }
+        }
+        nsView.syncFocusIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: FocusableSearchTextField, coordinator: Coordinator) {
+        if nsView.delegate === coordinator {
+            nsView.delegate = nil
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: SearchTokenField
+
+        init(parent: SearchTokenField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
+                return
+            }
+            parent.onTextChange(field.stringValue)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            if handleEditingCommand(commandSelector, isEmpty: textView.string.isEmpty) {
+                return true
+            }
+            return handleNavigationCommand(commandSelector)
+        }
+
+        private var hasTextNavigationModifier: Bool {
+            guard let flags = NSApp.currentEvent?.modifierFlags else { return false }
+            return !flags.intersection([.shift, .option, .command, .control]).isEmpty
+        }
+
+        private func handleEditingCommand(_ selector: Selector, isEmpty: Bool) -> Bool {
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)):
+                let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                parent.onConfirmPrimary(shift, false)
+                return true
+            case #selector(NSResponder.insertTab(_:)):
+                parent.onCommitSuggestion(false)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                parent.onEscape(false)
+                return true
+            case #selector(NSResponder.deleteBackward(_:)) where isEmpty:
+                parent.onBackspaceWhenEmpty(false)
+                return true
+            default:
+                return false
+            }
+        }
+
+        private func handleNavigationCommand(_ selector: Selector) -> Bool {
+            let canSwitchCards = !parent.hasHighlightedSuggestion && !hasTextNavigationModifier
+            switch selector {
+            case #selector(NSResponder.moveDown(_:)):
+                parent.onMoveSuggestion(1)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                parent.onMoveSuggestion(-1)
+                return true
+            case #selector(NSResponder.moveLeft(_:)) where canSwitchCards:
+                parent.onMoveSelection(-1)
+                return true
+            case #selector(NSResponder.moveRight(_:)) where canSwitchCards:
+                parent.onMoveSelection(1)
+                return true
+            default:
+                return false
+            }
+        }
+    }
+}

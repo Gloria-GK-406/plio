@@ -1,0 +1,462 @@
+import AppKit
+import Observation
+import OSLog
+import PasteCoreBridge
+
+public struct HUDNotice: Equatable, Sendable {
+    public let message: String
+    public let actionTitle: String?
+    public let actionURL: URL?
+
+    public init(message: String, actionTitle: String? = nil, actionURL: URL? = nil) {
+        self.message = message
+        self.actionTitle = actionTitle
+        self.actionURL = actionURL
+    }
+
+    public static let accessibilitySettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    )!
+
+    public static let accessibilityFallback = HUDNotice(
+        message: "已复制，按 ⌘V 粘贴",
+        actionTitle: "开启自动粘贴",
+        actionURL: accessibilitySettingsURL
+    )
+
+    public static let missingFiles = HUDNotice(message: "文件已失效，无法粘贴")
+    public static let noPlainText = HUDNotice(message: "当前项目不支持纯文本粘贴")
+}
+
+public enum PanelEmptyState: Equatable, Sendable {
+    case none
+    case noHistory
+    case noSearchResults
+}
+
+public struct ScrollTarget: Equatable, Sendable {
+    public let cardID: String
+    public let nonce: UInt64
+}
+
+@MainActor
+@Observable
+public final class PanelViewModel: EngineEventReceiver {
+    public typealias PasteHandler = @MainActor (_ id: String, _ plainText: Bool, _ dismiss: @escaping () -> Void) async throws -> PasteOutcome
+
+    public let dataSource: any PanelDataSource
+    public let appIcons: AppIconCache
+    public let imageCache: ImageMemoryCache
+
+    public private(set) var focusState: PanelFocusState = .hidden
+    public private(set) var cards: [CardSummary] = []
+    public private(set) var sourceApps: [SourceAppSummary] = []
+    public private(set) var nextCursor: CardCursor?
+    public private(set) var isPaused: Bool = false
+    public private(set) var shortcutDisplay: String = "⇧⌘V"
+    public private(set) var hasLoadedOnce: Bool = false
+    public private(set) var scrollTarget: ScrollTarget?
+    public private(set) var iconRevision: UInt64 = 0
+    public private(set) var lastHUDNotice: HUDNotice?
+    public private(set) var lastQueryError: String?
+
+    public var onDismissPanel: () -> Void = {}
+    public var onShowHUD: (HUDNotice) -> Void = { _ in }
+    public var onRequestPreview: (CardSummary) -> Void = { _ in }
+    public var onClosePreview: () -> Void = {}
+    public var onResumeCapture: () -> Void = {}
+    public var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    public var onRevealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+
+    private struct PaginationToken: Sendable {
+        let sequence: UInt64
+        let filterVersion: UInt64
+        let cursor: CardCursor
+    }
+
+    private let pasteHandler: PasteHandler
+    private var sessionGeneration: UInt64 = 0
+    private var currentFilterVersion: UInt64 = 0
+    private var loadedFilterVersion: UInt64 = 0
+    private var reloadSequence: UInt64 = 0
+    private var loadedReloadSequence: UInt64 = 0
+    private var pendingResetToFirst: Bool = false
+    private var userOverrodeSelectionInCurrentGeneration: Bool = false
+    private var sourceAppsGeneration: UInt64 = 0
+    private var scrollNonce: UInt64 = 0
+    private var queryTask: Task<Void, Never>?
+    private var loadMoreTask: Task<Void, Never>?
+    private var sourceAppsTask: Task<Void, Never>?
+    private var metadataTask: Task<Void, Never>?
+
+    public init(
+        dataSource: any PanelDataSource,
+        appIcons: AppIconCache,
+        imageCache: ImageMemoryCache = ImageMemoryCache(),
+        pasteHandler: @escaping PasteHandler
+    ) {
+        self.dataSource = dataSource
+        self.appIcons = appIcons
+        self.imageCache = imageCache
+        self.pasteHandler = pasteHandler
+    }
+
+    public var isCurrentPageReady: Bool {
+        loadedFilterVersion == currentFilterVersion
+    }
+
+    public var currentQueryFilter: QueryFilter {
+        focusState.searchState?.queryFilter() ?? QueryFilter(limit: 40)
+    }
+
+    public var currentSuggestions: [SearchSuggestion] {
+        guard case let .searching(search) = focusState else { return [] }
+        return SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
+    }
+
+    public var emptyState: PanelEmptyState {
+        guard hasLoadedOnce, isCurrentPageReady, cards.isEmpty else { return .none }
+        if focusState.searchState?.hasActiveFilters == true {
+            return .noSearchResults
+        }
+        return .noHistory
+    }
+
+    public func openPanel() {
+        sessionGeneration &+= 1
+        dispatch(.open(firstCardID: nil))
+        refreshSourceApps()
+        refreshMetadata()
+    }
+
+    public func closePanel() {
+        sessionGeneration &+= 1
+        queryTask?.cancel()
+        loadMoreTask?.cancel()
+        pendingResetToFirst = false
+        userOverrodeSelectionInCurrentGeneration = false
+        focusState = .hidden
+    }
+
+    public func setPaused(_ paused: Bool) {
+        isPaused = paused
+    }
+
+    public func resumeCapture() {
+        onResumeCapture()
+    }
+
+    public func notifyAppIconCached(bundleID: String) {
+        imageCache.invalidateAppIcon(bundleID: bundleID)
+        iconRevision &+= 1
+    }
+
+    public func dispatch(_ input: PanelInput) {
+        trackManualSelectionOverride(for: input)
+        let effects = PanelFocusMachine.reduce(
+            state: &focusState,
+            input: input,
+            cards: cardsForInput(input),
+            sourceApps: sourceApps
+        )
+        for effect in effects {
+            perform(effect)
+        }
+    }
+
+    private func trackManualSelectionOverride(for input: PanelInput) {
+        switch input {
+        case .selectCard, .moveSelection:
+            if !cards.isEmpty {
+                userOverrodeSelectionInCurrentGeneration = true
+            }
+        default:
+            break
+        }
+    }
+
+    private func cardsForInput(_ input: PanelInput) -> [CardSummary] {
+        switch input {
+        case .reconcileCards, .moveSelection:
+            return cards
+        case .open:
+            return []
+        default:
+            return isCurrentPageReady ? cards : []
+        }
+    }
+
+    public func reloadCards(reason: CardReloadReason = .preserveSelection) {
+        reloadSequence &+= 1
+        if reason == .resetToFirst {
+            currentFilterVersion &+= 1
+            nextCursor = nil
+            pendingResetToFirst = true
+            userOverrodeSelectionInCurrentGeneration = false
+        }
+        let sequence = reloadSequence
+        let targetFilterVersion = currentFilterVersion
+        let filter = currentQueryFilter
+        queryTask?.cancel()
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
+        queryTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let page = try await self.dataSource.queryCards(filter: filter)
+                self.applyLoadedPage(page, sequence: sequence, filterVersion: targetFilterVersion)
+            } catch {
+                guard !Task.isCancelled, self.reloadSequence == sequence else { return }
+                if self.isCurrentPageReady { self.loadedReloadSequence = sequence }
+                self.lastQueryError = error.localizedDescription
+                Logger.paste.error("Card query failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyLoadedPage(_ page: CardPage, sequence: UInt64, filterVersion: UInt64) {
+        guard !Task.isCancelled, reloadSequence == sequence else { return }
+        lastQueryError = nil
+        loadedReloadSequence = sequence
+        loadedFilterVersion = filterVersion
+        cards = page.items
+        nextCursor = page.nextCursor
+        hasLoadedOnce = true
+        let shouldReset = pendingResetToFirst && !userOverrodeSelectionInCurrentGeneration
+        pendingResetToFirst = false
+        dispatch(.reconcileCards(resetToFirst: shouldReset))
+    }
+
+    public func loadMoreIfNeeded(nearCardID id: String) {
+        guard let cursor = nextCursor, shouldLoadMore(nearCardID: id) else { return }
+        let token = PaginationToken(
+            sequence: loadedReloadSequence,
+            filterVersion: currentFilterVersion,
+            cursor: cursor
+        )
+        let filter = focusState.searchState?.queryFilter(cursor: cursor) ?? QueryFilter(cursor: cursor, limit: 40)
+        loadMoreTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.reloadSequence == token.sequence { self.loadMoreTask = nil } }
+            do {
+                let page = try await self.dataSource.queryCards(filter: filter)
+                self.appendNextPage(page, token: token)
+            } catch {
+                guard !Task.isCancelled else { return }
+                Logger.paste.error("Pagination query failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func shouldLoadMore(nearCardID id: String) -> Bool {
+        guard isCurrentPageReady,
+              loadedReloadSequence == reloadSequence,
+              loadMoreTask == nil,
+              let index = cards.firstIndex(where: { $0.id == id }) else { return false }
+        return index >= max(0, cards.count - 6)
+    }
+
+    private func appendNextPage(_ page: CardPage, token: PaginationToken) {
+        guard !Task.isCancelled,
+              loadedReloadSequence == token.sequence,
+              reloadSequence == token.sequence,
+              currentFilterVersion == token.filterVersion,
+              nextCursor == token.cursor else { return }
+        let existing = Set(cards.map(\.id))
+        cards.append(contentsOf: page.items.filter { !existing.contains($0.id) })
+        nextCursor = page.nextCursor
+    }
+
+    public func refreshSourceApps() {
+        sourceAppsGeneration &+= 1
+        let generation = sourceAppsGeneration
+        sourceAppsTask?.cancel()
+        sourceAppsTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let apps = try await self.dataSource.listSourceApps()
+                guard !Task.isCancelled, self.sourceAppsGeneration == generation else { return }
+                self.sourceApps = apps
+            } catch {
+                guard !Task.isCancelled else { return }
+                Logger.paste.error("Source app query failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func pasteCard(id: String, plainText: Bool = false) {
+        guard canAct(on: id) else { return }
+        Task { [weak self] in
+            _ = await self?.executePaste(id: id, plainText: plainText)
+        }
+    }
+
+    @discardableResult
+    public func executePaste(id: String, plainText: Bool = false) async -> PasteOutcome? {
+        guard canAct(on: id) else { return nil }
+        do {
+            let outcome = try await pasteHandler(id, plainText) { [weak self] in
+                self?.focusState = .hidden
+                self?.onDismissPanel()
+            }
+            handlePasteOutcome(outcome)
+            return outcome
+        } catch {
+            Logger.paste.error("Paste failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    public func openLink(cardID: String) {
+        loadDetailForAction(cardID: cardID, label: "Open link") { detail in
+            guard case let .link(urlString, _, _, _, _) = detail,
+                  let url = URL(string: urlString) else { return }
+            self.dismissAndRun { self.onOpenURL(url) }
+        }
+    }
+
+    public func revealInFinder(cardID: String) {
+        loadDetailForAction(cardID: cardID, label: "Reveal in Finder") { detail in
+            guard case let .files(files) = detail else { return }
+            let existing = files.filter(\.exists).map { URL(fileURLWithPath: $0.path) }
+            guard !existing.isEmpty else {
+                self.presentHUD(.missingFiles)
+                return
+            }
+            self.dismissAndRun { self.onRevealFiles(existing) }
+        }
+    }
+
+    private func canAct(on cardID: String) -> Bool {
+        isCurrentPageReady && cards.contains(where: { $0.id == cardID })
+    }
+
+    private func dismissAndRun(_ action: () -> Void) {
+        focusState = .hidden
+        onDismissPanel()
+        action()
+    }
+
+    private func loadDetailForAction(cardID: String, label: String, handle: @escaping @MainActor (ItemDetail) -> Void) {
+        guard canAct(on: cardID) else { return }
+        let capturedSession = sessionGeneration
+        let capturedFilter = currentFilterVersion
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let detail = try await self.dataSource.loadItemDetail(id: cardID)
+                guard self.isContextActionStillValid(cardID: cardID, session: capturedSession, filterVersion: capturedFilter) else {
+                    return
+                }
+                handle(detail)
+            } catch {
+                Logger.paste.error("\(label) failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func isContextActionStillValid(cardID: String, session: UInt64, filterVersion: UInt64) -> Bool {
+        focusState.isVisible
+            && sessionGeneration == session
+            && currentFilterVersion == filterVersion
+            && canAct(on: cardID)
+    }
+
+    public func engineDidUpdateItem(_ card: CardSummary) {
+        if let index = cards.firstIndex(where: { $0.id == card.id }) {
+            let previous = cards[index]
+            if card.updatedAt <= previous.updatedAt {
+                cards[index] = card
+                return
+            }
+        }
+        if focusState.isVisible {
+            reloadCards(reason: .preserveSelection)
+            refreshSourceApps()
+        }
+    }
+
+    public func engineDidChangeHistory() {
+        if focusState.isVisible {
+            reloadCards(reason: .preserveSelection)
+            refreshSourceApps()
+        }
+    }
+
+    private func perform(_ effect: PanelEffect) {
+        switch effect {
+        case let .reloadCards(reason):
+            reloadCards(reason: reason)
+        case .dismissPanel:
+            sessionGeneration &+= 1
+            queryTask?.cancel()
+            loadMoreTask?.cancel()
+            pendingResetToFirst = false
+            userOverrodeSelectionInCurrentGeneration = false
+            onDismissPanel()
+        case let .scrollToCard(id):
+            scrollNonce &+= 1
+            scrollTarget = ScrollTarget(cardID: id, nonce: scrollNonce)
+        case let .paste(id, plainText):
+            pasteCard(id: id, plainText: plainText)
+        case let .openPreview(id):
+            if let card = cards.first(where: { $0.id == id }) {
+                onRequestPreview(card)
+            }
+        case .closePreview:
+            onClosePreview()
+        case let .deleteItem(id):
+            deleteItemOptimistically(id: id)
+        }
+    }
+
+    private func deleteItemOptimistically(id: String) {
+        cards.removeAll { $0.id == id }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.dataSource.deleteItem(id: id)
+                self.refreshSourceApps()
+            } catch {
+                Logger.paste.error("Delete item failed: \(error.localizedDescription)")
+                self.reloadCards()
+            }
+        }
+    }
+
+    private func refreshMetadata() {
+        metadataTask?.cancel()
+        metadataTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                async let paused = self.dataSource.isCapturePaused()
+                async let settings = self.dataSource.getSettings()
+                let (isPausedNow, currentSettings) = try await (paused, settings)
+                guard !Task.isCancelled else { return }
+                self.isPaused = isPausedNow
+                self.shortcutDisplay = currentSettings.shortcut ?? "⇧⌘V"
+            } catch {
+                guard !Task.isCancelled else { return }
+                Logger.paste.error("Refresh panel metadata failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func handlePasteOutcome(_ outcome: PasteOutcome) {
+        switch outcome {
+        case .pasted:
+            break
+        case .copiedNeedsAccessibilityPermission:
+            presentHUD(.accessibilityFallback)
+        case .missingFiles:
+            presentHUD(.missingFiles)
+        case .noPlainText:
+            presentHUD(.noPlainText)
+        }
+    }
+
+    private func presentHUD(_ notice: HUDNotice) {
+        lastHUDNotice = notice
+        onShowHUD(notice)
+    }
+}

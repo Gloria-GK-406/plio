@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 import PasteCoreBridge
 import UniformTypeIdentifiers
 
-public enum PasteOutcome: Equatable {
+public enum PasteOutcome: Equatable, Sendable {
     case pasted, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
