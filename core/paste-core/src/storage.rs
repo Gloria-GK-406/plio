@@ -82,8 +82,9 @@ pub(crate) fn ingest(
     device: &str,
     s: &RawClipboardSnapshot,
     now: i64,
+    settings: &Settings,
 ) -> Result<IngestResult> {
-    if let Some(reason) = capture::ignore(s, &settings(tx)?, paused(tx, now)?) {
+    if let Some(reason) = capture::ignore(s, settings, paused(tx, now)?) {
         return Ok(IngestResult::Ignored(reason));
     }
     let Some(content) = Content::select(s) else {
@@ -167,7 +168,7 @@ pub(crate) fn update_link(
     {
         return Err(PasteError::InvalidInput("favicon blob is missing".into()));
     }
-    let ItemDetail::Link { url, .. } = crate::detail::load(tx, blobs, id)? else {
+    let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) = detail::load(tx, blobs, id)? else {
         unreachable!("link metadata")
     };
     let title = title.as_deref().map(capture::preview);

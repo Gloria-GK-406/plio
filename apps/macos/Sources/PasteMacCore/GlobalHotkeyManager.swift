@@ -1,14 +1,22 @@
 import Carbon.HIToolbox
-import Foundation
+import AppKit
 
 public struct HotkeyShortcut: Equatable {
     public let keyCode: UInt32
     public let modifiers: UInt32
-    public enum Failure: Error { case invalidShortcut, registration(OSStatus) }
+    public enum Failure: LocalizedError {
+        case invalidShortcut, registration(OSStatus)
+        public var errorDescription: String? {
+            switch self {
+            case .invalidShortcut: "快捷键须包含 ⌘、⌃ 或 ⌥，并搭配一个受支持的按键。"
+            case .registration: "系统无法注册此快捷键，请尝试其他组合。"
+            }
+        }
+    }
 
     private static let modifierNames: [String: Int] = [
         "cmd": cmdKey, "command": cmdKey, "shift": shiftKey, "ctrl": controlKey,
-        "control": controlKey, "alt": optionKey, "option": optionKey
+        "control": controlKey, "opt": optionKey, "alt": optionKey, "option": optionKey
     ]
     private static let keys: [String: Int] = [
         "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E,
@@ -21,6 +29,12 @@ public struct HotkeyShortcut: Equatable {
         "9": kVK_ANSI_9, "space": kVK_Space, "return": kVK_Return, "tab": kVK_Tab
     ]
 
+    static func configuration(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> String? {
+        guard let key = keys.first(where: { $0.value == Int(keyCode) })?.key else { return nil }
+        let modifiers: [(NSEvent.ModifierFlags,String)] = [(.control,"ctrl"),(.option,"opt"),(.shift,"shift"),(.command,"cmd")]
+        return (modifiers.compactMap { flags.contains($0.0) ? $0.1 : nil } + [key]).joined(separator: "+")
+    }
+
     public static func parse(_ string: String) throws -> Self {
         var normalized = string.lowercased()
         for (symbol, name) in [("⇧", "shift+"), ("⌘", "cmd+"), ("⌥", "option+"), ("⌃", "ctrl+")] {
@@ -32,6 +46,7 @@ public struct HotkeyShortcut: Equatable {
             guard let bit = modifierNames[token], flags & bit == 0 else { throw Failure.invalidShortcut }
             return flags | bit
         }
+        guard modifiers & (cmdKey | controlKey | optionKey) != 0 else { throw Failure.invalidShortcut }
         return .init(keyCode: UInt32(key), modifiers: UInt32(modifiers))
     }
 }

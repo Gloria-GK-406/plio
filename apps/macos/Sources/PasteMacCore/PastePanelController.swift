@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
+import PasteCoreBridge
 
 public enum PanelLayoutGeometry {
     public static let panelHeight: CGFloat = 278
@@ -44,13 +45,21 @@ public enum PanelLayoutGeometry {
 @MainActor
 public final class PastePanelController {
     public let viewModel: PanelViewModel
+    private var previewController: PreviewPanelController?
+    var preview: PreviewPanelController {
+        if let previewController { return previewController }
+        let controller = PreviewPanelController()
+        previewController = controller
+        return controller
+    }
     private let panel: PasteNonActivatingPanel
     private let searchFieldBridge = SearchFieldBridge()
     private let hudController = PasteHUDController()
     private var outsideClickMonitor: Any?
-    private var hideAnimationGeneration: UInt64 = 0
+    private var localClickMonitor: Any?
+    private var finishHiding: Task<Void, Never>?
 
-    public init(viewModel: PanelViewModel) {
+    public init(viewModel: PanelViewModel, previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
         self.viewModel = viewModel
         panel = PasteNonActivatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: PanelLayoutGeometry.panelHeight)
@@ -69,6 +78,18 @@ public final class PastePanelController {
         panel.onKeyDown = { [weak self] event in
             self?.handlePanelKeyDown(event) ?? false
         }
+        viewModel.onRequestPreview = { [weak self] card in
+            guard let self else { return }
+            preview.show(card, parent: panel, model: self.viewModel)
+            previewOpened(card)
+        }
+        viewModel.onClosePreview = { [weak self] in
+            guard let self else { return }
+            previewController?.hide()
+            panel.makeKey()
+            if case .searching = self.viewModel.focusState { searchFieldBridge.focus(in: panel) }
+        }
+        viewModel.onDragOutside = { [weak self] in self?.hide() }
         viewModel.onDismissPanel = { [weak self] in
             self?.hide(animated: false)
         }
@@ -94,7 +115,7 @@ public final class PastePanelController {
     }
 
     public func show() {
-        hideAnimationGeneration &+= 1
+        finishHiding?.cancel()
         let activeScreen = PanelLayoutGeometry.screen(containing: NSEvent.mouseLocation, screens: NSScreen.screens)
             ?? NSScreen.main
             ?? NSScreen.screens.first
@@ -137,12 +158,12 @@ public final class PastePanelController {
 
     public func hide(animated: Bool = true) {
         removeOutsideClickMonitor()
+        previewController?.hide()
         searchFieldBridge.resignFocus(in: panel)
         viewModel.closePanel()
         guard panel.isVisible else { return }
 
-        hideAnimationGeneration &+= 1
-        let generation = hideAnimationGeneration
+        finishHiding?.cancel()
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard animated, !reduceMotion else {
             panel.orderOut(nil)
@@ -151,18 +172,18 @@ public final class PastePanelController {
         }
 
         let endFrame = panel.frame.offsetBy(dx: 0, dy: -12)
-        NSAnimationContext.runAnimationGroup({ context in
+        NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().setFrame(endFrame, display: true)
             panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.hideAnimationGeneration == generation else { return }
-                self.panel.orderOut(nil)
-                self.panel.alphaValue = 1
-            }
-        })
+        }
+        // Native drag tracking can interrupt the AppKit animation completion handler.
+        finishHiding = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            self?.panel.orderOut(nil)
+            self?.panel.alphaValue = 1
+        }
     }
 
     public func showHUD(_ notice: HUDNotice) {
@@ -179,22 +200,25 @@ public final class PastePanelController {
 
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible else { return }
-                let point = NSEvent.mouseLocation
-                if !self.panel.frame.contains(point) {
-                    self.hide(animated: true)
-                }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // Global monitors only receive clicks delivered to other processes.
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hide() }
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.window?.level == .normal { self?.hide() }
             }
+            return event
         }
     }
 
     private func removeOutsideClickMonitor() {
-        if let monitor = outsideClickMonitor {
+        for monitor in [outsideClickMonitor, localClickMonitor].compactMap({ $0 }) {
             NSEvent.removeMonitor(monitor)
-            outsideClickMonitor = nil
         }
+        outsideClickMonitor = nil
+        localClickMonitor = nil
     }
 
     private func handleCommandKey(_ event: NSEvent) -> Bool {
@@ -288,12 +312,18 @@ public final class PastePanelController {
     }
 
     isolated deinit {
+        previewController?.hide()
         removeOutsideClickMonitor()
     }
 }
 
 @MainActor
 final class PasteNonActivatingPanel: NSPanel {
+    var interceptKey: ((NSEvent) -> Bool)?
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, interceptKey?(event) == true { return }
+        super.sendEvent(event)
+    }
     var onCommandKey: ((NSEvent) -> Bool)?
     var onKeyDown: ((NSEvent) -> Bool)?
 
@@ -304,10 +334,10 @@ final class PasteNonActivatingPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .popUpMenu
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         hidesOnDeactivate = false
         isFloatingPanel = true
+        level = .popUpMenu
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true

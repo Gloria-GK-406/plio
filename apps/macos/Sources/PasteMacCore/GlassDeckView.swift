@@ -254,7 +254,11 @@ struct GlassDeckView: View {
                             onPreview: { viewModel.dispatch(.requestPreview(cardID: card.id)) },
                             onOpenLink: { viewModel.openLink(cardID: card.id) },
                             onRevealInFinder: { viewModel.revealInFinder(cardID: card.id) },
-                            onDelete: { viewModel.dispatch(.deleteCard(cardID: card.id)) }
+                            onDelete: { viewModel.dispatch(.deleteCard(cardID: card.id)) },
+                            visible: viewModel.focusState.isVisible,
+                            onDragOutside: viewModel.onDragOutside,
+                            onMissing: { viewModel.presentHUD(HUDNotice(message: card.kind == .files ? "文件已失效" : "无法读取该条记录")) },
+                            fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
                         )
                         .id(card.id)
                         .onAppear {

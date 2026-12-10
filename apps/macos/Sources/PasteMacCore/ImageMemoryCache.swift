@@ -62,7 +62,7 @@ public final class ImageMemoryCache {
     }
 
     @concurrent
-    private static func decodeImage(at url: URL) async -> NSImage? {
+    static func decodeImage(at url: URL) async -> NSImage? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               let image = NSImage(data: data) else { return nil }
         return image

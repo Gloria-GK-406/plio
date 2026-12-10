@@ -1141,3 +1141,110 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     try await waitUntil { vm.cards.count == 90 && vm.nextCursor == nil }
     #expect(vm.cards.count == 90)
 }
+
+@MainActor @Test func previewWindowLoadsColdTextRestoresSearchAndClosesWithDeck() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let text = String(repeating: "原文🙂", count: 6000)
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "test", sourceAppName: "Test", text: text))
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                            appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, dismiss in dismiss(); return .pasted }
+    let deck = PastePanelController(viewModel: vm)
+    deck.show()
+    defer { deck.hide(animated: false) }
+    try await waitUntil { vm.cards.count == 1 }
+    vm.dispatch(.activateSearch(initialText: "原"))
+    try await waitUntil { vm.isCurrentPageReady }
+    let previous = vm.focusState
+    vm.dispatch(.requestPreview(cardID: nil))
+    try await waitUntil { deck.preview.detail == .text(text: text, rich: nil) }
+    #expect(deck.preview.detail == .text(text: text, rich: nil))
+    #expect(deck.preview.isVisible)
+    vm.dispatch(.escape(hasMarkedText: false))
+    #expect(vm.focusState == previous)
+    #expect(!deck.preview.isVisible)
+    vm.dispatch(.requestPreview(cardID: nil))
+    deck.toggle()
+    #expect(!deck.preview.isVisible && vm.focusState == .hidden)
+    #expect(deck.preview.detail == nil)
+}
+
+@MainActor @Test func previewDisplaysFiveKindsAndAcceptsWindowKeyEvents() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.updateSettings(patch: .init(linkPreviews: false))
+    let samples: [RawClipboardSnapshot] = [
+        .init(sourceAppId: "app", sourceAppName: "App", text: "hello", rich: .init(format: .html, data: Data("<b>hello</b>".utf8))),
+        .init(sourceAppId: "app", sourceAppName: "App", text: "https://example.org"),
+        .init(sourceAppId: "app", sourceAppName: "App", text: "#FE9000"),
+        .init(sourceAppId: "app", sourceAppName: "App", files: [store.dir.path, store.dir.appendingPathComponent("removed").path]),
+        .init(sourceAppId: "app", sourceAppName: "App", image: pixel)
+    ]
+    for sample in samples { _ = try store.engine.ingest(snapshot: sample) }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, dismiss in dismiss(); return .pasted }
+    let deck = PastePanelController(viewModel: vm)
+    deck.show()
+    defer { deck.hide(animated: false) }
+    try await waitUntil { vm.cards.count == 5 }
+    for card in vm.cards {
+        vm.dispatch(.requestPreview(cardID: card.id))
+        let detail = try store.engine.loadItemDetail(id: card.id)
+        try await waitUntil { deck.preview.detail == detail }
+        #expect(deck.preview.detail == detail)
+        let panel = try #require(deck.searchField.window?.childWindows?.first)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        #expect(panel.level.rawValue > deck.panelWindowLevel.rawValue)
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                               timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                               characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space)))
+        panel.sendEvent(event)
+        #expect(!panel.isVisible)
+    }
+    vm.dispatch(.requestPreview(cardID: nil))
+    _ = await vm.executePaste(id: vm.cards[0].id)
+    #expect(!deck.preview.isVisible && !deck.isVisible)
+}
+
+@MainActor @Test func nativeCardDragFromMissingReferenceShowsNoticeAndKeepsDeckOpen() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", files: [store.dir.appendingPathComponent("removed").path]))
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                            appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .missingFiles }
+    let deck = PastePanelController(viewModel: vm)
+    deck.show()
+    defer { deck.hide(animated: false) }
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 1 }
+    let window = try #require(deck.searchField.window)
+    let content = try #require(window.contentView)
+    func source(in node: NSView) -> CardDragSource.SourceView? {
+        (node as? CardDragSource.SourceView) ?? node.subviews.lazy.compactMap { source(in: $0) }.first
+    }
+    try await waitUntil { content.layoutSubtreeIfNeeded(); return source(in: content) != nil }
+    let view = try #require(source(in: content))
+    #expect(view.bounds.width >= 200 && view.bounds.height >= 180)
+    let center = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    func mouse(_ type: NSEvent.EventType, _ offset: CGFloat) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: CGPoint(x: center.x + offset, y: center.y),
+                           modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+    let menu = try #require(view.menu(for: try mouse(.rightMouseDown, 0)))
+    #expect(menu.items.contains { $0.title == "在 Finder 中显示" })
+    NSApp.sendEvent(try mouse(.leftMouseDown, 0))
+    NSApp.sendEvent(try mouse(.leftMouseDragged, 1))
+    #expect(vm.lastHUDNotice == nil)
+    NSApp.sendEvent(try mouse(.leftMouseDragged, 12))
+    try await waitUntil { vm.lastHUDNotice?.message == "文件已失效" }
+    #expect(vm.lastHUDNotice?.message == "文件已失效")
+    #expect(deck.isVisible)
+    NSApp.sendEvent(try mouse(.leftMouseUp, 12))
+    deck.hide()
+    pumpMainRunLoop(seconds: 0.25, window: window)
+    try await waitUntil { !deck.isVisible }
+    #expect(!deck.isVisible)
+}

@@ -44,6 +44,19 @@ public struct ScrollTarget: Equatable, Sendable {
 public final class PanelViewModel: EngineEventReceiver {
     public typealias PasteHandler = @MainActor (_ id: String, _ plainText: Bool, _ dismiss: @escaping () -> Void) async throws -> PasteOutcome
 
+    private let fileStatuses: NSCache<NSString, FileAvailability> = {
+        let cache = NSCache<NSString, FileAvailability>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    func fileStatus(for id: String) -> FileAvailability {
+        if let status = fileStatuses.object(forKey: id as NSString) { return status }
+        let status = FileAvailability(id: id, source: dataSource)
+        fileStatuses.setObject(status, forKey: id as NSString)
+        return status
+    }
+
     public let dataSource: any PanelDataSource
     public let appIcons: AppIconCache
     public let imageCache: ImageMemoryCache
@@ -61,10 +74,12 @@ public final class PanelViewModel: EngineEventReceiver {
     public private(set) var lastQueryError: String?
 
     public var onDismissPanel: () -> Void = {}
+    var onDragOutside: () -> Void = {}
     public var onShowHUD: (HUDNotice) -> Void = { _ in }
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onClosePreview: () -> Void = {}
     public var onResumeCapture: () -> Void = {}
+    var onCopyText: (String) -> Void = { _ in }
     public var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
     public var onRevealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
 
@@ -455,7 +470,7 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
-    private func presentHUD(_ notice: HUDNotice) {
+    func presentHUD(_ notice: HUDNotice) {
         lastHUDNotice = notice
         onShowHUD(notice)
     }

@@ -28,8 +28,8 @@ public final class PasteExecutor {
     }
 
     public func paste(id: String, asPlainText: Bool = false, dismiss: () -> Void) async throws -> PasteOutcome {
-        let detail = try engine.loadItemDetail(id: id)
-        let items = try representations(of: detail, plain: asPlainText)
+        let detail = try await engine.readDetail(id: id)
+        let items = try await Self.representations(of: detail, plain: asPlainText)
         guard !items.isEmpty else {
             if case .files = detail { return .missingFiles }
             return .noPlainText
@@ -45,6 +45,10 @@ public final class PasteExecutor {
         return .pasted
     }
 
+    func copyText(_ text: String) throws {
+        _ = try write([Self.textItem(text, rich: nil)])
+    }
+
     private func write(_ items: [NSPasteboardItem]) throws -> Int {
         for item in items {
             guard item.setData(Data(), forType: .pasteSelfOrigin) else { throw Failure.writeFailed }
@@ -56,7 +60,7 @@ public final class PasteExecutor {
         return version
     }
 
-    private func representations(of detail: ItemDetail, plain: Bool) throws -> [NSPasteboardItem] {
+    static func representations(of detail: ItemDetail, plain: Bool, forDrag: Bool = false) async throws -> [NSPasteboardItem] {
         let item = NSPasteboardItem()
         switch detail {
         case let .text(text, rich):
@@ -67,29 +71,40 @@ public final class PasteExecutor {
         case let .color(text, _):
             item.setString(text, forType: .string)
         case let .image(path, _, _, format):
-            return try plain ? [] : [imageItem(path: path, format: format)]
+            guard !plain else { return [] }
+            return [try await imageItem(path: path, format: format, includeURL: forDrag)]
         case let .files(files):
             return fileItems(files, plain: plain)
         }
         return [item]
     }
 
-    private func textItem(_ text: String, rich: RichPayload?) -> NSPasteboardItem {
+    private static func textItem(_ text: String, rich: RichPayload?) -> NSPasteboardItem {
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
         if let rich { item.setData(rich.data, forType: rich.format == .rtf ? .rtf : .html) }
         return item
     }
 
-    private func imageItem(path: String, format: String) throws -> NSPasteboardItem {
+    private static func imageItem(path: String, format: String, includeURL: Bool) async throws -> NSPasteboardItem {
         guard let type = UTType(filenameExtension: format, conformingTo: .image) else { throw Failure.writeFailed }
         let item = NSPasteboardItem()
-        item.setData(try Data(contentsOf: URL(fileURLWithPath: path)), forType: .init(type.identifier))
+        let (bytes, export) = try await imageData(at: URL(fileURLWithPath: path), exportExtension: includeURL ? format : nil)
+        item.setData(bytes, forType: .init(type.identifier))
+        if let export { item.setString(export.absoluteString, forType: .fileURL) }
         return item
     }
 
-    private func fileItems(_ files: [FileReference], plain: Bool) -> [NSPasteboardItem] {
-        let paths = files.filter(\.exists).map(\.path)
+    @concurrent
+    private static func imageData(at url: URL, exportExtension: String?) async throws -> (Data, URL?) {
+        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+        let export = try exportExtension.map { try DragImageExports.shared.write(bytes, fileExtension: $0) }
+        return (bytes, export)
+    }
+
+    private static func fileItems(_ files: [FileReference], plain: Bool) -> [NSPasteboardItem] {
+        guard files.allSatisfy(\.exists) else { return [] }
+        let paths = files.map(\.path)
         guard !paths.isEmpty else { return [] }
         if plain {
             let item = NSPasteboardItem()

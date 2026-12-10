@@ -20,6 +20,7 @@ public final class AppCoordinator {
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onPauseChanged: (Bool) -> Void = { _ in }
     public private(set) lazy var hotkeys = GlobalHotkeyManager { [weak self] in self?.onShowPanel() }
+    private var settingsWindow: SettingsWindowController?
     private var status: StatusBarController?
     private var maintenance: Task<Void, Never>?
     private var pauseExpiry: Task<Void, Never>?
@@ -39,9 +40,14 @@ public final class AppCoordinator {
             try await pasteExecutor.paste(id: id, asPlainText: plainText, dismiss: dismiss)
         }
         forwarder.attach(panelViewModel)
+        onShowSettings = { [weak self] in self?.showSettings() }
         onShowPanel = { [weak self] in self?.togglePanel() }
         panelViewModel.onResumeCapture = { [weak self] in self?.setPaused(until: nil) }
-        panelViewModel.onRequestPreview = { [weak self] card in self?.onRequestPreview(card) }
+        panelViewModel.onCopyText = { [weak self] text in
+            guard let self else { return }
+            do { try executor.copyText(text) }
+            catch { panelViewModel.presentHUD(.init(message: "无法写入剪贴板")) }
+        }
         monitor.onItemCaptured = { [weak panelViewModel] _, bundleID in
             panelViewModel?.notifyAppIconCached(bundleID: bundleID)
         }
@@ -53,7 +59,6 @@ public final class AppCoordinator {
         let paused = try engine.isCapturePaused()
         NSApp.setActivationPolicy(.accessory)
         status = StatusBarController(coordinator: self)
-        panel = PastePanelController(viewModel: panelViewModel)
         reflectPause(paused)
         do { try hotkeys.register(settings.shortcut) }
         catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
@@ -64,6 +69,7 @@ public final class AppCoordinator {
             var interval = Duration.seconds(5)
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval) } catch { return }
+                DragImageExports.shared.removeExpired()
                 do { try engine.runMaintenanceGc() }
                 catch { Logger.paste.error("History maintenance failed: \(error.localizedDescription)") }
                 interval = .seconds(3600)
@@ -73,9 +79,20 @@ public final class AppCoordinator {
 
     public func togglePanel() {
         if panel == nil {
-            panel = PastePanelController(viewModel: panelViewModel)
+            panel = PastePanelController(viewModel: panelViewModel) { [weak self] card in self?.onRequestPreview(card) }
         }
         panel?.toggle()
+    }
+
+    private func showSettings() {
+        panel?.hide(animated: false)
+        do {
+            if settingsWindow == nil {
+                let model = try SettingsViewModel(engine: engine, register: hotkeys.register, login: LaunchAtLoginManager.apply)
+                settingsWindow = SettingsWindowController(model: model)
+            }
+            settingsWindow?.show()
+        } catch { NSApp.presentError(error) }
     }
 
     func clearHistory() {
@@ -109,6 +126,8 @@ public final class AppCoordinator {
 
     public func stop() {
         monitor.stop()
+        settingsWindow?.close()
+        settingsWindow = nil
         hotkeys.stop()
         maintenance?.cancel()
         pauseExpiry?.cancel()

@@ -546,9 +546,6 @@ public enum PanelFocusMachine {
         let index = slot - 1
         guard cards.indices.contains(index) else { return [] }
         let id = cards[index].id
-        if case .previewing = state {
-            return [.closePreview, .paste(id: id, plainText: plainText)]
-        }
         return [.paste(id: id, plainText: plainText)]
     }
 
@@ -560,11 +557,10 @@ public enum PanelFocusMachine {
         switch state {
         case let .browsing(selected):
             guard let id = exactTargetID(explicit: cardID, selected: selected, cards: cards) else { return [] }
-            state = .previewing(itemID: id, returnState: .browsing(selectedCardID: id))
+            state = .previewing(itemID: id, returnState: .browsing(selectedCardID: selected))
             return [.openPreview(id: id)]
-        case var .searching(search):
+        case let .searching(search):
             guard let id = exactTargetID(explicit: cardID, selected: search.selectedCardID, cards: cards) else { return [] }
-            search.selectedCardID = id
             state = .previewing(itemID: id, returnState: .searching(search))
             return [.openPreview(id: id)]
         case .hidden, .previewing:

@@ -43,7 +43,29 @@ impl Stored {
     }
 }
 
-pub(crate) fn load(db: &Connection, blobs: &Blobs, id: &str) -> Result<ItemDetail> {
+pub(crate) enum Snapshot {
+    Ready(ItemDetail),
+    Paths(Vec<String>),
+}
+
+impl Snapshot {
+    pub(crate) fn resolve(self, probe: impl Fn(&Path) -> std::io::Result<bool>) -> ItemDetail {
+        match self {
+            Self::Ready(item) => item,
+            Self::Paths(paths) => ItemDetail::Files {
+                files: paths
+                    .into_iter()
+                    .map(|path| {
+                        let exists = probe(Path::new(&path)).unwrap_or(false);
+                        FileReference { path, exists }
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+pub(crate) fn load(db: &Connection, blobs: &Blobs, id: &str) -> Result<Snapshot> {
     let sql = "SELECT meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash
                FROM items WHERE id = ? AND deleted_at IS NULL";
     let (meta, inline, payload, rich) = db.query_row(sql, [id], |row| row.try_into())?;
@@ -56,8 +78,8 @@ pub(crate) fn load(db: &Connection, blobs: &Blobs, id: &str) -> Result<ItemDetai
     decode(&data, serde_json::from_str(&data.meta)?, blobs)
 }
 
-fn decode(data: &Stored, meta: CardMetadata, blobs: &Blobs) -> Result<ItemDetail> {
-    match meta {
+fn decode(data: &Stored, meta: CardMetadata, blobs: &Blobs) -> Result<Snapshot> {
+    let ready = match meta {
         CardMetadata::Text { rich_format, .. } => data.text_detail(rich_format, blobs),
         CardMetadata::Image {
             width,
@@ -78,26 +100,17 @@ fn decode(data: &Stored, meta: CardMetadata, blobs: &Blobs) -> Result<ItemDetail
             favicon_blob_hash,
             ..
         } => link_detail(data, blobs, title, favicon_blob_hash),
-        CardMetadata::Files { .. } => file_detail(&data.meta),
-    }
+        CardMetadata::Files { .. } => return file_paths(&data.meta),
+    }?;
+    Ok(Snapshot::Ready(ready))
 }
 
-fn file_detail(json: &str) -> Result<ItemDetail> {
+fn file_paths(json: &str) -> Result<Snapshot> {
     #[derive(serde::Deserialize)]
     struct Paths {
         paths: Vec<String>,
     }
-    let list: Paths = serde_json::from_str(json)?;
-    Ok(ItemDetail::Files {
-        files: list
-            .paths
-            .into_iter()
-            .map(|path| FileReference {
-                exists: Path::new(&path).exists(),
-                path,
-            })
-            .collect(),
-    })
+    Ok(Snapshot::Paths(serde_json::from_str::<Paths>(json)?.paths))
 }
 
 fn link_detail(
@@ -115,4 +128,63 @@ fn link_detail(
         title,
         favicon_blob_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn slow_file_probe_allows_capture_and_query_on_same_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        let IngestResult::Inserted(card) = engine
+            .ingest(RawClipboardSnapshot {
+                files: vec!["/slow/volume/test".into()],
+                ..Default::default()
+            })
+            .unwrap()
+        else {
+            panic!("missing files card")
+        };
+        let engine = &engine;
+        thread::scope(|scope| {
+            let (started, probing) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let reader = scope.spawn(|| {
+                engine.load_detail_with_probe(&card.id, move |_| {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(false)
+                })
+            });
+            probing.recv_timeout(Duration::from_secs(1)).unwrap();
+            let (captured, result) = mpsc::channel();
+            let writer = scope.spawn(move || {
+                engine
+                    .ingest(RawClipboardSnapshot {
+                        text: Some("still responsive".into()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                captured
+                    .send(engine.query_cards(Default::default()).unwrap().items.len())
+                    .unwrap();
+            });
+            let count = result.recv_timeout(Duration::from_secs(1));
+            release.send(()).unwrap();
+            writer.join().unwrap();
+            assert_eq!(count.unwrap(), 2);
+            assert_eq!(
+                reader.join().unwrap().unwrap(),
+                ItemDetail::Files {
+                    files: vec![FileReference {
+                        path: "/slow/volume/test".into(),
+                        exists: false
+                    }]
+                }
+            );
+        });
+    }
 }

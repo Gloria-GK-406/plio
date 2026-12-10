@@ -187,6 +187,43 @@ fn files_precede_images_and_only_paths_are_stored() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn files_detail_marks_only_the_symlink_loop_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let looping = dir.path().join("loop");
+    let readable = dir.path().join("document.txt");
+    std::os::unix::fs::symlink(&looping, &looping).unwrap();
+    std::fs::write(&readable, "document").unwrap();
+    let looping = looping.to_str().unwrap().to_owned();
+    let readable = readable.to_str().unwrap().to_owned();
+    let card = inserted(
+        engine
+            .ingest(RawClipboardSnapshot {
+                files: vec![looping.clone(), readable.clone()],
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+
+    assert_eq!(
+        engine.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Files {
+            files: vec![
+                FileReference {
+                    path: looping,
+                    exists: false,
+                },
+                FileReference {
+                    path: readable,
+                    exists: true,
+                },
+            ]
+        }
+    );
+}
+
 #[test]
 fn images_round_trip_with_bounded_thumbnail() {
     use image::GenericImageView;

@@ -37,9 +37,8 @@ public struct PasteEngineBackend: PanelDataSource {
         try engine.deleteItem(id: id)
     }
 
-    @concurrent
     public func loadItemDetail(id: String) async throws -> ItemDetail {
-        try engine.loadItemDetail(id: id)
+        try await engine.readDetail(id: id)
     }
 
     @concurrent
@@ -59,5 +58,11 @@ public struct PasteEngineBackend: PanelDataSource {
         }
         let shard = String(hash.prefix(2))
         return blobsDirectory.appendingPathComponent(shard, isDirectory: true).appendingPathComponent(hash)
+    }
+}
+
+extension PasteEngine {
+    @concurrent func readDetail(id: String) async throws -> ItemDetail {
+        try loadItemDetail(id: id)
     }
 }

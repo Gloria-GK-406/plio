@@ -17,6 +17,10 @@ struct GlassCardView: View {
     let onOpenLink: () -> Void
     let onRevealInFinder: () -> Void
     let onDelete: () -> Void
+    let visible: Bool
+    let onDragOutside: () -> Void
+    let onMissing: () -> Void
+    let fileStatus: FileAvailability?
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
@@ -40,9 +44,17 @@ struct GlassCardView: View {
         .animation(.snappy(duration: 0.14), value: isHovered)
         .onHover { isHovered = $0 }
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture(count: 2) { onPaste(false) }
-        .onTapGesture(count: 1) { onSelect() }
-        .contextMenu { contextMenuItems }
+        .overlay {
+            CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste(false) },
+                           onMissing: onMissing, onExit: onDragOutside, menu: contextMenu)
+        }
+        .task(id: visible && card.kind == .files ? card.id : nil) {
+            guard visible, let fileStatus else { return }
+            while !Task.isCancelled {
+                _ = try? await fileStatus.refresh()
+                do { try await Task.sleep(for: FileAvailability.freshness) } catch { return }
+            }
+        }
         .task(id: "\(card.sourceAppId)-\(iconRevision)") {
             appIcon = await imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: appIcons)
         }
@@ -279,7 +291,7 @@ struct GlassCardView: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(count > 1 ? "共 \(count) 个项目" : "本地文件引用")
+            Text(fileStatus?.hasMissingFiles == true ? "文件已失效" : (count > 1 ? "共 \(count) 个项目" : "本地文件引用"))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
         }
@@ -366,21 +378,18 @@ struct GlassCardView: View {
             )
     }
 
-    @ViewBuilder
-    private var contextMenuItems: some View {
-        Button("粘贴") { onPaste(false) }
+    private func contextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(CardMenuItem("粘贴") { onPaste(false) })
         if card.kind != .image {
-            Button("粘贴为纯文本") { onPaste(true) }
+            menu.addItem(CardMenuItem("粘贴为纯文本") { onPaste(true) })
         }
-        Button("预览") { onPreview() }
-        if card.kind == .link {
-            Button("在浏览器中打开") { onOpenLink() }
-        }
-        if card.kind == .files {
-            Button("在 Finder 中显示") { onRevealInFinder() }
-        }
-        Divider()
-        Button("删除", role: .destructive) { onDelete() }
+        menu.addItem(CardMenuItem("预览", action: onPreview))
+        if card.kind == .link { menu.addItem(CardMenuItem("在浏览器中打开", action: onOpenLink)) }
+        if card.kind == .files { menu.addItem(CardMenuItem("在 Finder 中显示", action: onRevealInFinder)) }
+        menu.addItem(.separator())
+        menu.addItem(CardMenuItem("删除", action: onDelete))
+        return menu
     }
 
     private var linkFaviconHash: String? {
@@ -428,6 +437,7 @@ enum CardAccentPalette {
 }
 
 struct ColorSwatchFormatter {
+    let copyValues: [String]
     let hexLabel: String
     let rgbLabel: String
     let hslLabel: String
@@ -439,6 +449,9 @@ struct ColorSwatchFormatter {
         hexLabel = color.hex.uppercased()
         rgbLabel = Self.formatRGB(r: r, g: g, b: b, a: a)
         hslLabel = Self.formatHSL(color.hsl)
+        copyValues = [hexLabel, "RGB(\(r), \(g), \(b))",
+                      String(format: "RGBA(%d, %d, %d, %.3f)", r, g, b, Double(a) / 255),
+                      hslLabel.replacingOccurrences(of: "°", with: "")]
         swiftUIColor = Color(
             red: Double(r) / 255.0,
             green: Double(g) / 255.0,
