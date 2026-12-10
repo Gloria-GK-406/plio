@@ -1,0 +1,710 @@
+use paste_core::*;
+
+fn snapshot(text: &str, app: &str) -> RawClipboardSnapshot {
+    RawClipboardSnapshot {
+        text: Some(text.into()),
+        source_app_id: app.to_lowercase(),
+        source_app_name: app.into(),
+        ..Default::default()
+    }
+}
+
+fn inserted(result: IngestResult) -> CardSummary {
+    match result {
+        IngestResult::Inserted(card) => card,
+        other => panic!("expected insertion, got {other:?}"),
+    }
+}
+
+#[test]
+fn duplicate_changes_source_and_rank_and_deleted_content_can_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let first = inserted(engine.ingest(snapshot("剪贴板笔记", "Mail")).unwrap());
+    inserted(engine.ingest(snapshot("another", "Editor")).unwrap());
+    let IngestResult::Bumped(bump) = engine.ingest(snapshot("剪贴板笔记", "Notes")).unwrap()
+    else {
+        panic!("expected bump")
+    };
+    assert_eq!(bump.id, first.id);
+    assert_eq!(bump.source_app_name, "Notes");
+    let cards = engine.query_cards(QueryFilter::default()).unwrap().items;
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].id, first.id);
+    engine.delete_item(&first.id).unwrap();
+    assert!(matches!(
+        engine.load_item_detail(&first.id),
+        Err(PasteError::NotFound)
+    ));
+    let revived = inserted(engine.ingest(snapshot("剪贴板笔记", "Mail")).unwrap());
+    assert_eq!(revived.id, first.id);
+    assert_eq!(
+        engine.query_cards(QueryFilter::default()).unwrap().items[0],
+        revived
+    );
+}
+
+fn search(engine: &PasteEngine, text: &str) -> Vec<CardSummary> {
+    engine
+        .query_cards(QueryFilter {
+            query: Some(text.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+}
+
+#[test]
+fn search_filters_sources_and_metadata_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let link = inserted(
+        e.ingest(snapshot("https://example.com/notes", "中文编辑器"))
+            .unwrap(),
+    );
+    inserted(
+        e.ingest(snapshot("HTTPS example 文本", "中文编辑器"))
+            .unwrap(),
+    );
+    inserted(e.ingest(snapshot("https://example.org", "Mail")).unwrap());
+    assert_eq!(search(&e, "AMPLE").len(), 3);
+    for term in ["编", "文编", "文编辑", "中文编辑器"] {
+        assert_eq!(search(&e, term).len(), 2);
+    }
+    let page = e
+        .query_cards(QueryFilter {
+            query: Some(" ExAmPle ".into()),
+            kinds: vec![ItemKind::Link, ItemKind::Color],
+            source_app_ids: vec!["中文编辑器".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.as_slice(), std::slice::from_ref(&link));
+    assert_eq!(
+        e.list_source_apps()
+            .unwrap()
+            .iter()
+            .map(|s| s.count)
+            .sum::<u64>(),
+        3
+    );
+    e.update_link_metadata(&link.id, Some("页面标题".into()), None)
+        .unwrap();
+    assert_eq!(search(&e, "面标题")[0].id, link.id);
+    let bumped = e
+        .ingest(snapshot("https://example.com/notes", "Safari"))
+        .unwrap();
+    assert!(matches!(bumped, IngestResult::Bumped(_)));
+    assert_eq!(search(&e, "面标题").len(), 1);
+    assert_eq!(search(&e, "编辑器").len(), 1);
+    assert_eq!(search(&e, "afari").len(), 1);
+    e.delete_item(&link.id).unwrap();
+    assert!(search(&e, "面标题").is_empty());
+    assert!(
+        e.list_source_apps()
+            .unwrap()
+            .iter()
+            .all(|s| s.name != "Safari")
+    );
+    e.clear_history().unwrap();
+    assert!(search(&e, "AMPLE").is_empty());
+    assert!(e.list_source_apps().unwrap().is_empty());
+}
+
+#[test]
+fn rich_and_long_text_load_losslessly_through_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let body = "剪贴板".repeat(2000) + "unique-tail";
+    for format in [RichFormat::Rtf, RichFormat::Html] {
+        let rich = RichPayload {
+            format,
+            data: vec![17, 23, 42],
+        };
+        let card = inserted(
+            e.ingest(RawClipboardSnapshot {
+                rich: Some(rich.clone()),
+                ..snapshot(&body, "Notes")
+            })
+            .unwrap(),
+        );
+        assert_eq!(card.kind, ItemKind::Text);
+        assert_eq!(card.preview_text.chars().count(), 512);
+        assert_eq!(
+            e.load_item_detail(&card.id).unwrap(),
+            ItemDetail::Text {
+                text: body.clone(),
+                rich: Some(rich)
+            }
+        );
+    }
+    assert_eq!(search(&e, "unique-tail").len(), 2);
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    let hashes: (String, String) = db
+        .query_row(
+            "SELECT payload_blob_hash, rich_payload_blob_hash FROM items WHERE inline_text IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("blobs").join(&hashes.0[..2]).join(hashes.0)).unwrap(),
+        body.as_bytes()
+    );
+}
+
+#[test]
+fn files_precede_images_and_only_paths_are_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let path = dir.path().join("文稿.txt");
+    std::fs::write(&path, vec![0; 65536]).unwrap();
+    let card = inserted(
+        e.ingest(RawClipboardSnapshot {
+            files: vec![path.to_str().unwrap().to_owned()],
+            image: Some(vec![0]),
+            ..snapshot("#abc", "Files")
+        })
+        .unwrap(),
+    );
+    assert_eq!(card.kind, ItemKind::Files);
+    assert_eq!(search(&e, "文稿")[0].id, card.id);
+    assert_eq!(dir.path().join("blobs").read_dir().unwrap().count(), 0);
+    for exists in [true, false] {
+        if !exists {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let ItemDetail::Files { files } = e.load_item_detail(&card.id).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            files,
+            [FileReference {
+                path: path.to_str().unwrap().into(),
+                exists
+            }]
+        );
+    }
+}
+
+#[test]
+fn images_round_trip_with_bounded_thumbnail() {
+    use image::GenericImageView;
+    use std::io::Cursor;
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(640, 320)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let snap = RawClipboardSnapshot {
+        image: Some(png.into_inner()),
+        ..snapshot("fallback", "Camera")
+    };
+    let card = inserted(e.ingest(snap.clone()).unwrap());
+    assert_eq!(card.kind, ItemKind::Image);
+    let ItemDetail::Image {
+        path,
+        width,
+        height,
+        format,
+    } = e.load_item_detail(&card.id).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((width, height, format.as_str()), (640, 320, "png"));
+    assert_eq!(std::fs::read(path).unwrap(), *snap.image.as_ref().unwrap());
+    assert_eq!(
+        image::load_from_memory(&std::fs::read(card.thumbnail_path.unwrap()).unwrap())
+            .unwrap()
+            .dimensions(),
+        (480, 240)
+    );
+    assert!(matches!(e.ingest(snap).unwrap(), IngestResult::Bumped(b) if b.id == card.id));
+}
+
+#[test]
+fn colors_and_links_require_the_entire_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    for (input, hex, alpha) in [
+        ("#f00", "#FF0000", 255),
+        ("#f008", "#FF000088", 136),
+        ("#ff0000", "#FF0000", 255),
+        ("#ff000080", "#FF000080", 128),
+        ("rgb(255,0,0)", "#FF0000", 255),
+        ("rgba(255,0,0,.5)", "#FF000080", 128),
+        ("hsl(0,100%,50%)", "#FF0000", 255),
+        ("hsla(0,100%,50%,.5)", "#FF000080", 128),
+    ] {
+        let card = inserted(e.ingest(snapshot(input, "Notes")).unwrap());
+        let ItemDetail::Color { text, color } = e.load_item_detail(&card.id).unwrap() else {
+            panic!("{input}")
+        };
+        assert_eq!(text, input);
+        assert_eq!(color.hex, hex);
+        assert_eq!(color.rgba, [255, 0, 0, alpha]);
+        assert_eq!(color.hsl, [0., 1., 0.5]);
+    }
+    for text in [
+        "red",
+        "#12345",
+        "look #abc",
+        "https://example.com\nsecond",
+        "ftp://example.org",
+    ] {
+        assert_eq!(
+            inserted(e.ingest(snapshot(text, "Notes")).unwrap()).kind,
+            ItemKind::Text
+        );
+    }
+}
+
+#[test]
+fn privacy_limits_and_pause_are_enforced_and_persisted() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || PasteEngine::open(dir.path(), "device", None).unwrap();
+    let e = open();
+    assert_eq!(
+        e.get_settings().unwrap().retention_policy,
+        RetentionPolicy::Days30
+    );
+    assert_eq!(e.get_settings().unwrap().max_item_bytes, 50 * 1024 * 1024);
+    let patch = SettingsPatch {
+        retention_policy: Some(RetentionPolicy::Days7),
+        max_item_bytes: Some(9),
+        ignored_apps: Some(vec!["blocked".into()]),
+        link_previews: Some(false),
+        sound_enabled: Some(true),
+        ..Default::default()
+    };
+    let settings = e.update_settings(patch).unwrap();
+    assert_eq!(settings.retention_policy, RetentionPolicy::Days7);
+    assert_eq!(settings.max_item_bytes, 9);
+    assert!(!settings.link_previews);
+    assert!(settings.sound_enabled);
+    assert_eq!(settings.ignored_apps, ["blocked"]);
+    for app in [
+        "Blocked",
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+    ] {
+        assert_eq!(
+            e.ingest(snapshot("secret", app)).unwrap(),
+            IngestResult::Ignored(IgnoreReason::IgnoredApp)
+        );
+    }
+    for sensitive in [
+        RawClipboardSnapshot {
+            concealed: true,
+            ..snapshot("secret", "ok")
+        },
+        RawClipboardSnapshot {
+            transient: true,
+            ..snapshot("secret", "ok")
+        },
+        RawClipboardSnapshot {
+            auto_generated: true,
+            ..snapshot("secret", "ok")
+        },
+    ] {
+        assert_eq!(
+            e.ingest(sensitive).unwrap(),
+            IngestResult::Ignored(IgnoreReason::Sensitive)
+        );
+    }
+    assert_eq!(
+        e.ingest(snapshot("0123456789", "ok")).unwrap(),
+        IngestResult::Ignored(IgnoreReason::TooLarge)
+    );
+    e.set_capture_paused(Some(i64::MAX)).unwrap();
+    drop(e);
+    let e = open();
+    assert_eq!(e.get_settings().unwrap(), settings);
+    assert!(e.is_capture_paused().unwrap());
+    assert_eq!(
+        e.ingest(snapshot("ok", "ok")).unwrap(),
+        IngestResult::Ignored(IgnoreReason::Paused)
+    );
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 20;
+    e.set_capture_paused(Some(until)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(!e.is_capture_paused().unwrap());
+    assert!(
+        e.query_cards(QueryFilter::default())
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    inserted(e.ingest(snapshot("012345678", "ok")).unwrap());
+}
+
+#[test]
+fn cursor_handles_identical_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    for n in 0..7 {
+        inserted(e.ingest(snapshot(&format!("item {n}"), "App")).unwrap());
+    }
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute("UPDATE items SET updated_at=42", []).unwrap();
+    let all = search(&e, "item");
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = e
+            .query_cards(QueryFilter {
+                query: Some("item".into()),
+                cursor,
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        seen.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 7);
+    assert_eq!(seen, all);
+    assert!(seen.windows(2).all(|c| c[0].id > c[1].id));
+}
+
+#[test]
+fn maintenance_collects_expired_deleted_and_unreferenced_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let common = RichPayload {
+        format: RichFormat::Html,
+        data: b"<b>shared</b>".to_vec(),
+    };
+    let expired = inserted(
+        e.ingest(RawClipboardSnapshot {
+            rich: Some(common.clone()),
+            ..snapshot(&"a".repeat(17000), "App")
+        })
+        .unwrap(),
+    );
+    let deleted = inserted(e.ingest(snapshot(&"b".repeat(17000), "App")).unwrap());
+    let keep = inserted(
+        e.ingest(RawClipboardSnapshot {
+            rich: Some(common.clone()),
+            ..snapshot("keep", "App")
+        })
+        .unwrap(),
+    );
+    let blob = |bytes: &[u8]| {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        dir.path().join("blobs").join(&hash[..2]).join(hash)
+    };
+    let orphan = blob(b"orphan");
+    std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    std::fs::write(&orphan, b"orphan").unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute("UPDATE items SET updated_at=0 WHERE id=?", [&expired.id])
+        .unwrap();
+    e.delete_item(&deleted.id).unwrap();
+    e.run_maintenance_gc().unwrap();
+    assert_eq!(search(&e, ""), [keep]);
+    assert!(!blob("a".repeat(17000).as_bytes()).exists());
+    assert!(!blob("b".repeat(17000).as_bytes()).exists());
+    assert!(!orphan.exists());
+    assert!(blob(&common.data).is_file());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    e.clear_history().unwrap();
+    assert!(!blob(&common.data).exists());
+}
+
+#[test]
+fn concurrent_handles_deduplicate_and_gc_preserves_live_payload() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let handles: Vec<_> = (0..4)
+        .map(|_| PasteEngine::open(dir.path(), "device", None).unwrap())
+        .collect();
+    let barrier = Arc::new(Barrier::new(handles.len()));
+    let body = "long concurrent 简体中文".repeat(1500);
+    let results = std::thread::scope(|scope| {
+        let threads: Vec<_> = handles
+            .iter()
+            .map(|e| {
+                let barrier = barrier.clone();
+                let body = &body;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result = e.ingest(snapshot(body, "Writer")).unwrap();
+                    e.run_maintenance_gc().unwrap();
+                    result
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, IngestResult::Inserted(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, IngestResult::Bumped(_)))
+            .count(),
+        3
+    );
+    let page = search(&handles[0], "简体中文");
+    assert_eq!(page.len(), 1);
+    assert_eq!(
+        handles[0].load_item_detail(&page[0].id).unwrap(),
+        ItemDetail::Text {
+            text: body,
+            rich: None
+        }
+    );
+}
+
+#[test]
+fn callbacks_can_reenter_and_only_observe_committed_changes() {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    #[derive(Default)]
+    struct Observer {
+        engine: OnceLock<Weak<PasteEngine>>,
+        updates: Mutex<Vec<String>>,
+        history_sizes: Mutex<Vec<usize>>,
+    }
+    impl EngineEventListener for Observer {
+        fn on_item_updated(&self, c: CardSummary) {
+            let engine = self.engine.get().unwrap().upgrade().unwrap();
+            assert_eq!(search(&engine, "")[0], c);
+            self.updates.lock().unwrap().push(c.id);
+        }
+        fn on_history_changed(&self) {
+            let engine = self.engine.get().unwrap().upgrade().unwrap();
+            self.history_sizes
+                .lock()
+                .unwrap()
+                .push(search(&engine, "").len());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let observer = Arc::new(Observer::default());
+    let e = Arc::new(PasteEngine::open(dir.path(), "device", Some(observer.clone())).unwrap());
+    observer.engine.set(Arc::downgrade(&e)).unwrap();
+    let card = inserted(e.ingest(snapshot("https://example.org", "Web")).unwrap());
+    let ignored = e.ingest(RawClipboardSnapshot::default()).unwrap();
+    assert_eq!(ignored, IngestResult::Ignored(IgnoreReason::Empty));
+    assert!(
+        e.update_link_metadata(&card.id, None, Some("../other".into()))
+            .is_err()
+    );
+    e.update_link_metadata(&card.id, Some("更新".into()), None)
+        .unwrap();
+    e.delete_item(&card.id).unwrap();
+    assert!(matches!(
+        e.update_link_metadata(&card.id, None, None),
+        Err(PasteError::NotFound)
+    ));
+    e.run_maintenance_gc().unwrap();
+    e.clear_history().unwrap();
+    assert_eq!(
+        observer.updates.lock().unwrap().as_slice(),
+        [card.id.as_str(), card.id.as_str()]
+    );
+    assert_eq!(*observer.history_sizes.lock().unwrap(), [0, 0, 0]);
+}
+
+#[test]
+fn retention_policies_use_last_copy_and_preserve_referenced_favicons() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    let link = inserted(
+        e.ingest(snapshot("https://example.org/a/b?x=1", "Web"))
+            .unwrap(),
+    );
+    let rich = RichPayload {
+        format: RichFormat::Html,
+        data: vec![1, 3, 5],
+    };
+    let hash = blake3::hash(&rich.data).to_hex().to_string();
+    let path = dir.path().join("blobs").join(&hash[..2]).join(&hash);
+    let blob_owner = inserted(
+        e.ingest(RawClipboardSnapshot {
+            rich: Some(rich),
+            ..snapshot("owner", "App")
+        })
+        .unwrap(),
+    );
+    e.update_link_metadata(&link.id, Some("Title".into()), Some(hash.clone()))
+        .unwrap();
+    e.delete_item(&blob_owner.id).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    db.execute(
+        "UPDATE items SET updated_at=? WHERE id=?",
+        rusqlite::params![now - 2 * 86_400_000, link.id],
+    )
+    .unwrap();
+    for policy in [
+        RetentionPolicy::Forever,
+        RetentionPolicy::Days30,
+        RetentionPolicy::Days7,
+    ] {
+        e.update_settings(SettingsPatch {
+            retention_policy: Some(policy),
+            ..Default::default()
+        })
+        .unwrap();
+        e.run_maintenance_gc().unwrap();
+        assert!(path.exists());
+        let ItemDetail::Link {
+            url,
+            domain,
+            path: link_path,
+            title,
+            favicon_blob_hash,
+        } = e.load_item_detail(&link.id).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (url.as_str(), domain.as_str(), link_path.as_str()),
+            ("https://example.org/a/b?x=1", "example.org", "/a/b")
+        );
+        assert_eq!(title.as_deref(), Some("Title"));
+        assert_eq!(favicon_blob_hash.as_deref(), Some(hash.as_str()));
+    }
+    e.update_settings(SettingsPatch {
+        retention_policy: Some(RetentionPolicy::Hours24),
+        ..Default::default()
+    })
+    .unwrap();
+    e.run_maintenance_gc().unwrap();
+    assert!(!path.exists());
+    assert!(search(&e, "example").is_empty());
+}
+
+#[test]
+fn search_treats_fts_punctuation_as_literal_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let c = inserted(e.ingest(snapshot("SQL \"A\" OR B* #123", "App")).unwrap());
+    for term in ["\"A\"", "B* #", "#123"] {
+        assert_eq!(search(&e, term)[0].id, c.id);
+    }
+    assert!(search(&e, "OR missing").is_empty());
+}
+
+#[test]
+fn link_summary_is_bounded_and_detail_preserves_the_original_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let domain = "longhost.".repeat(90) + "example.com";
+    let path = "/".to_owned() + &"segment/".repeat(3000);
+    let url = format!("https://{domain}{path}");
+    let card = inserted(e.ingest(snapshot(&url, "Browser")).unwrap());
+    let CardMetadata::Link {
+        domain: label,
+        path: summary_path,
+        ..
+    } = card.metadata
+    else {
+        panic!()
+    };
+    assert!(label.chars().count() <= 512 && summary_path.chars().count() <= 512);
+    let ItemDetail::Link {
+        url: loaded,
+        path: full_path,
+        domain: full_domain,
+        ..
+    } = e.load_item_detail(&card.id).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((loaded, full_path, full_domain), (url, path, domain));
+}
+
+#[test]
+fn long_link_search_bounds_body_and_preserves_source_and_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let mut url = String::from("https://example.org/");
+    let marker = "in-bounds";
+    url.push_str(&"x".repeat(32 * 1024 - 1 - url.len() - marker.len()));
+    url.push_str(marker);
+    url.push_str("界外部-tailmarker");
+    let card = inserted(e.ingest(snapshot(&url, "初始来源")).unwrap());
+    let check_index = || {
+        assert_eq!(search(&e, marker)[0].id, card.id);
+        assert!(search(&e, "界").is_empty());
+        assert!(search(&e, "tailmarker").is_empty());
+    };
+    check_index();
+    assert_eq!(search(&e, "初始来源")[0].id, card.id);
+    e.update_link_metadata(&card.id, Some("异步标题".into()), None)
+        .unwrap();
+    check_index();
+    assert_eq!(search(&e, "异步标题")[0].id, card.id);
+    assert!(matches!(
+        e.ingest(snapshot(&url, "新来源")).unwrap(),
+        IngestResult::Bumped(_)
+    ));
+    check_index();
+    assert_eq!(search(&e, "异步标题")[0].id, card.id);
+    assert_eq!(search(&e, "新来源")[0].id, card.id);
+    assert!(search(&e, "初始来源").is_empty());
+    assert!(
+        matches!(e.load_item_detail(&card.id).unwrap(), ItemDetail::Link {url: original,..} if original == url)
+    );
+}
+
+#[test]
+fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    // Lowercase İ expands from two UTF-8 bytes to three.
+    let body = "İ".repeat(16 * 1024) + "尾部标记";
+    let card = inserted(e.ingest(snapshot(&body, "Editor")).unwrap());
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    let index: String = db
+        .query_row(
+            "SELECT search_text FROM items WHERE id=?",
+            [&card.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let indexed_body = index.strip_suffix("\neditor").unwrap();
+    assert!(indexed_body.len() <= 32 * 1024);
+    assert!(indexed_body.len() >= 32 * 1024 - 3);
+    assert!(search(&e, "尾部标记").is_empty());
+    assert_eq!(search(&e, "editor")[0].id, card.id);
+    assert_eq!(
+        e.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: body,
+            rich: None
+        }
+    );
+}

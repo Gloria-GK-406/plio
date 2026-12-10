@@ -1,0 +1,317 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    Text,
+    Image,
+    Files,
+    Link,
+    Color,
+}
+
+impl ItemKind {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Files => "files",
+            Self::Link => "link",
+            Self::Color => "color",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RichFormat {
+    Rtf,
+    Html,
+}
+
+impl RichFormat {
+    pub(crate) fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Html => b"html",
+            Self::Rtf => b"rtf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichPayload {
+    pub format: RichFormat,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RawClipboardSnapshot {
+    pub source_app_id: String,
+    pub source_app_name: String,
+    pub text: Option<String>,
+    pub rich: Option<RichPayload>,
+    pub image: Option<Vec<u8>>,
+    pub files: Vec<String>,
+    pub concealed: bool,
+    pub transient: bool,
+    pub auto_generated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorMetadata {
+    pub hex: String,
+    pub rgba: [u8; 4],
+    /// Degrees, saturation (0..1), lightness (0..1).
+    pub hsl: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum CardMetadata {
+    Text {
+        characters: usize,
+        lines: usize,
+        rich_format: Option<RichFormat>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        format: String,
+    },
+    Files {
+        count: usize,
+        first_name: String,
+    },
+    Link {
+        domain: String,
+        path: String,
+        title: Option<String>,
+        favicon_blob_hash: Option<String>,
+    },
+    Color {
+        color: ColorMetadata,
+    },
+}
+
+impl CardMetadata {
+    pub fn kind(&self) -> ItemKind {
+        match self {
+            Self::Text { .. } => ItemKind::Text,
+            Self::Image { .. } => ItemKind::Image,
+            Self::Files { .. } => ItemKind::Files,
+            Self::Link { .. } => ItemKind::Link,
+            Self::Color { .. } => ItemKind::Color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardSummary {
+    pub id: String,
+    pub kind: ItemKind,
+    pub preview_text: String,
+    pub metadata: CardMetadata,
+    pub thumbnail_path: Option<PathBuf>,
+    pub source_app_id: String,
+    pub source_app_name: String,
+    pub byte_size: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReference {
+    pub path: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemDetail {
+    Text {
+        text: String,
+        rich: Option<RichPayload>,
+    },
+    Image {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        format: String,
+    },
+    Files {
+        files: Vec<FileReference>,
+    },
+    Link {
+        url: String,
+        domain: String,
+        path: String,
+        title: Option<String>,
+        favicon_blob_hash: Option<String>,
+    },
+    Color {
+        text: String,
+        color: ColorMetadata,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreReason {
+    Paused,
+    Sensitive,
+    IgnoredApp,
+    TooLarge,
+    Empty,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum IngestResult {
+    Inserted(CardSummary),
+    Bumped(CardSummary),
+    Ignored(IgnoreReason),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardCursor {
+    pub updated_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryFilter {
+    pub query: Option<String>,
+    pub kinds: Vec<ItemKind>,
+    pub source_app_ids: Vec<String>,
+    pub cursor: Option<CardCursor>,
+    pub limit: u32,
+}
+impl Default for QueryFilter {
+    fn default() -> Self {
+        Self {
+            query: None,
+            kinds: Vec::new(),
+            source_app_ids: Vec::new(),
+            cursor: None,
+            limit: 50,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CardPage {
+    pub items: Vec<CardSummary>,
+    pub next_cursor: Option<CardCursor>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceAppSummary {
+    pub id: String,
+    pub name: String,
+    pub count: u64,
+}
+
+pub trait EngineEventListener: Send + Sync {
+    fn on_item_updated(&self, card: CardSummary);
+    fn on_history_changed(&self);
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetentionPolicy {
+    Hours24,
+    Days7,
+    #[default]
+    Days30,
+    Forever,
+}
+
+impl RetentionPolicy {
+    pub(crate) fn millis(self) -> Option<i64> {
+        let days = match self {
+            Self::Hours24 => 1,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Forever => return None,
+        };
+        Some(days * 86_400_000)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub retention_policy: RetentionPolicy,
+    pub max_item_bytes: u64,
+    pub ignored_apps: Vec<String>,
+    pub link_previews: bool,
+    pub sound_enabled: bool,
+    pub launch_at_login: bool,
+    /// None selects the host platform's default shortcut.
+    pub shortcut: Option<String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            retention_policy: RetentionPolicy::Days30,
+            max_item_bytes: 50 * 1024 * 1024,
+            ignored_apps: Vec::new(),
+            link_previews: true,
+            sound_enabled: false,
+            launch_at_login: false,
+            shortcut: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SettingsPatch {
+    pub retention_policy: Option<RetentionPolicy>,
+    pub max_item_bytes: Option<u64>,
+    pub ignored_apps: Option<Vec<String>>,
+    pub link_previews: Option<bool>,
+    pub sound_enabled: Option<bool>,
+    pub launch_at_login: Option<bool>,
+    pub shortcut: Option<Option<String>>,
+}
+impl SettingsPatch {
+    pub(crate) fn apply(self, old: Settings) -> Settings {
+        Settings {
+            retention_policy: self.retention_policy.unwrap_or(old.retention_policy),
+            max_item_bytes: self.max_item_bytes.unwrap_or(old.max_item_bytes),
+            ignored_apps: self.ignored_apps.unwrap_or(old.ignored_apps),
+            link_previews: self.link_previews.unwrap_or(old.link_previews),
+            sound_enabled: self.sound_enabled.unwrap_or(old.sound_enabled),
+            launch_at_login: self.launch_at_login.unwrap_or(old.launch_at_login),
+            shortcut: self.shortcut.unwrap_or(old.shortcut),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PasteError {
+    #[error("item not found")]
+    NotFound,
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+impl From<rusqlite::Error> for PasteError {
+    fn from(e: rusqlite::Error) -> Self {
+        match e {
+            rusqlite::Error::QueryReturnedNoRows => Self::NotFound,
+            _ => Self::Storage(e.to_string()),
+        }
+    }
+}
+impl From<serde_json::Error> for PasteError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Storage(e.to_string())
+    }
+}
+impl From<image::ImageError> for PasteError {
+    fn from(e: image::ImageError) -> Self {
+        Self::InvalidInput(e.to_string())
+    }
+}
+pub type Result<T> = std::result::Result<T, PasteError>;
