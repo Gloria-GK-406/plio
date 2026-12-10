@@ -1,0 +1,124 @@
+mod schema;
+use core::{
+    CardPage, CardSummary, IngestResult, ItemDetail, QueryFilter, RawClipboardSnapshot, Result,
+    RetentionPolicy, Settings, SourceAppSummary,
+};
+use paste_core as core;
+use std::sync::Arc;
+
+uniffi::setup_scaffolding!();
+
+#[uniffi::export(callback_interface)]
+pub trait EngineEventListener: Send + Sync {
+    fn on_item_updated(&self, card: CardSummary);
+    fn on_history_changed(&self);
+}
+struct Listener(Box<dyn EngineEventListener>);
+impl core::EngineEventListener for Listener {
+    fn on_item_updated(&self, card: CardSummary) {
+        self.0.on_item_updated(card);
+    }
+    fn on_history_changed(&self) {
+        self.0.on_history_changed();
+    }
+}
+
+#[derive(uniffi::Enum)]
+pub enum ShortcutChange {
+    PlatformDefault,
+    Custom { value: String },
+}
+impl ShortcutChange {
+    fn into_override(self) -> Option<String> {
+        if let Self::Custom { value } = self {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+#[derive(uniffi::Record)]
+pub struct SettingsPatch {
+    #[uniffi(default = None)]
+    pub retention_policy: Option<RetentionPolicy>,
+    #[uniffi(default = None)]
+    pub max_item_bytes: Option<u64>,
+    #[uniffi(default = None)]
+    pub ignored_apps: Option<Vec<String>>,
+    #[uniffi(default = None)]
+    pub link_previews: Option<bool>,
+    #[uniffi(default = None)]
+    pub sound_enabled: Option<bool>,
+    #[uniffi(default = None)]
+    pub launch_at_login: Option<bool>,
+    #[uniffi(default = None)]
+    pub shortcut: Option<ShortcutChange>,
+}
+
+#[derive(uniffi::Object)]
+pub struct PasteEngine(core::PasteEngine);
+
+#[uniffi::export]
+impl PasteEngine {
+    #[uniffi::constructor]
+    pub fn open(
+        data_dir: String,
+        device_id: String,
+        event_listener: Option<Box<dyn EngineEventListener>>,
+    ) -> Result<Arc<Self>> {
+        let listener =
+            event_listener.map(|l| Arc::new(Listener(l)) as Arc<dyn core::EngineEventListener>);
+        Ok(Arc::new(Self(core::PasteEngine::open(
+            data_dir, device_id, listener,
+        )?)))
+    }
+    pub fn ingest(&self, snapshot: RawClipboardSnapshot) -> Result<IngestResult> {
+        self.0.ingest(snapshot)
+    }
+    pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
+        self.0.query_cards(filter)
+    }
+    pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
+        self.0.list_source_apps()
+    }
+    pub fn load_item_detail(&self, id: String) -> Result<ItemDetail> {
+        self.0.load_item_detail(&id)
+    }
+    pub fn delete_item(&self, id: String) -> Result<()> {
+        self.0.delete_item(&id)
+    }
+    pub fn clear_history(&self) -> Result<()> {
+        self.0.clear_history()
+    }
+    pub fn run_maintenance_gc(&self) -> Result<()> {
+        self.0.run_maintenance_gc()
+    }
+    pub fn get_settings(&self) -> Result<Settings> {
+        self.0.get_settings()
+    }
+    pub fn update_settings(&self, patch: SettingsPatch) -> Result<Settings> {
+        self.0.update_settings(core::SettingsPatch {
+            retention_policy: patch.retention_policy,
+            max_item_bytes: patch.max_item_bytes,
+            ignored_apps: patch.ignored_apps,
+            link_previews: patch.link_previews,
+            sound_enabled: patch.sound_enabled,
+            launch_at_login: patch.launch_at_login,
+            shortcut: patch.shortcut.map(ShortcutChange::into_override),
+        })
+    }
+    pub fn set_capture_paused(&self, until_epoch_ms: Option<i64>) -> Result<()> {
+        self.0.set_capture_paused(until_epoch_ms)
+    }
+    pub fn is_capture_paused(&self) -> Result<bool> {
+        self.0.is_capture_paused()
+    }
+    pub fn update_link_metadata(
+        &self,
+        id: String,
+        title: Option<String>,
+        favicon_blob_hash: Option<String>,
+    ) -> Result<()> {
+        self.0.update_link_metadata(&id, title, favicon_blob_hash)
+    }
+}

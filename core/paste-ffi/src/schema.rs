@@ -1,0 +1,218 @@
+//! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
+use paste_core::{
+    CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, FileReference, IgnoreReason,
+    IngestResult, ItemDetail, ItemKind, PasteError, QueryFilter, RawClipboardSnapshot,
+    RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary,
+};
+use std::path::PathBuf;
+
+type Count = usize;
+type Rgba = [u8; 4];
+type Hsl = [f32; 3];
+
+uniffi::custom_type!(Count, u64, { remote, lower: |n| n as u64, try_lift: |n| Ok(n.try_into()?) });
+uniffi::custom_type!(PathBuf, String, { remote, lower: |p| p.to_string_lossy().into_owned(), try_lift: |p| Ok(p.into()) });
+uniffi::custom_type!(Rgba, Vec<u8>, { remote, lower: |a| a.to_vec(), try_lift: |v| v.try_into().map_err(|_| uniffi::deps::anyhow::anyhow!("expected four RGBA components")) });
+uniffi::custom_type!(Hsl, Vec<f32>, { remote, lower: |a| a.to_vec(), try_lift: |v| v.try_into().map_err(|_| uniffi::deps::anyhow::anyhow!("expected three HSL components")) });
+
+#[uniffi::remote(Enum)]
+enum ItemKind {
+    Text,
+    Image,
+    Files,
+    Link,
+    Color,
+}
+
+#[uniffi::remote(Enum)]
+enum RichFormat {
+    Rtf,
+    Html,
+}
+
+#[uniffi::remote(Record)]
+struct RichPayload {
+    format: RichFormat,
+    data: Vec<u8>,
+}
+
+#[uniffi::remote(Record)]
+struct RawClipboardSnapshot {
+    source_app_id: String,
+    source_app_name: String,
+    #[uniffi(default = None)]
+    text: Option<String>,
+    #[uniffi(default = None)]
+    rich: Option<RichPayload>,
+    #[uniffi(default = None)]
+    image: Option<Vec<u8>>,
+    #[uniffi(default = [])]
+    files: Vec<String>,
+    #[uniffi(default = false)]
+    concealed: bool,
+    #[uniffi(default = false)]
+    transient: bool,
+    #[uniffi(default = false)]
+    auto_generated: bool,
+}
+
+#[uniffi::remote(Record)]
+struct ColorMetadata {
+    hex: String,
+    rgba: Rgba,
+    /// Degrees, saturation (0..1), lightness (0..1).
+    hsl: Hsl,
+}
+
+#[uniffi::remote(Enum)]
+enum CardMetadata {
+    Text {
+        characters: Count,
+        lines: Count,
+        rich_format: Option<RichFormat>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        format: String,
+    },
+    Files {
+        count: Count,
+        first_name: String,
+    },
+    Link {
+        domain: String,
+        path: String,
+        title: Option<String>,
+        favicon_blob_hash: Option<String>,
+    },
+    Color {
+        color: ColorMetadata,
+    },
+}
+
+#[uniffi::remote(Record)]
+struct CardSummary {
+    id: String,
+    kind: ItemKind,
+    preview_text: String,
+    metadata: CardMetadata,
+    thumbnail_path: Option<PathBuf>,
+    source_app_id: String,
+    source_app_name: String,
+    byte_size: u64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[uniffi::remote(Record)]
+struct FileReference {
+    path: String,
+    exists: bool,
+}
+
+#[uniffi::remote(Enum)]
+enum ItemDetail {
+    Text {
+        text: String,
+        rich: Option<RichPayload>,
+    },
+    Image {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        format: String,
+    },
+    Files {
+        files: Vec<FileReference>,
+    },
+    Link {
+        url: String,
+        domain: String,
+        path: String,
+        title: Option<String>,
+        favicon_blob_hash: Option<String>,
+    },
+    Color {
+        text: String,
+        color: ColorMetadata,
+    },
+}
+
+#[uniffi::remote(Enum)]
+enum IgnoreReason {
+    Paused,
+    Sensitive,
+    IgnoredApp,
+    TooLarge,
+    Empty,
+}
+
+#[uniffi::remote(Enum)]
+enum IngestResult {
+    Inserted(CardSummary),
+    Bumped(CardSummary),
+    Ignored(IgnoreReason),
+}
+
+#[uniffi::remote(Record)]
+struct CardCursor {
+    updated_at: i64,
+    id: String,
+}
+
+#[uniffi::remote(Record)]
+struct QueryFilter {
+    #[uniffi(default = None)]
+    query: Option<String>,
+    #[uniffi(default = [])]
+    kinds: Vec<ItemKind>,
+    #[uniffi(default = [])]
+    source_app_ids: Vec<String>,
+    #[uniffi(default = None)]
+    cursor: Option<CardCursor>,
+    #[uniffi(default = 50)]
+    limit: u32,
+}
+
+#[uniffi::remote(Record)]
+struct CardPage {
+    items: Vec<CardSummary>,
+    next_cursor: Option<CardCursor>,
+}
+
+#[uniffi::remote(Record)]
+struct SourceAppSummary {
+    id: String,
+    name: String,
+    count: u64,
+}
+
+#[uniffi::remote(Enum)]
+enum RetentionPolicy {
+    Hours24,
+    Days7,
+    Days30,
+    Forever,
+}
+
+#[uniffi::remote(Record)]
+struct Settings {
+    retention_policy: RetentionPolicy,
+    max_item_bytes: u64,
+    ignored_apps: Vec<String>,
+    link_previews: bool,
+    sound_enabled: bool,
+    launch_at_login: bool,
+    /// None selects the host platform's default shortcut.
+    shortcut: Option<String>,
+}
+
+#[uniffi::remote(Error)]
+#[uniffi(flat_error)]
+enum PasteError {
+    NotFound,
+    InvalidInput(String),
+    Storage(String),
+    Io(std::io::Error),
+}
