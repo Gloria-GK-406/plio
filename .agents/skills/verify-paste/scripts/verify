@@ -142,8 +142,18 @@ data=$(mktemp -d)
 "$helper" backup "$backup" | tee "$evidence/clipboard-backup.log"
 owns_board=1
 if [[ "$mode" == paste || "$mode" == fallback ]]; then
-    # Test event delivery with Paste's own TCC identity, independently of the HID driver.
-    paste_pid=$("$helper" launch-paste "$app" "$data")
+    launch_app="$app"
+    if [[ "$mode" == fallback ]]; then
+        # A dedicated unsigned-by-the-development-identity copy exercises denial without
+        # changing the installed app's Accessibility grant or the driver's HID grant.
+        launch_app="$scratch/PasteDenied.app"
+        /usr/bin/ditto "$app" "$launch_app"
+        /usr/bin/plutil -replace CFBundleIdentifier -string local.verify-paste.denied "$launch_app/Contents/Info.plist"
+        /usr/bin/codesign --force --sign - "$launch_app"
+        /usr/bin/codesign --verify --strict "$launch_app"
+        /usr/bin/codesign --display --verbose=2 "$launch_app" 2>"$evidence/denied-signature.log"
+    fi
+    paste_pid=$("$helper" launch-paste "$launch_app" "$data")
     /bin/ps -ww -o command= -p "$paste_pid" >"$evidence/paste-command.log"
 else
     "$app/Contents/MacOS/PasteApp" --data-dir "$data" >"$evidence/paste.log" 2>&1 &
@@ -268,7 +278,7 @@ capture() {
     expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify alpha'" 1
     target B copy '#2794D1'
     expect_sql "SELECT count(*) FROM items WHERE kind='color'" 1
-    target B copy 'https://example.org/'
+    target B plain 'https://example.org/'
     expect_sql "SELECT count(*) FROM items WHERE kind='link'" 1
     printf 'independent Paste E2E file\n' >"$file"
     target B file "$file"
@@ -311,7 +321,8 @@ if [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
     run_case E2E-05-public-link public_link
     run_case E2E-05-loopback loopback_link
     run_case E2E-11-settings-clear settings_clear
-    expected_cases=12
+    run_case E2E-11-copy-settings paste_preferences
+    expected_cases=13
     [[ -z "${PASTE_VERIFY_CASE:-}" ]] || expected_cases=1
     awk -v expected="$expected_cases" '$2 != 0 { fail=1 } END { exit (NR != expected || fail) }' "$evidence/journeys.tsv"
 elif [[ "$mode" == paste ]]; then
@@ -394,7 +405,7 @@ elif [[ "$mode" == fallback ]]; then
     "$helper" press "$paste_pid" AXButton '权限'
     sleep 0.26
     "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"
-    grep -Fq '未授权' "$evidence/fallback-permission-status.log"
+    grep -Fq 'AXButton | 授权…' "$evidence/fallback-permission-status.log"
     "$helper" close-window "$paste_pid" 'Paste 设置'
     target B copy 'paste verify permission fallback'
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify permission fallback'" 1

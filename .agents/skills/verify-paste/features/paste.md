@@ -11,13 +11,13 @@
 
 ## 用户入口（How to get to it）
 
-先聚焦 PasteTarget 的编辑区。按 `⇧⌘V` 呼出面板。输入字符或按 `⌘F` 开始搜索。在卡片上可双击、按回车、按数字快捷键或拖向接收区。
+先聚焦 PasteTarget 的编辑区。按 `⇧⌘V` 呼出面板。输入字符或按 `⌘F` 开始搜索。在卡片上可双击、按回车、按数字快捷键或拖向接收区。在设置的「快捷键」页可为数字 1–9 选择 Command、Option 或 Control，默认 Command。Shift 单独切换本次粘贴的纯文本模式。
 
 ## 使用 verify 驱动
 
 前置条件：完成 `capture` 基线。真实自动粘贴需要驱动和 Paste 均已授权。
 
-- E2E-03 运行 `.agents/skills/verify-paste/scripts/verify paste`，比较每次 `hotkey.log` 的 WindowServer 首次可见时延及目标前台 PID，逐条核对 `target-B.jsonl` 的 NSTextView 收件、普通和纯文本表示、`board-after-*.log` 自标记、自动收起和稳定历史数量。再用 `verify manual`，输入 `text` 选择类型建议，输入 `PasteTarget` 选择来源建议，继续键入 `alpha` 并检查结果和两种胶囊。截图对比放大镜居中与菜单跟随当前光标。在目标编辑区生成至少九项不同内容，逐次打开面板并验证 `⌘1` 至 `⌘9` 的每个真实收件值及面板关闭。
+- E2E-03 运行 `.agents/skills/verify-paste/scripts/verify paste`，比较每次 `hotkey.log` 的 WindowServer 首次可见时延及目标前台 PID，逐条核对 `target-B.jsonl` 的 NSTextView 收件、普通和纯文本表示、`board-after-*.log` 自标记、自动收起和稳定历史数量。再用 `verify manual`，输入 `text` 选择类型建议，输入 `PasteTarget` 选择来源建议，继续键入 `alpha` 并检查结果和两种胶囊。核对建议菜单与搜索框左侧对齐。方向键选择建议，回车添加令牌，退格依次删除查询字符和末尾令牌。在目标编辑区生成至少九项不同内容，逐次打开面板并验证 `⌘1` 至 `⌘9` 的每个真实收件值及面板关闭。
 - E2E-04 打开面板双击指定卡片，核对目标中的文本和收起。重新打开面板，依次将文本、图片和文件卡片拖到 PasteTarget 窗口的蓝色接收区。检查 `target-B.jsonl` 中的 `drop` 事件、内容字节及路径，图片导出带扩展名且位于 `blobs/` 外，真实文件为预期路径，每次投放后面板关闭。
 - E2E-06 用系统拼音输入源进入搜索，录下输入与未提交的候选，确认选词按键没有提前粘贴。提交中文后打开预览，依次按 Esc，确认只关闭预览、清搜索收回放大镜、关闭面板。记录目标未意外收到粘贴。
 - E2E-07 冷启动后先记录空历史画面。装载样本后输入不会命中的关键词，再添加及移除令牌，核对无结果状态中令牌仍可编辑且结果可以恢复。
