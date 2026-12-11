@@ -24,6 +24,45 @@ final class HistoryClearAction {
     }
 }
 
+enum DefaultIgnoredApps {
+    static let candidates: [String] = [
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword4",
+        "com.agilebits.onepassword-osx",
+        "com.bitwarden.desktop",
+        "com.bitwarden.desktop.mas",
+        "org.keepassxc.keepassxc"
+    ]
+
+    @MainActor
+    static func installed(
+        isInstalled: (String) -> Bool = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
+    ) -> [String] {
+        candidates.filter(isInstalled)
+    }
+
+    @MainActor
+    static func seedIfNeeded(
+        engine: PasteEngine,
+        current: Settings,
+        isInstalled: (String) -> Bool = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
+    ) throws -> Settings {
+        guard !current.ignoredAppsInitialized else { return current }
+        var merged = current.ignoredApps
+        for id in installed(isInstalled: isInstalled) {
+            if !merged.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+                merged.append(id)
+            }
+        }
+        return try engine.updateSettings(
+            patch: .init(ignoredApps: merged, ignoredAppsInitialized: true)
+        )
+    }
+}
+
 @MainActor
 public final class AppCoordinator {
     public let engine: PasteEngine
@@ -69,6 +108,9 @@ public final class AppCoordinator {
         onShowSettings = { [weak self] in self?.showSettings() }
         onShowPanel = { [weak self] in self?.togglePanel() }
         panelViewModel.onResumeCapture = { [weak self] in self?.setPaused(until: nil) }
+        panelViewModel.onPauseCapture = { [weak self] in self?.setPaused(until: .max) }
+        panelViewModel.onOpenSettings = { [weak self] in self?.onShowSettings() }
+        panelViewModel.onClearHistory = { [weak self] in self?.clearHistory.run() }
         panelViewModel.onCopyText = { [weak self] text in
             guard let self else { return }
             do { try executor.copyText(text) }
@@ -81,11 +123,12 @@ public final class AppCoordinator {
 
     public func start() throws {
         guard status == nil else { return }
-        let settings = try engine.getSettings()
+        let saved = try engine.getSettings()
+        let settings = (try? DefaultIgnoredApps.seedIfNeeded(engine: engine, current: saved)) ?? saved
         let paused = try engine.isCapturePaused()
         NSApp.setActivationPolicy(.accessory)
         status = StatusBarController(coordinator: self)
-        monitor.updateSettings(settings)
+        applySettings(settings)
         reflectPause(paused)
         do { try hotkeys.register(settings.shortcut) }
         catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
@@ -106,17 +149,29 @@ public final class AppCoordinator {
 
     public func togglePanel() {
         if panel == nil {
-            panel = PastePanelController(viewModel: panelViewModel) { [weak self] card in self?.onRequestPreview(card) }
+            let controller = PastePanelController(viewModel: panelViewModel) { [weak self] card in
+                self?.onRequestPreview(card)
+            }
+            controller.applySettings(monitor.settings)
+            panel = controller
         }
         panel?.toggle()
     }
 
+    private func applySettings(_ settings: Settings) {
+        monitor.updateSettings(settings)
+        panelViewModel.applySettings(settings)
+        panel?.applySettings(settings)
+    }
+
     private func showSettings() {
         panel?.hide(animated: false)
+        let current = (try? DefaultIgnoredApps.seedIfNeeded(engine: engine, current: monitor.settings)) ?? monitor.settings
+        applySettings(current)
         if settingsWindow == nil {
-            let model = SettingsViewModel(engine: engine, settings: monitor.settings,
+            let model = SettingsViewModel(engine: engine, settings: current,
                                           register: hotkeys.register, login: LaunchAtLoginManager.apply)
-            model.onSave = monitor.updateSettings
+            model.onSave = { [weak self] updated in self?.applySettings(updated) }
             settingsWindow = SettingsWindowController(model: model, history: clearHistory)
         }
         settingsWindow?.show()

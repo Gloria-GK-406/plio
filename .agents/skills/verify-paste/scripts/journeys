@@ -218,16 +218,16 @@ settings_clear() {
     menu_item '打开设置…'
     snapshot_ax settings-general
     grep -Fq '提示音' "$evidence/settings-general.ax.txt"
-    "$helper" press "$paste_pid" AXCheckBox @1
+    "$helper" press "$paste_pid" AXCheckBox '提示音'
     expect_sql "SELECT json_extract(settings,'$.sound_enabled') FROM config" 1
-    click_element "$paste_pid" AXRadioButton '历史与隐私'
-    snapshot_ax settings-history
-    "$helper" press "$paste_pid" AXCheckBox @0
+    click_element "$paste_pid" AXButton '隐私'
+    snapshot_ax settings-privacy
+    "$helper" press "$paste_pid" AXCheckBox '生成链接预览'
     expect_sql "SELECT json_extract(settings,'$.link_previews') FROM config" 0
     "$helper" close-window "$paste_pid" 'Paste 设置'
     disabled_network
     menu_item '打开设置…'
-    click_element "$paste_pid" AXRadioButton '历史与隐私'
+    click_element "$paste_pid" AXButton '通用'
     click_element "$paste_pid" AXButton '清空全部历史…'
     snapshot_ax clear-confirmation
     grep -Fq '清空全部剪贴板历史？' "$evidence/clear-confirmation.ax.txt"

@@ -15,7 +15,7 @@ let package = Package(
         .systemLibrary(name: "paste_ffiFFI", path: "Generated/paste_ffiFFI"),
         .target(name: "PasteCoreBridge", dependencies: ["paste_ffiFFI"], path: "Generated/PasteCoreBridge",
                 linkerSettings: [.unsafeFlags([root.appendingPathComponent("Libraries/libpaste_ffi.a").path])]),
-        .target(name: "PasteMacCore", dependencies: ["PasteCoreBridge"]),
+        .target(name: "PasteMacCore", dependencies: ["PasteCoreBridge"], resources: [.process("Sounds")]),
         .executableTarget(name: "PasteApp", dependencies: ["PasteMacCore"]),
         .testTarget(name: "PasteMacCoreTests", dependencies: ["PasteMacCore", "PasteCoreBridge"])
     ]

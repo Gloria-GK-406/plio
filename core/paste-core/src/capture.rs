@@ -3,21 +3,6 @@ use image::{GenericImageView, ImageFormat};
 use std::{io::Cursor, path::Path};
 use url::Url;
 
-const PASSWORD_MANAGERS: &[&str] = &[
-    "com.apple.Passwords",
-    "com.apple.keychainaccess",
-    "com.1password.1password",
-    "com.agilebits.onepassword7",
-    "com.agilebits.onepassword4",
-    "com.agilebits.onepassword-osx",
-    "com.bitwarden.desktop",
-    "com.bitwarden.desktop.mas",
-    "org.keepassxc.keepassxc",
-    "1Password.exe",
-    "Bitwarden.exe",
-    "KeePassXC.exe",
-];
-
 pub(crate) fn ignore(
     s: &RawClipboardSnapshot,
     settings: &Settings,
@@ -26,13 +11,15 @@ pub(crate) fn ignore(
     if paused {
         return Some(IgnoreReason::Paused);
     }
-    if s.concealed || s.transient || s.auto_generated {
+    if settings.ignore_concealed && s.concealed {
         return Some(IgnoreReason::Sensitive);
     }
-    if PASSWORD_MANAGERS
+    if settings.ignore_transient && (s.transient || s.auto_generated) {
+        return Some(IgnoreReason::Sensitive);
+    }
+    if settings
+        .ignored_apps
         .iter()
-        .copied()
-        .chain(settings.ignored_apps.iter().map(String::as_str))
         .any(|id| id.eq_ignore_ascii_case(&s.source_app_id))
     {
         return Some(IgnoreReason::IgnoredApp);

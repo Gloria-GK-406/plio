@@ -3,36 +3,265 @@ import Carbon.HIToolbox
 import PasteCoreBridge
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
+
+enum PreviewPopoverGeometry {
+    static let cornerRadius: CGFloat = 16
+    static let arrowWidth: CGFloat = 28
+    static let arrowHeight: CGFloat = 13
+    static let headerHeight: CGFloat = 38
+    static let footerHeight: CGFloat = 34
+    static let chromeHeight: CGFloat = headerHeight + footerHeight + 2
+    static let contentHorizontalInset: CGFloat = 8
+    static let imagePadding: CGFloat = 10
+    static let shadowInsetHorizontal: CGFloat = 26
+    static let shadowInsetTop: CGFloat = 26
+    static let shadowInsetBottom: CGFloat = 18
+
+    struct Placement: Equatable {
+        let windowFrame: CGRect
+        let bubbleSize: CGSize
+        let arrowX: CGFloat
+        let imageDisplaySize: CGSize?
+    }
+
+    static func placement(
+        visibleFrame: CGRect,
+        anchorRect: CGRect?,
+        parentFrame: CGRect,
+        metadata: CardMetadata? = nil,
+        backingScale: CGFloat = 2,
+        selectedCardLift: CGFloat = 0
+    ) -> Placement {
+        let horizontalMargin: CGFloat = 16
+        let topMargin: CGFloat = 16
+        let maxBubbleWidth = max(320, visibleFrame.width - horizontalMargin * 2)
+
+        let anchorMidX = anchorRect?.midX ?? parentFrame.midX
+        // Account for the selected card's upward hover/selection lift so the arrow tip rests right on its blue border.
+        let anchorTopY = anchorRect.map { $0.maxY + selectedCardLift } ?? (parentFrame.maxY + 2)
+
+        let availableAbove = visibleFrame.maxY - anchorTopY - arrowHeight - topMargin
+        let maxBubbleHeight = max(chromeHeight + 1, availableAbove)
+
+        let (bubbleWidth, bubbleHeight, imageDisplaySize) = preferredBubbleSize(
+            metadata: metadata,
+            visibleFrame: visibleFrame,
+            maxBubbleWidth: maxBubbleWidth,
+            maxBubbleHeight: maxBubbleHeight,
+            availableAbove: availableAbove,
+            backingScale: max(1, backingScale)
+        )
+
+        let minBubbleX = visibleFrame.minX + horizontalMargin
+        let maxBubbleX = max(minBubbleX, visibleFrame.maxX - bubbleWidth - horizontalMargin)
+        let bubbleMinX = min(max(anchorMidX - bubbleWidth / 2, minBubbleX), maxBubbleX).rounded()
+
+        let minArrowX = cornerRadius + arrowWidth / 2 + 6
+        let maxArrowX = max(minArrowX, bubbleWidth - cornerRadius - arrowWidth / 2 - 6)
+        let arrowX = min(max(anchorMidX - bubbleMinX, minArrowX), maxArrowX).rounded()
+
+        let minTipY = visibleFrame.minY + 12
+        let maxTipY = max(minTipY, visibleFrame.maxY - bubbleHeight - arrowHeight - topMargin)
+        let tipY = min(max(anchorTopY, minTipY), maxTipY).rounded()
+
+        let windowFrame = CGRect(
+            x: bubbleMinX - shadowInsetHorizontal,
+            y: tipY - shadowInsetBottom,
+            width: bubbleWidth + shadowInsetHorizontal * 2,
+            height: bubbleHeight + arrowHeight + shadowInsetTop + shadowInsetBottom
+        )
+        return Placement(
+            windowFrame: windowFrame,
+            bubbleSize: CGSize(width: bubbleWidth, height: bubbleHeight),
+            arrowX: arrowX,
+            imageDisplaySize: imageDisplaySize
+        )
+    }
+
+    private static func preferredBubbleSize(
+        metadata: CardMetadata?,
+        visibleFrame: CGRect,
+        maxBubbleWidth: CGFloat,
+        maxBubbleHeight: CGFloat,
+        availableAbove: CGFloat,
+        backingScale: CGFloat
+    ) -> (width: CGFloat, height: CGFloat, imageDisplaySize: CGSize?) {
+        switch metadata {
+        case let .image(pixelWidth, pixelHeight, _) where pixelWidth > 0 && pixelHeight > 0:
+            let naturalW = CGFloat(pixelWidth) / backingScale
+            let naturalH = CGFloat(pixelHeight) / backingScale
+            let maxContentW = min(maxBubbleWidth, max(640, (visibleFrame.width * 0.74).rounded()))
+            let maxContentH = min(maxBubbleHeight - chromeHeight, (visibleFrame.height * 0.56).rounded())
+            let maxImageW = max(120, maxContentW - imagePadding * 2)
+            let maxImageH = max(100, maxContentH - imagePadding * 2)
+
+            let fitScale = min(maxImageW / naturalW, maxImageH / naturalH)
+            let displayScale: CGFloat
+            if fitScale < 1 {
+                displayScale = fitScale
+            } else {
+                // Modestly enlarge small snippets while keeping distinct visual proportions per image.
+                displayScale = min(fitScale, 1.35)
+            }
+            let displayW = max(24, (naturalW * displayScale).rounded())
+            let displayH = max(24, (naturalH * displayScale).rounded())
+
+            let contentW = min(maxContentW, max(340, displayW + imagePadding * 2))
+            let contentH = min(maxContentH, max(148, displayH + imagePadding * 2))
+            return (contentW.rounded(), (contentH + chromeHeight).rounded(), CGSize(width: displayW, height: displayH))
+
+        case .image:
+            return (min(560, maxBubbleWidth), min(maxBubbleHeight, 380), nil)
+
+        case .link:
+            let targetW = min(maxBubbleWidth, min(920, max(640, (visibleFrame.width * 0.62).rounded())))
+            let targetH = min(maxBubbleHeight, min(600, max(440, (availableAbove * 0.86).rounded())))
+            return (targetW.rounded(), targetH.rounded(), nil)
+
+        case .files:
+            return (min(560, maxBubbleWidth), min(maxBubbleHeight, 360), nil)
+
+        case .color:
+            return (min(440, maxBubbleWidth), min(maxBubbleHeight, 320), nil)
+
+        case .text, .none:
+            return (min(580, maxBubbleWidth), min(440, maxBubbleHeight), nil)
+        }
+    }
+}
 
 @MainActor @Observable
 final class PreviewPanelController {
-    private let window = PasteNonActivatingPanel(contentRect: .zero)
+    private var window = PasteNonActivatingPanel(contentRect: .zero)
     private var loadTask: Task<Void, Never>?
+    private var presentTask: Task<Void, Never>?
+    private var dismissTask: Task<Void, Never>?
+    private var showGeneration: UInt64 = 0
+    private var mouseDownLocation: NSPoint?
+    private var handledExplicitAction = false
+    private var isDismissing = false
     private(set) var detail: ItemDetail?
-    var isVisible: Bool { window.isVisible }
+    private(set) var bubbleScale: CGFloat = 1
 
-    func show(_ card: CardSummary, parent: NSPanel, model: PanelViewModel) {
-        hide()
+    var isVisible: Bool { window.isVisible && !isDismissing }
+    var windowFrame: CGRect { window.frame }
+    var panelForTesting: PasteNonActivatingPanel { window }
+
+    func applySharingType(_ sharingType: NSWindow.SharingType) {
+        guard window.sharingType != sharingType else { return }
+        window.sharingType = sharingType
+        guard window.sharingType != sharingType else { return }
+        let wasVisible = window.isVisible
+        let parentWindow = window.parent
+        let currentFrame = window.frame
+        let oldContent = window.contentView
+        window.contentView = nil
+        parentWindow?.removeChildWindow(window)
+        window.orderOut(nil)
+        let replacement = PasteNonActivatingPanel(contentRect: currentFrame)
+        replacement.sharingType = sharingType
+        replacement.onCommandKey = window.onCommandKey
+        replacement.interceptKey = window.interceptKey
+        replacement.onBeforeMouseEvent = window.onBeforeMouseEvent
+        replacement.onAfterMouseEvent = window.onAfterMouseEvent
+        replacement.contentView = oldContent
+        window = replacement
+        if wasVisible, let parentWindow {
+            parentWindow.addChildWindow(window, ordered: .above)
+            window.level = .init(rawValue: parentWindow.level.rawValue + 1)
+            window.orderFront(nil)
+        }
+    }
+
+    func performInteractiveAction(_ action: () -> Void) {
+        handledExplicitAction = true
+        action()
+    }
+
+    func show(
+        _ card: CardSummary,
+        parent: NSPanel,
+        model: PanelViewModel,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
+        hide(animated: false)
+        showGeneration &+= 1
         let screen = parent.screen?.visibleFrame ?? parent.frame
-        let size = CGSize(width: min(700, screen.width - 32), height: min(470, screen.height - 32))
-        window.setFrame(
-            NSRect(
-                x: screen.midX - size.width / 2, y: screen.midY - size.height / 2,
-                width: size.width, height: size.height), display: false)
+        let scale = parent.backingScaleFactor > 0
+            ? parent.backingScaleFactor
+            : (parent.screen?.backingScaleFactor ?? 2)
+        let anchorRect = Self.cardScreenFrame(for: card.id, in: parent)
+        let placement = PreviewPopoverGeometry.placement(
+            visibleFrame: screen,
+            anchorRect: anchorRect,
+            parentFrame: parent.frame,
+            metadata: card.metadata,
+            backingScale: scale,
+            selectedCardLift: reduceMotion ? 0 : GlassCardView.selectedLift
+        )
+
+        isDismissing = false
+        bubbleScale = reduceMotion ? 1.0 : 0.18
+        applySharingType(parent.sharingType)
+        window.ignoresMouseEvents = false
+
         window.onCommandKey = (parent as? PasteNonActivatingPanel)?.onCommandKey
         window.interceptKey = { [weak model] event in
             guard [UInt16(kVK_Space), UInt16(kVK_Escape)].contains(event.keyCode) else { return false }
             model?.dispatch(.closePreview)
             return true
         }
-        let glass = NSGlassEffectView()
-        glass.cornerRadius = 22
-        glass.contentView = NSHostingView(
-            rootView: PreviewModalView(card: card, controller: self, model: model))
-        window.contentView = glass
+        window.onBeforeMouseEvent = { [weak self] event in
+            guard let self, event.type == .leftMouseDown else { return false }
+            self.handledExplicitAction = false
+            self.mouseDownLocation = event.locationInWindow
+            return false
+        }
+        window.onAfterMouseEvent = { [weak self, weak model] event in
+            guard let self, event.type == .leftMouseUp else { return }
+            let start = self.mouseDownLocation
+            let handledAction = self.handledExplicitAction
+            self.mouseDownLocation = nil
+            self.handledExplicitAction = false
+            guard !handledAction, self.isVisible, let start else { return }
+            let distance = hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y)
+            if distance <= 5 {
+                model?.dispatch(.closePreview)
+            }
+        }
+
+        let hosting = NSHostingView(
+            rootView: PreviewModalView(
+                card: card,
+                controller: self,
+                model: model,
+                placement: placement
+            ).modifier(PanelGlassWindowAppearance(window: window, deck: parent))
+        )
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        window.contentView = hosting
         parent.addChildWindow(window, ordered: .above)
         window.level = .init(rawValue: parent.level.rawValue + 1)
-        window.makeKeyAndOrderFront(nil)
+        window.setFrame(placement.windowFrame, display: true)
+        window.alphaValue = reduceMotion ? 1 : 0
+        // Keep the bottom deck as key window so its Liquid Glass tint never dims when preview opens.
+        window.orderFront(nil)
+
+        if !reduceMotion {
+            let generation = showGeneration
+            presentTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                guard let self, !Task.isCancelled, self.showGeneration == generation, self.isVisible else { return }
+                withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                    self.bubbleScale = 1.0
+                }
+                self.animateWindowAlpha(to: 1, duration: 0.10, timing: .easeOut)
+                self.presentTask = nil
+            }
+        }
+
         loadTask = Task { [weak self] in
             do {
                 repeat {
@@ -55,13 +284,146 @@ final class PreviewPanelController {
         }
     }
 
-    func hide() {
+    func hide(animated: Bool = false) {
+        showGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        presentTask?.cancel()
+        presentTask = nil
+        dismissTask?.cancel()
+        dismissTask = nil
+        mouseDownLocation = nil
+        handledExplicitAction = false
+        window.onBeforeMouseEvent = nil
+        window.onAfterMouseEvent = nil
+
+        guard animated, window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            finishHide()
+            return
+        }
+
+        isDismissing = true
+        window.ignoresMouseEvents = true
+        withAnimation(.easeIn(duration: 0.14)) {
+            bubbleScale = 0.18
+        }
+        animateWindowAlpha(to: 0, duration: 0.14, timing: .easeIn)
+        let generation = showGeneration
+        dismissTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, !Task.isCancelled, self.showGeneration == generation else { return }
+            self.finishHide()
+        }
+    }
+
+    private func animateWindowAlpha(to value: CGFloat, duration: TimeInterval, timing: CAMediaTimingFunctionName) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: timing)
+            window.animator().alphaValue = value
+        }
+    }
+
+    private func finishHide() {
+        isDismissing = false
+        dismissTask = nil
+        window.ignoresMouseEvents = false
         window.parent?.removeChildWindow(window)
         window.orderOut(nil)
+        window.alphaValue = 1
         window.contentView = nil
         detail = nil
+        bubbleScale = 1.0
+    }
+
+    isolated deinit {
+        loadTask?.cancel()
+        presentTask?.cancel()
+        dismissTask?.cancel()
+    }
+
+    private static func cardScreenFrame(for cardID: String, in parent: NSWindow) -> CGRect? {
+        guard let root = parent.contentView,
+              let sourceView = findCardSourceView(in: root, cardID: cardID) else { return nil }
+        let rectInWindow = sourceView.convert(sourceView.bounds, to: nil)
+        return parent.convertToScreen(rectInWindow)
+    }
+
+    private static func findCardSourceView(in view: NSView, cardID: String) -> CardDragSource.SourceView? {
+        if let source = view as? CardDragSource.SourceView, source.card?.card.id == cardID {
+            return source
+        }
+        for subview in view.subviews {
+            if let match = findCardSourceView(in: subview, cardID: cardID) {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
+private struct PreviewBubbleShape: Shape {
+    let cornerRadius: CGFloat
+    let arrowX: CGFloat
+    let arrowWidth: CGFloat
+    let arrowHeight: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(cornerRadius, rect.width / 2, (rect.height - arrowHeight) / 2)
+        let bodyBottom = rect.maxY - arrowHeight
+        let clampedArrowX = min(max(r + arrowWidth / 2 + 4, arrowX), rect.maxX - r - arrowWidth / 2 - 4)
+        let arrowLeft = clampedArrowX - arrowWidth / 2
+        let arrowRight = clampedArrowX + arrowWidth / 2
+
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: rect.maxX - r, y: rect.minY + r),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: bodyBottom - r))
+        path.addArc(
+            center: CGPoint(x: rect.maxX - r, y: bodyBottom - r),
+            radius: r,
+            startAngle: .degrees(0),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: arrowRight, y: bodyBottom))
+        path.addQuadCurve(
+            to: CGPoint(x: clampedArrowX + 2.5, y: rect.maxY - 1.5),
+            control: CGPoint(x: arrowRight - 4.5, y: bodyBottom)
+        )
+        path.addQuadCurve(
+            to: CGPoint(x: clampedArrowX - 2.5, y: rect.maxY - 1.5),
+            control: CGPoint(x: clampedArrowX, y: rect.maxY + 1.5)
+        )
+        path.addQuadCurve(
+            to: CGPoint(x: arrowLeft, y: bodyBottom),
+            control: CGPoint(x: arrowLeft + 4.5, y: bodyBottom)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + r, y: bodyBottom))
+        path.addArc(
+            center: CGPoint(x: rect.minX + r, y: bodyBottom - r),
+            radius: r,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addArc(
+            center: CGPoint(x: rect.minX + r, y: rect.minY + r),
+            radius: r,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        path.closeSubpath()
+        return path
     }
 }
 
@@ -69,114 +431,515 @@ private struct PreviewModalView: View {
     let card: CardSummary
     let controller: PreviewPanelController
     let model: PanelViewModel
+    let placement: PreviewPopoverGeometry.Placement
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label(card.kind.chineseLabel, systemImage: card.kind.symbolName).font(.title2.bold())
-                Spacer()
-                Button {
-                    model.dispatch(.closePreview)
-                } label: {
-                    Image(systemName: "xmark.circle")
-                }
-                .buttonStyle(.plain).accessibilityLabel("关闭预览")
-            }
-            if let detail = controller.detail {
-                content(detail)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    @State private var isCloseHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var effectiveScale: CGFloat {
+        reduceMotion ? 1.0 : controller.bubbleScale
     }
 
-    @ViewBuilder private func content(_ detail: ItemDetail) -> some View {
+    private var arrowAnchor: UnitPoint {
+        UnitPoint(x: placement.arrowX / placement.bubbleSize.width, y: 1)
+    }
+
+    private var totalBubbleSize: CGSize {
+        CGSize(
+            width: placement.bubbleSize.width,
+            height: placement.bubbleSize.height + PreviewPopoverGeometry.arrowHeight
+        )
+    }
+
+    private var bubbleShape: PreviewBubbleShape {
+        PreviewBubbleShape(
+            cornerRadius: PreviewPopoverGeometry.cornerRadius,
+            arrowX: placement.arrowX,
+            arrowWidth: PreviewPopoverGeometry.arrowWidth,
+            arrowHeight: PreviewPopoverGeometry.arrowHeight
+        )
+    }
+
+    var body: some View {
+        bubbleContent
+            .scaleEffect(effectiveScale, anchor: arrowAnchor)
+            .padding(.horizontal, PreviewPopoverGeometry.shadowInsetHorizontal)
+            .padding(.top, PreviewPopoverGeometry.shadowInsetTop)
+            .padding(.bottom, PreviewPopoverGeometry.shadowInsetBottom)
+    }
+
+    private var bubbleContent: some View {
+        ZStack {
+            PanelGlassBackground(shape: bubbleShape)
+
+            VStack(spacing: 0) {
+                headerBar
+                if !usesInsetFrame {
+                    Divider().opacity(0.24)
+                }
+                Group {
+                    if let detail = controller.detail {
+                        content(detail)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !usesInsetFrame {
+                    Divider().opacity(0.24)
+                }
+                footerBar
+            }
+            .padding(.bottom, PreviewPopoverGeometry.arrowHeight)
+            .clipShape(bubbleShape)
+        }
+        .frame(width: totalBubbleSize.width, height: totalBubbleSize.height)
+    }
+
+    private var usesInsetFrame: Bool {
+        card.kind == .image || card.kind == .link || card.kind == .text
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                controller.performInteractiveAction {
+                    model.dispatch(.closePreview)
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isCloseHovered ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.70))
+            }
+            .buttonStyle(.plain)
+            .onHover { isCloseHovered = $0 }
+            .accessibilityLabel("关闭预览")
+
+            Text(card.kind.localizedLabel)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            headerActions
+        }
+        .padding(.horizontal, 14)
+        .frame(height: PreviewPopoverGeometry.headerHeight)
+    }
+
+    @ViewBuilder
+    private var headerActions: some View {
+        switch card.kind {
+        case .link:
+            actionPill("在浏览器打开") {
+                controller.performInteractiveAction {
+                    model.openLink(cardID: card.id)
+                }
+            }
+        case .files:
+            actionPill("在 Finder 中显示") {
+                controller.performInteractiveAction {
+                    model.revealInFinder(cardID: card.id)
+                }
+            }
+        case .text, .image, .color:
+            EmptyView()
+        }
+    }
+
+    private func actionPill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(0.86))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+    }
+
+    @ViewBuilder
+    private func content(_ detail: ItemDetail) -> some View {
         switch detail {
         case .text(let text, _):
-            textContent(text)
-        case .image(let path, let width, let height, let format):
-            PreviewImage(url: URL(fileURLWithPath: path))
-            Text(
-                "\(width) × \(height) · \(ByteCountFormatter.string(fromByteCount: Int64(card.byteSize), countStyle: .file)) · \(format.uppercased())"
+            ScrollView {
+                Text(verbatim: text)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .background(
+                Color(nsColor: .textBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
+            )
+            .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
+        case .image(let path, _, _, _):
+            CheckerboardBackground(isDark: colorScheme == .dark, translucent: true)
+                .overlay {
+                    PreviewImage(
+                        url: URL(fileURLWithPath: path),
+                        maxDisplaySize: placement.imageDisplaySize
+                    )
+                    .padding(PreviewPopoverGeometry.imagePadding)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
+                )
+                .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
         case .files(let files):
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-                        HStack {
+                        HStack(spacing: 10) {
                             Image(
                                 nsImage: NSWorkspace.shared.icon(
                                     for: UTType(filenameExtension: (file.path as NSString).pathExtension) ?? .item)
                             )
-                            .resizable().frame(width: 24, height: 24)
-                            Text(verbatim: file.path).textSelection(.enabled)
+                            .resizable()
+                            .frame(width: 24, height: 24)
+                            Text(verbatim: file.path)
+                                .font(.system(size: 12.5))
+                                .textSelection(.enabled)
                             Spacer()
-                            Text(file.exists ? "存在" : "已失效").foregroundStyle(.secondary)
+                            Text(file.exists ? "存在" : "已失效")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(file.exists ? Color.secondary : Color.orange)
                         }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .padding(16)
+            }
+        case .link(let url, let domain, _, let title, let hash):
+            let metadata = latestLinkMetadata(fallbackTitle: title, fallbackHash: hash)
+            LinkWebPreviewView(
+                urlString: url,
+                domain: domain,
+                title: metadata.0,
+                faviconURL: metadata.1.flatMap { model.dataSource.blobURL(for: $0) },
+                onDismiss: { model.dispatch(.closePreview) }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
+            )
+            .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
+        case .color(_, let color):
+            let swatch = ColorSwatchFormatter(color: color)
+            VStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(swatch.swiftUIColor)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
+                    )
+                HStack(spacing: 8) {
+                    ForEach(swatch.copyValues, id: \.self) { value in
+                        Button(value) {
+                            controller.performInteractiveAction {
+                                model.onCopyText(value)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .help("复制 \(value)")
                     }
                 }
             }
-        case .link(let url, let domain, _, let title, let hash):
-            linkContent(url: url, domain: domain, title: title, hash: hash)
-        case .color(_, let color):
-            let swatch = ColorSwatchFormatter(color: color)
-            RoundedRectangle(cornerRadius: 12).fill(swatch.swiftUIColor)
-            HStack {
-                ForEach(swatch.copyValues, id: \.self) { value in
-                    Button(value) { model.onCopyText(value) }.help("复制 \(value)")
-                }
-            }
-        }
-    }
-    @ViewBuilder private func textContent(_ text: String) -> some View {
-        ScrollView {
-            Text(verbatim: text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        HStack {
-            if case .text(let characters, let lines, let rich) = card.metadata {
-                Text("\(characters) 字 · \(max(1, lines)) 行")
-                if let rich { Text(rich == .rtf ? "RTF" : "HTML") }
-            }
-            Spacer()
-            Button("粘贴纯文本") { model.pasteCard(id: card.id, plainText: true) }
-            Button("粘贴") { model.pasteCard(id: card.id) }
+            .padding(16)
         }
     }
 
-    @ViewBuilder private func linkContent(url: String, domain: String, title: String?, hash: String?)
-        -> some View
-    {
+    private func latestLinkMetadata(fallbackTitle: String?, fallbackHash: String?) -> (String?, String?) {
         let latest = model.cards.first { $0.id == card.id } ?? card
-        let metadata: (String?, String?) =
-            if case .link(_, _, let newTitle, let newHash) = latest.metadata {
-                (newTitle ?? title, newHash ?? hash)
-            } else { (title, hash) }
-        HStack {
-            if let hash = metadata.1, let url = model.dataSource.blobURL(for: hash) {
-                PreviewImage(url: url).frame(width: 28, height: 28)
-            }
-            Text(domain).foregroundStyle(.secondary)
+        if case .link(_, _, let newTitle, let newHash) = latest.metadata {
+            return (newTitle ?? fallbackTitle, newHash ?? fallbackHash)
         }
-        if let title = metadata.0 { Text(verbatim: title).font(.title2) }
-        ScrollView {
-            Text(verbatim: url).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        Button("在浏览器打开") { model.openLink(cardID: card.id) }
+        return (fallbackTitle, fallbackHash)
     }
 
+    private var footerBar: some View {
+        HStack {
+            Text(footerMetadataText)
+                .font(.system(size: 12, weight: .regular))
+                .lineLimit(1)
+            Spacer()
+            if !card.sourceAppName.isEmpty {
+                Text(card.sourceAppName)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(.primary.opacity(0.65))
+        .padding(.horizontal, 14)
+        .frame(height: PreviewPopoverGeometry.footerHeight)
+    }
+
+    private var footerMetadataText: String {
+        switch controller.detail {
+        case let .image(_, width, height, format):
+            return "\(width) × \(height) · \(ByteCountFormatter.string(fromByteCount: Int64(card.byteSize), countStyle: .file)) · \(format.uppercased())"
+        case let .files(files):
+            return "共 \(files.count) 个文件"
+        case let .color(_, color):
+            return color.hex.uppercased()
+        case let .link(url, _, _, _, _):
+            return url
+        case .text, .none:
+            switch card.metadata {
+            case let .text(characters, lines, _):
+                return "\(characters) 个字符 · \(max(1, lines)) 行"
+            case let .image(width, height, format):
+                return "\(width) × \(height) · \(format.uppercased())"
+            case let .link(domain, _, _, _):
+                return domain
+            case let .files(count, _):
+                return "共 \(count) 个文件"
+            case let .color(color):
+                return color.hex.uppercased()
+            }
+        }
+    }
+}
+
+private enum WebPreviewLoadState: Equatable {
+    case loading
+    case loaded
+    case failed(String)
+}
+
+private struct LinkWebPreviewView: View {
+    let urlString: String
+    let domain: String
+    let title: String?
+    let faviconURL: URL?
+    let onDismiss: () -> Void
+
+    @State private var loadState: WebPreviewLoadState = .loading
+
+    private var webURL: URL? {
+        Self.previewableURL(from: urlString)
+    }
+
+    static func previewableURL(from raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
+        return url
+    }
+
+    var body: some View {
+        ZStack {
+            if let webURL, case .failed = loadState {
+                fallbackView(url: webURL.absoluteString, failureMessage: failureReason)
+            } else if let webURL {
+                PreviewWebView(url: webURL, loadState: $loadState, onClickDismiss: onDismiss)
+                if case .loading = loadState {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在加载 \(domain)…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background { PanelGlassBackground(shape: RoundedRectangle(cornerRadius: 10)) }
+                    .allowsHitTesting(false)
+                }
+            } else {
+                fallbackView(url: urlString, failureMessage: nil)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var failureReason: String? {
+        if case let .failed(message) = loadState { return message }
+        return nil
+    }
+
+    private func fallbackView(url: String, failureMessage: String?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                if let faviconURL {
+                    PreviewImage(url: faviconURL, maxDisplaySize: CGSize(width: 24, height: 24))
+                        .frame(width: 24, height: 24)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                Text(domain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            if let title, !title.isEmpty {
+                Text(verbatim: title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+            if let failureMessage, !failureMessage.isEmpty {
+                Text("无法加载网页预览：\(failureMessage)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            ScrollView {
+                Text(verbatim: url)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private final class PreviewClickWebView: WKWebView {
+    var onClickDismiss: (() -> Void)?
+    private var mouseDownPoint: NSPoint?
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = event.locationInWindow
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let start = mouseDownPoint,
+           hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) <= 5 {
+            onClickDismiss?()
+        }
+        mouseDownPoint = nil
+    }
+}
+
+private struct PreviewWebView: NSViewRepresentable {
+    let url: URL
+    @Binding var loadState: WebPreviewLoadState
+    let onClickDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(loadState: $loadState)
+    }
+
+    func makeNSView(context: Context) -> PreviewClickWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.suppressesIncrementalRendering = false
+
+        let webView = PreviewClickWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsMagnification = false
+        webView.onClickDismiss = onClickDismiss
+        context.coordinator.loadedURL = url
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateNSView(_ webView: PreviewClickWebView, context: Context) {
+        webView.onClickDismiss = onClickDismiss
+        if context.coordinator.loadedURL != url {
+            context.coordinator.loadedURL = url
+            loadState = .loading
+            webView.stopLoading()
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    static func dismantleNSView(_ webView: PreviewClickWebView, coordinator: Coordinator) {
+        webView.onClickDismiss = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        @Binding var loadState: WebPreviewLoadState
+        var loadedURL: URL?
+
+        init(loadState: Binding<WebPreviewLoadState>) {
+            _loadState = loadState
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            loadState = .loading
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            loadState = .loaded
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            loadState = .loaded
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+            handleFailure(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+            handleFailure(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            loadState = .failed("网页渲染进程已中断")
+        }
+
+        private func handleFailure(_ error: any Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+                return
+            }
+            loadState = .failed(error.localizedDescription)
+        }
+    }
 }
 
 private struct PreviewImage: View {
     let url: URL
+    let maxDisplaySize: CGSize?
     @State private var image: NSImage?
+
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image).resizable().scaledToFit()
+                if let maxDisplaySize {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(maxWidth: maxDisplaySize.width, maxHeight: maxDisplaySize.height)
+                } else {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                }
             } else {
                 Image(systemName: "photo")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

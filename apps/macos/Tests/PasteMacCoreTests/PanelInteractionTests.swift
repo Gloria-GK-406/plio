@@ -58,15 +58,17 @@ private let sampleApps: [SourceAppSummary] = [
     #expect(PanelFocusMachine.reduce(state: &state, input: .moveSelection(delta: 1), cards: cards, sourceApps: sampleApps) == [.scrollToCard(id: "c2")])
     #expect(state == .browsing(selectedCardID: "c2"))
 
-    // Direct printable typing from browsing enters searching with highlighted suggestion
+    // Direct printable typing from browsing enters searching WITHOUT auto-highlighting suggestions
     let typeEffects = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "l"), cards: cards, sourceApps: sampleApps)
     #expect(typeEffects == [.reloadCards(.resetToFirst)])
     guard case let .searching(search) = state else { Issue.record("Expected searching state"); return }
     #expect(search.query == "l")
-    #expect(search.highlightedSuggestionID == SearchToken.kind(.link).id)
+    #expect(search.highlightedSuggestionID == nil)
     #expect(search.selectedCardID == "c2")
 
-    // Commit highlighted Link suggestion via Tab -> inline token, clears query
+    // Pressing Down highlights the first suggestion, then Tab commits it as an inline token
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: cards, sourceApps: sampleApps)
+    #expect(state.searchState?.highlightedSuggestionID == SearchToken.kind(.link).id)
     let commitEffects = PanelFocusMachine.reduce(state: &state, input: .commitHighlightedSuggestion(hasMarkedText: false), cards: cards, sourceApps: sampleApps)
     #expect(commitEffects == [.reloadCards(.resetToFirst)])
     #expect(state.searchState?.tokens == [.kind(.link)])
@@ -141,9 +143,13 @@ func suggestionMatcherSupportsBilingualKinds(query: String, expectedKind: ItemKi
 }
 
 @Test func suggestionMatcherMatchesSourceAppsAndBuildsCombinedQueryFilter() {
+    // Typing "纯" must NOT falsely suggest Text
+    #expect(SuggestionMatcher.match(query: "纯", excluding: [], sourceApps: sampleApps).isEmpty)
+
     let appHits = SuggestionMatcher.match(query: "saf", excluding: [], sourceApps: sampleApps)
     #expect(appHits.first?.token == .sourceApp(id: "com.apple.Safari", name: "Safari"))
     #expect(appHits.first?.matchedPrefixLength == 3)
+    #expect(appHits.first?.subtitle.isEmpty == true)
 
     // Already selected tokens are excluded
     let excluded = SuggestionMatcher.match(
@@ -161,13 +167,18 @@ func suggestionMatcherSupportsBilingualKinds(query: String, expectedKind: ItemKi
     let cards = [makeCard(id: "c1")]
     var state: PanelFocusState = .browsing(selectedCardID: "c1")
     _ = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "link"), cards: cards, sourceApps: sampleApps)
-    // Enter with highlighted suggestion turns it into a token rather than pasting
+    // Without explicitly highlighting a suggestion, Enter pastes the selected card instead of hijacking into a token
+    let directPaste = PanelFocusMachine.reduce(state: &state, input: .confirmPrimary(plainText: false, hasMarkedText: false), cards: cards, sourceApps: sampleApps)
+    #expect(directPaste == [.paste(id: "c1", plainText: false)])
+    // Explicitly highlighting via Down then pressing Enter commits the Link token
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: cards, sourceApps: sampleApps)
     let enterCommit = PanelFocusMachine.reduce(state: &state, input: .confirmPrimary(plainText: false, hasMarkedText: false), cards: cards, sourceApps: sampleApps)
     #expect(enterCommit == [.reloadCards(.resetToFirst)])
     #expect(state.searchState?.tokens == [.kind(.link)])
 
     // Add Safari token and free keyword
     _ = PanelFocusMachine.reduce(state: &state, input: .updateSearchQuery("saf"), cards: cards, sourceApps: sampleApps)
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: cards, sourceApps: sampleApps)
     _ = PanelFocusMachine.reduce(state: &state, input: .commitHighlightedSuggestion(hasMarkedText: false), cards: cards, sourceApps: sampleApps)
     _ = PanelFocusMachine.reduce(state: &state, input: .updateSearchQuery("  swift docs  "), cards: cards, sourceApps: sampleApps)
 
@@ -189,6 +200,9 @@ func suggestionMatcherSupportsBilingualKinds(query: String, expectedKind: ItemKi
     let cards = [makeCard(id: "c1")]
     var state: PanelFocusState = .browsing(selectedCardID: "c1")
     _ = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "link"), cards: cards, sourceApps: sampleApps)
+    #expect(state.searchState?.highlightedSuggestionID == nil)
+
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: cards, sourceApps: sampleApps)
     #expect(state.searchState?.highlightedSuggestionID == SearchToken.kind(.link).id)
 
     _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: -1), cards: cards, sourceApps: sampleApps)
@@ -408,17 +422,33 @@ private final class TrackingReceiver: EngineEventReceiver {
 // MARK: - 7. Layout Geometry & Color Contrast
 
 @Test func panelLayoutGeometryAndColorSwatchContrast() {
-    let standard = CGRect(x: 0, y: 25, width: 1440, height: 875)
+    let standard = CGRect(x: 0, y: 0, width: 1440, height: 900)
     let frame = PanelLayoutGeometry.panelFrame(for: standard)
-    #expect(frame.width == PanelLayoutGeometry.maxPanelWidth)
+    #expect(frame.width == standard.width - PanelLayoutGeometry.horizontalInset * 2)
     #expect(frame.height == PanelLayoutGeometry.panelHeight)
     #expect(frame.midX == standard.midX)
     #expect(frame.minY == standard.minY + PanelLayoutGeometry.bottomMargin)
 
-    let narrow = CGRect(x: 100, y: 0, width: 800, height: 600)
-    let narrowFrame = PanelLayoutGeometry.panelFrame(for: narrow)
-    #expect(narrowFrame.width == 800 - PanelLayoutGeometry.horizontalInset * 2)
-    #expect(narrowFrame.midX == narrow.midX)
+    let wide = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+    let wideFrame = PanelLayoutGeometry.panelFrame(for: wide)
+    #expect(wideFrame.width == 2560 - PanelLayoutGeometry.horizontalInset * 2)
+    #expect(wideFrame.midX == wide.midX)
+    #expect(wideFrame.minY == PanelLayoutGeometry.bottomMargin)
+    #expect(wideFrame.height == PanelLayoutGeometry.panelHeight)
+
+    let ultraNarrow = CGRect(x: 0, y: 0, width: 240, height: 600)
+    let clampedFrame = PanelLayoutGeometry.panelFrame(for: ultraNarrow)
+    #expect(clampedFrame.width == 320)
+
+    let sideBySide = [CGRect(x: 0, y: 0, width: 1728, height: 1117), CGRect(x: 1728, y: 0, width: 2560, height: 1440)]
+    #expect(!PanelLayoutGeometry.hasScreenBelow(sideBySide[0], among: sideBySide))
+    #expect(PanelLayoutGeometry.slideOffset(for: frame, hasScreenBelow: false) > 100)
+
+    let topScreen = CGRect(x: 0, y: 1080, width: 1920, height: 1080)
+    let bottomScreen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    #expect(PanelLayoutGeometry.hasScreenBelow(topScreen, among: [topScreen, bottomScreen]))
+    #expect(!PanelLayoutGeometry.hasScreenBelow(bottomScreen, among: [topScreen, bottomScreen]))
+    #expect(PanelLayoutGeometry.slideOffset(for: frame, hasScreenBelow: true) == 28)
 
     let lightSwatch = ColorSwatchFormatter(color: ColorMetadata(hex: "#ffffff", rgba: Data([255, 255, 255, 255]), hsl: [0, 0, 1]))
     #expect(lightSwatch.hexLabel == "#FFFFFF")
@@ -602,7 +632,22 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     }
     func isCapturePaused() async throws -> Bool { false }
     func getSettings() async throws -> Settings {
-        Settings(retentionPolicy: .days30, maxItemBytes: 50_000_000, ignoredApps: [], linkPreviews: true, soundEnabled: false, launchAtLogin: false, shortcut: nil)
+        Settings(
+            retentionPolicy: .days30,
+            maxItemBytes: 50_000_000,
+            ignoredApps: [],
+            linkPreviews: true,
+            soundEnabled: false,
+            launchAtLogin: false,
+            shortcut: nil,
+            pasteMode: .pasteToActiveApp,
+            alwaysPastePlainText: false,
+            quickPasteModifier: .command,
+            ignoreConcealed: true,
+            ignoreTransient: true,
+            showDuringScreenSharing: false,
+            ignoredAppsInitialized: false
+        )
     }
     func blobURL(for hash: String) -> URL? { nil }
 }
@@ -1205,7 +1250,8 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
                                timestamp: 0, windowNumber: panel.windowNumber, context: nil,
                                characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space)))
         panel.sendEvent(event)
-        #expect(!panel.isVisible)
+        #expect(!deck.preview.isVisible)
+        try await waitUntil { !panel.isVisible }
     }
     vm.dispatch(.requestPreview(cardID: nil))
     _ = await vm.executePaste(id: vm.cards[0].id)
@@ -1287,13 +1333,13 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
 
 
 @Test func highlightedSuggestionSurvivesSourceAppReordering() {
-    let apps = [SourceAppSummary(id: "one", name: "My Editor", count: 2),
-                SourceAppSummary(id: "two", name: "My Browser", count: 1)]
+    let apps = [SourceAppSummary(id: "one", name: "My Editor", count: 0),
+                SourceAppSummary(id: "two", name: "My Browser", count: 0)]
     var state: PanelFocusState = .browsing(selectedCardID: nil)
     _ = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "My"), cards: [], sourceApps: apps)
     _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: [], sourceApps: apps)
-    var refreshed = apps
-    refreshed[1].count = 5
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: [], sourceApps: apps)
+    let refreshed = [apps[1], apps[0]]
     _ = PanelFocusMachine.reduce(state: &state, input: .confirmPrimary(plainText: false, hasMarkedText: false),
                                  cards: [], sourceApps: refreshed)
     #expect(state.searchState?.tokens == [.sourceApp(id: "two", name: "My Browser")])
@@ -1304,6 +1350,8 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     let effects = PanelFocusMachine.reduce(state: &state, input: .removeToken(.kind(.link)), cards: [], sourceApps: [])
     #expect(effects == [.reloadCards(.resetToFirst)])
     #expect(state.searchState?.tokens == [])
+    #expect(state.searchState?.highlightedSuggestionID == nil)
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: [], sourceApps: [])
     #expect(state.searchState?.highlightedSuggestionID == SearchToken.kind(.link).id)
     _ = PanelFocusMachine.reduce(state: &state, input: .commitHighlightedSuggestion(hasMarkedText: false), cards: [], sourceApps: [])
     #expect(state.searchState?.tokens == [.kind(.link)])
@@ -1330,4 +1378,426 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     deck.toggle()
     await completion.value
     #expect(model.focusState.isVisible && deck.isVisible)
+}
+
+@MainActor @Test func panelRevealAnimationRespectsReduceMotionAndCompletesCleanly() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+
+    // Motion enabled: show() starts deck unrevealed and commits reveal smoothly after one frame
+    let animatedModel = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let animatedDeck = PastePanelController(viewModel: animatedModel, frontmostPID: { 1 }, reduceMotion: { false })
+    defer { animatedDeck.hide(animated: false) }
+    animatedDeck.show()
+    #expect(!animatedModel.isDeckRevealed)
+    try await waitUntil { animatedModel.isDeckRevealed }
+    #expect(animatedModel.isDeckRevealed)
+
+    // Reduce motion enabled: show() reveals immediately without staggered delay
+    let reducedModel = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let reducedDeck = PastePanelController(viewModel: reducedModel, frontmostPID: { 1 }, reduceMotion: { true })
+    defer { reducedDeck.hide(animated: false) }
+    reducedDeck.show()
+    #expect(reducedModel.isDeckRevealed)
+}
+
+@MainActor @Test func appIconCacheWritesRetinaResolutionPNG() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = AppIconCache(dataDirectory: dir)
+    let source = SourceApplication(id: "com.example.RetinaApp", name: "RetinaApp") {
+        NSImage(size: NSSize(width: 256, height: 256), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+    }
+    try cache.cache(source)
+    let url = try #require(cache.url(for: "com.example.RetinaApp"))
+    let rep = try #require(NSBitmapImageRep(data: try Data(contentsOf: url)))
+    #expect(rep.pixelsWide == 128)
+    #expect(rep.pixelsHigh == 128)
+}
+
+@MainActor @Test func modifierFlagsToggleShortcutBadgesAndShiftPlainTextActions() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let html = Data("<b>hello</b>".utf8)
+    guard case let .inserted(card) = try store.engine.ingest(snapshot: .init(
+        sourceAppId: "com.apple.Safari",
+        sourceAppName: "Safari",
+        text: "hello",
+        rich: .init(format: .html, data: html)
+    )) else {
+        Issue.record("Expected inserted rich text card")
+        return
+    }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+
+    // Plain-text drag strips HTML representation and keeps only plain string
+    let richDrag = try await backend.dragItems(id: card.id, plain: false)
+    #expect(richDrag.first?.data(forType: .html) == html)
+    let plainDrag = try await backend.dragItems(id: card.id, plain: true)
+    #expect(plainDrag.first?.string(forType: .string) == "hello")
+    #expect(plainDrag.first?.data(forType: .html) == nil)
+
+    var pasteCalls: [(String, Bool)] = []
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { id, plain, dismiss in
+        pasteCalls.append((id, plain))
+        dismiss()
+        return .pasted
+    }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: { 1 }, reduceMotion: { true })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 1 }
+
+    // Command toggles shortcut numbers; Shift toggles plain-text visual mode
+    deck.handleFlagsChangedForTesting([])
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+
+    deck.handleFlagsChangedForTesting([.command])
+    #expect(vm.isCommandPressed && !vm.isShiftPressed)
+
+    deck.handleFlagsChangedForTesting([.command, .shift])
+    #expect(vm.isCommandPressed && vm.isShiftPressed)
+
+    deck.handleFlagsChangedForTesting([.shift])
+    #expect(!vm.isCommandPressed && vm.isShiftPressed)
+
+    // Shift + double-click on the card triggers plainText = true paste
+    let window = try #require(deck.searchField.window)
+    let content = try #require(window.contentView)
+    func dragSource(in node: NSView) -> CardDragSource.SourceView? {
+        (node as? CardDragSource.SourceView) ?? node.subviews.lazy.compactMap { dragSource(in: $0) }.first
+    }
+    try await waitUntil { content.layoutSubtreeIfNeeded(); return dragSource(in: content) != nil }
+    let sourceView = try #require(dragSource(in: content))
+    let center = sourceView.convert(CGPoint(x: sourceView.bounds.midX, y: sourceView.bounds.midY), to: nil)
+    let shiftDoubleClick = try #require(NSEvent.mouseEvent(
+        with: .leftMouseUp,
+        location: center,
+        modifierFlags: [.shift],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber,
+        context: nil,
+        eventNumber: 0,
+        clickCount: 2,
+        pressure: 1
+    ))
+    sourceView.mouseUp(with: shiftDoubleClick)
+    try await waitUntil { pasteCalls.count == 1 }
+    #expect(pasteCalls.first?.0 == card.id)
+    #expect(pasteCalls.first?.1 == true)
+
+    // Hide clears modifier flags cleanly
+    deck.hide(animated: false)
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+}
+
+@MainActor @Test func mouseWheelMovesCardStripOverCardsAndPadding() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    for index in 1...20 {
+        _ = try store.engine.ingest(snapshot: .init(sourceAppId: "test.wheel.\(index)", sourceAppName: "Wheel Test \(index)",
+                                                   text: "Wheel sample \(index)"))
+    }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: { 1 }, reduceMotion: { true })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    let window = try #require(deck.searchField.window)
+    window.setContentSize(NSSize(width: 900, height: PanelLayoutGeometry.panelHeight))
+    let content = try #require(window.contentView)
+    func scrollView(in view: NSView, matching predicate: (NSScrollView) -> Bool) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, predicate(scroll) { return scroll }
+        for child in view.subviews {
+            if let scroll = scrollView(in: child, matching: predicate) { return scroll }
+        }
+        return nil
+    }
+    let isCardStrip: (NSScrollView) -> Bool = { ($0.documentView?.bounds.width ?? 0) > $0.contentView.bounds.width }
+    try await waitUntil {
+        content.layoutSubtreeIfNeeded()
+        return scrollView(in: content, matching: isCardStrip) != nil
+    }
+    let scroll = try #require(scrollView(in: content, matching: isCardStrip))
+    let clip = scroll.contentView
+    let viewport = clip.convert(clip.bounds, to: nil)
+    let primaryScreen = try #require(NSScreen.screens.first)
+
+    func wheel(_ delta: Int32, x: CGFloat, y: CGFloat, units: CGScrollEventUnit = .line, horizontal: Int32 = 0) throws {
+        let event = try #require(CGEvent(
+            scrollWheelEvent2Source: nil, units: units, wheelCount: 2, wheel1: delta, wheel2: horizontal, wheel3: 0
+        ))
+        let point = window.convertPoint(toScreen: NSPoint(x: x, y: y))
+        event.location = CGPoint(x: point.x, y: primaryScreen.frame.maxY - point.y)
+        window.sendEvent(try #require(NSEvent(cgEvent: event)))
+    }
+
+    let start = clip.bounds.minX
+    try wheel(-3, x: viewport.minX + 100, y: viewport.midY)
+    #expect(clip.bounds.minX > start)
+    let afterCard = clip.bounds.minX
+    try wheel(-3, x: viewport.minX + 5, y: viewport.minY + 4)
+    #expect(clip.bounds.minX > afterCard)
+    let afterPadding = clip.bounds.minX
+    try wheel(3, x: viewport.minX + 100, y: viewport.midY)
+    #expect(clip.bounds.minX < afterPadding)
+    let afterReverse = clip.bounds.minX
+    try wheel(-20, x: viewport.midX, y: viewport.midY, units: .pixel, horizontal: 1)
+    #expect(clip.bounds.minX > afterReverse)
+
+    let afterPreciseWheel = clip.bounds.minX
+    try wheel(-3, x: viewport.midX, y: viewport.maxY + 20)
+    #expect(clip.bounds.minX == afterPreciseWheel)
+    try wheel(100, x: viewport.midX, y: viewport.midY)
+    #expect(clip.bounds.minX == start)
+
+    vm.dispatch(.activateSearch(initialText: "Wheel"))
+    let isSuggestions: (NSScrollView) -> Bool = { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height + 1 }
+    try await waitUntil {
+        content.layoutSubtreeIfNeeded()
+        return !vm.currentSuggestions.isEmpty && scrollView(in: content, matching: isSuggestions) != nil
+    }
+    let suggestions = try #require(scrollView(in: content, matching: isSuggestions))
+    let suggestionBounds = suggestions.convert(suggestions.bounds, to: nil)
+    let searchScroll = try #require(scrollView(in: content, matching: isCardStrip))
+    let searchStart = searchScroll.contentView.bounds.minX
+    try wheel(-3, x: suggestionBounds.midX, y: suggestionBounds.midY)
+    #expect(searchScroll.contentView.bounds.minX == searchStart)
+    try wheel(-3, x: viewport.minX + 100, y: viewport.midY)
+    #expect(searchScroll.contentView.bounds.minX > searchStart)
+}
+
+@MainActor @Test func summonModifiersRemainSuppressedUntilReleasedAndSearchLineBreakPastesPlainText() throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(
+        viewModel: vm,
+        frontmostPID: { 1 },
+        reduceMotion: { true },
+        initialModifierFlags: { [.command, .shift] }
+    )
+    deck.show()
+    defer { deck.hide(animated: false) }
+
+    // Held Cmd+Shift from summon shortcut must NOT activate on entry
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    deck.handleFlagsChangedForTesting([.command, .shift])
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+
+    // Releasing Shift allows Shift to work on next press while Cmd stays suppressed until released
+    deck.handleFlagsChangedForTesting([.command])
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    deck.handleFlagsChangedForTesting([.command, .shift])
+    #expect(!vm.isCommandPressed && vm.isShiftPressed)
+
+    // Releasing both clears all latches so Cmd and Shift activate cleanly afterward
+    deck.handleFlagsChangedForTesting([])
+    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    deck.handleFlagsChangedForTesting([.command, .shift])
+    #expect(vm.isCommandPressed && vm.isShiftPressed)
+
+    // Search field Shift+Enter (`insertLineBreak:`) triggers plainText = true
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
+    let bridge = SearchFieldBridge()
+    bridge.field.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+    window.contentView?.addSubview(bridge.field)
+    var confirmedPlain: [Bool] = []
+    let fieldView = SearchTokenField(
+        bridge: bridge,
+        text: "abc",
+        isFocused: true,
+        hasHighlightedSuggestion: false,
+        placeholder: "",
+        onTextChange: { _ in },
+        onMoveSuggestion: { _ in },
+        onMoveSelection: { _ in },
+        onCommitSuggestion: { _ in },
+        onConfirmPrimary: { plain, _ in confirmedPlain.append(plain) },
+        onBackspaceWhenEmpty: { _ in },
+        onEscape: { _ in }
+    )
+    let coordinator = fieldView.makeCoordinator()
+    let editor = try #require(bridge.focus(in: window))
+    #expect(coordinator.control(bridge.field, textView: editor, doCommandBy: #selector(NSResponder.insertLineBreak(_:))) == true)
+    #expect(confirmedPlain == [true])
+}
+
+@Test func previewPopoverAnchorsAboveCardAndWordPrefixMatchesAppNames() {
+    let apps = [
+        SourceAppSummary(id: "com.google.Chrome", name: "Google Chrome", count: 0),
+        SourceAppSummary(id: "com.t3tools.t3code", name: "T3 Code (Nightly)", count: 0)
+    ]
+    let hits = SuggestionMatcher.match(query: "c", excluding: [], sourceApps: apps)
+    let chrome = hits.first { $0.token == .sourceApp(id: "com.google.Chrome", name: "Google Chrome") }
+    let t3 = hits.first { $0.token == .sourceApp(id: "com.t3tools.t3code", name: "T3 Code (Nightly)") }
+    #expect(chrome?.matchedOffset == 7 && chrome?.matchedLength == 1)
+    #expect(t3?.matchedOffset == 3 && t3?.matchedLength == 1)
+
+    let visible = CGRect(x: 0, y: 0, width: 1728, height: 1080)
+    let parent = CGRect(x: 10, y: 10, width: 1708, height: 298)
+
+    // Center card -> bubble centers above card and arrow points at card midX
+    let centerCard = CGRect(x: 750, y: 20, width: 222, height: 222)
+    let centered = PreviewPopoverGeometry.placement(visibleFrame: visible, anchorRect: centerCard, parentFrame: parent)
+    #expect(centered.windowFrame.height >= 430)
+    #expect(abs((centered.windowFrame.minX + PreviewPopoverGeometry.shadowInsetHorizontal + centered.arrowX) - centerCard.midX) <= 1)
+
+    // Left-edge card -> bubble clamps inside visibleFrame while arrow tracks left toward card
+    let leftCard = CGRect(x: 26, y: 20, width: 222, height: 222)
+    let leftPlaced = PreviewPopoverGeometry.placement(visibleFrame: visible, anchorRect: leftCard, parentFrame: parent)
+    #expect(leftPlaced.windowFrame.minX + PreviewPopoverGeometry.shadowInsetHorizontal >= visible.minX + 16)
+    #expect(leftPlaced.arrowX < leftPlaced.bubbleSize.width / 2)
+
+    // On a shorter screen, shrink the reading area so the tip still touches the selected border.
+    let shortScreen = CGRect(x: -1280, y: 0, width: 1280, height: 540)
+    let shortCard = centerCard.offsetBy(dx: -1280, dy: 0)
+    for lift: CGFloat in [0, 4] {
+        let placement = PreviewPopoverGeometry.placement(
+            visibleFrame: shortScreen, anchorRect: shortCard, parentFrame: parent,
+            selectedCardLift: lift
+        )
+        #expect(placement.windowFrame.minY + PreviewPopoverGeometry.shadowInsetBottom == shortCard.maxY + lift)
+        #expect(placement.windowFrame.maxY - PreviewPopoverGeometry.shadowInsetTop <= shortScreen.maxY)
+    }
+
+    // Adaptive image preview sizing: large wide banner vs compact wide snippet vs portrait vs link
+    let wideBanner = PreviewPopoverGeometry.placement(
+        visibleFrame: visible,
+        anchorRect: centerCard,
+        parentFrame: parent,
+        metadata: .image(width: 1970, height: 354, format: "png"),
+        backingScale: 2
+    )
+    let smallWide = PreviewPopoverGeometry.placement(
+        visibleFrame: visible,
+        anchorRect: centerCard,
+        parentFrame: parent,
+        metadata: .image(width: 616, height: 116, format: "png"),
+        backingScale: 2
+    )
+    let portrait = PreviewPopoverGeometry.placement(
+        visibleFrame: visible,
+        anchorRect: centerCard,
+        parentFrame: parent,
+        metadata: .image(width: 600, height: 1400, format: "png"),
+        backingScale: 2
+    )
+    let linkPreview = PreviewPopoverGeometry.placement(
+        visibleFrame: visible,
+        anchorRect: centerCard,
+        parentFrame: parent,
+        metadata: .link(domain: "example.com", path: "/", title: "Example", faviconBlobHash: nil),
+        backingScale: 2
+    )
+    #expect(wideBanner.bubbleSize.width > smallWide.bubbleSize.width + 200)
+    #expect(wideBanner.bubbleSize.width > wideBanner.bubbleSize.height * 2)
+    #expect(portrait.bubbleSize.height > portrait.bubbleSize.width)
+    #expect(linkPreview.bubbleSize.width >= 640 && linkPreview.bubbleSize.height >= 440)
+
+    // Built-in kind suggestions use cached system-language label with no right-hand subtitle
+    for kind in ItemKind.allKinds {
+        let kindHits = SuggestionMatcher.match(query: kind.englishLabel, excluding: [], sourceApps: [])
+        let match = kindHits.first { $0.token == .kind(kind) }
+        #expect(match?.title == kind.localizedLabel)
+        #expect(match?.subtitle.isEmpty == true)
+    }
+}
+
+@MainActor @Test func previewClickDismissesPreviewWithoutClosingDeck() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "com.apple.TextEdit", sourceAppName: "TextEdit", text: "Preview click older"))
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "com.apple.TextEdit", sourceAppName: "TextEdit", text: "Preview click test"))
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: { 1 }, reduceMotion: { true })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 2 }
+
+    vm.dispatch(.requestPreview(cardID: nil))
+    #expect(deck.preview.isVisible)
+
+    // Dragging > 5pt (e.g., text selection) keeps preview open
+    let previewWindow = deck.preview.panelForTesting
+    let dragStart = NSPoint(x: 120, y: 120)
+    let dragEnd = NSPoint(x: 180, y: 120)
+    let dragDown = try #require(NSEvent.mouseEvent(
+        with: .leftMouseDown, location: dragStart, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: previewWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+    ))
+    let dragUp = try #require(NSEvent.mouseEvent(
+        with: .leftMouseUp, location: dragEnd, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: previewWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+    ))
+    previewWindow.sendEvent(dragDown)
+    previewWindow.sendEvent(dragUp)
+    #expect(deck.preview.isVisible)
+
+    // Simple click cancels preview and keeps main deck open
+    let clickPoint = NSPoint(x: 140, y: 140)
+    let clickDown = try #require(NSEvent.mouseEvent(
+        with: .leftMouseDown, location: clickPoint, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: previewWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+    ))
+    let clickUp = try #require(NSEvent.mouseEvent(
+        with: .leftMouseUp, location: clickPoint, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: previewWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+    ))
+    previewWindow.sendEvent(clickDown)
+    previewWindow.sendEvent(clickUp)
+    #expect(!deck.preview.isVisible)
+    #expect(deck.isVisible)
+    if case .browsing = vm.focusState {
+        // expected
+    } else {
+        Issue.record("Expected browsing state after click-dismissing preview, got \(vm.focusState)")
+    }
+
+    // Reopen preview on first card, then click second card on main panel: closes preview AND selects second card
+    let firstID = vm.cards[0].id
+    let secondID = vm.cards[1].id
+    vm.dispatch(.selectCard(id: firstID))
+    vm.dispatch(.requestPreview(cardID: firstID))
+    #expect(deck.preview.isVisible)
+
+    let mainWindow = try #require(deck.searchField.window)
+    let mainContent = try #require(mainWindow.contentView)
+    func findCardSource(_ id: String, in view: NSView) -> CardDragSource.SourceView? {
+        if let source = view as? CardDragSource.SourceView, source.card?.card.id == id { return source }
+        return view.subviews.lazy.compactMap { findCardSource(id, in: $0) }.first
+    }
+    try await waitUntil { mainContent.layoutSubtreeIfNeeded(); return findCardSource(secondID, in: mainContent) != nil }
+    let secondView = try #require(findCardSource(secondID, in: mainContent))
+    let secondCenter = secondView.convert(NSPoint(x: secondView.bounds.midX, y: secondView.bounds.midY), to: nil)
+    let selectSecondDown = try #require(NSEvent.mouseEvent(
+        with: .leftMouseDown, location: secondCenter, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: mainWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+    ))
+    let selectSecondUp = try #require(NSEvent.mouseEvent(
+        with: .leftMouseUp, location: secondCenter, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: mainWindow.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+    ))
+    NSApp.sendEvent(selectSecondDown)
+    NSApp.sendEvent(selectSecondUp)
+    #expect(!deck.preview.isVisible)
+    #expect(vm.focusState == .browsing(selectedCardID: secondID))
 }

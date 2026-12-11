@@ -37,4 +37,4 @@ END;
 
 CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, paused_until INTEGER);
 INSERT OR IGNORE INTO config(id,settings) VALUES(1,'{}');
-PRAGMA user_version=2;
+PRAGMA user_version=3;

@@ -4,10 +4,10 @@ import SwiftUI
 import PasteCoreBridge
 
 public enum PanelLayoutGeometry {
-    public static let panelHeight: CGFloat = 278
-    public static let horizontalInset: CGFloat = 24
-    public static let bottomMargin: CGFloat = 14
-    public static let maxPanelWidth: CGFloat = 1360
+    public static let panelHeight: CGFloat = 298
+    public static let horizontalInset: CGFloat = 10
+    public static let bottomMargin: CGFloat = 10
+    public static let panelCornerRadius: CGFloat = 24
     public static let hudGapAbovePanel: CGFloat = 12
     public static let hudWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
 
@@ -15,12 +15,24 @@ public enum PanelLayoutGeometry {
         screens.first { $0.frame.contains(point) } ?? screens.first
     }
 
-    public static func panelFrame(for visibleFrame: CGRect) -> CGRect {
-        let availableWidth = max(320, visibleFrame.width - horizontalInset * 2)
-        let width = min(availableWidth, maxPanelWidth)
-        let originX = visibleFrame.midX - width / 2
-        let originY = visibleFrame.minY + bottomMargin
+    public static func panelFrame(for screenFrame: CGRect) -> CGRect {
+        let width = max(320, screenFrame.width - horizontalInset * 2)
+        let originX = screenFrame.minX + (screenFrame.width - width) / 2
+        let originY = screenFrame.minY + bottomMargin
         return CGRect(x: originX.rounded(), y: originY.rounded(), width: width.rounded(), height: panelHeight)
+    }
+
+    public static func hasScreenBelow(_ screenFrame: CGRect, among allFrames: [CGRect]) -> Bool {
+        allFrames.contains { other in
+            other != screenFrame
+                && other.maxY <= screenFrame.minY + 1
+                && other.maxX > screenFrame.minX
+                && other.minX < screenFrame.maxX
+        }
+    }
+
+    public static func slideOffset(for targetFrame: CGRect, hasScreenBelow: Bool) -> CGFloat {
+        hasScreenBelow ? 28 : (targetFrame.height * 0.72).rounded()
     }
 
     public static func hudFrame(
@@ -53,15 +65,22 @@ public final class PastePanelController {
         return controller
     }
     private let frontmostPID: () -> pid_t?
-    private let panel: PasteNonActivatingPanel
+    private var panel: PasteNonActivatingPanel
     private let searchFieldBridge = SearchFieldBridge()
     private let hudController = PasteHUDController()
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
+    private var globalFlagsMonitor: Any?
+    private var localFlagsMonitor: Any?
     private var hideGeneration: UInt64 = 0
+    private var restingPanelFrame: CGRect?
+    private var suppressedCommandUntilRelease = false
+    private var suppressedShiftUntilRelease = false
     private let reduceMotion: @MainActor () -> Bool
+    private let initialModifierFlags: @MainActor () -> NSEvent.ModifierFlags
     private let waitForFade: @MainActor () async throws -> Void
     private(set) var finishHiding: Task<Void, Never>?
+    private var revealTask: Task<Void, Never>?
 
     public convenience init(viewModel: PanelViewModel, previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
         self.init(viewModel: viewModel, frontmostPID: SourceApplication.frontmostPID, previewOpened: previewOpened)
@@ -69,37 +88,35 @@ public final class PastePanelController {
 
     init(viewModel: PanelViewModel, frontmostPID: @escaping () -> pid_t?,
          reduceMotion: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
-         waitForFade: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .milliseconds(120)) },
+         initialModifierFlags: @escaping @MainActor () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags },
+         waitForFade: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .milliseconds(160)) },
          previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
         self.viewModel = viewModel
         self.frontmostPID = frontmostPID
         self.reduceMotion = reduceMotion
+        self.initialModifierFlags = initialModifierFlags
         self.waitForFade = waitForFade
-        panel = PasteNonActivatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: PanelLayoutGeometry.panelHeight)
+        let initialSharingType: NSWindow.SharingType = viewModel.showDuringScreenSharing ? .readOnly : .none
+        panel = Self.makeDeckPanel(
+            frame: NSRect(x: 0, y: 0, width: 1280, height: PanelLayoutGeometry.panelHeight),
+            sharingType: initialSharingType,
+            viewModel: viewModel,
+            fieldBridge: searchFieldBridge
         )
-        let glassView = NSGlassEffectView()
-        glassView.style = .regular
-        glassView.cornerRadius = 26
-        let hosting = NSHostingView(rootView: GlassDeckView(viewModel: viewModel, fieldBridge: searchFieldBridge))
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        glassView.contentView = hosting
-        panel.contentView = glassView
-
-        panel.onCommandKey = { [weak self] event in
-            self?.handleCommandKey(event) ?? false
-        }
-        panel.onKeyDown = { [weak self] event in
-            self?.handlePanelKeyDown(event) ?? false
+        hudController.setSharingType(initialSharingType)
+        attachPanelCallbacks(to: panel)
+        viewModel.onSettingsUpdated = { [weak self] settings in
+            self?.applySettings(settings)
         }
         viewModel.onRequestPreview = { [weak self] card in
             guard let self else { return }
-            preview.show(card, parent: panel, model: self.viewModel)
+            searchFieldBridge.resignFocus(in: panel)
+            preview.show(card, parent: panel, model: self.viewModel, reduceMotion: self.reduceMotion())
             previewOpened(card)
         }
         viewModel.onClosePreview = { [weak self] in
             guard let self else { return }
-            previewController?.hide()
+            previewController?.hide(animated: !self.reduceMotion())
             panel.makeKey()
             if case .searching = self.viewModel.focusState { searchFieldBridge.focus(in: panel) }
         }
@@ -115,10 +132,78 @@ public final class PastePanelController {
     public var isVisible: Bool { panel.isVisible }
     var isHUDVisible: Bool { hudController.isVisible }
     var panelWindowLevel: NSWindow.Level { panel.level }
+    var panelSharingType: NSWindow.SharingType { panel.sharingType }
     var hudWindowLevel: NSWindow.Level { hudController.windowLevel }
+    var hudSharingType: NSWindow.SharingType { hudController.sharingType }
     var panelFrame: CGRect { panel.frame }
     var hudFrame: CGRect { hudController.frame }
     var searchField: FocusableSearchTextField { searchFieldBridge.field }
+
+    func applySettings(_ settings: PasteCoreBridge.Settings) {
+        let sharingType: NSWindow.SharingType = settings.showDuringScreenSharing ? .readOnly : .none
+        applySharingType(sharingType)
+        previewController?.applySharingType(sharingType)
+        hudController.setSharingType(sharingType)
+    }
+
+    private func applySharingType(_ sharingType: NSWindow.SharingType) {
+        guard panel.sharingType != sharingType else { return }
+        panel.sharingType = sharingType
+        // AppKit permanently locks NSWindow.sharingType once lowered to .none; rebuild the panel to re-enable sharing.
+        guard panel.sharingType != sharingType else { return }
+        previewController?.hide(animated: false)
+        let wasVisible = panel.isVisible
+        let currentFrame = panel.frame
+        let oldContent = panel.contentView
+        panel.contentView = nil
+        panel.orderOut(nil)
+        let replacement = PasteNonActivatingPanel(contentRect: currentFrame)
+        replacement.sharingType = sharingType
+        replacement.contentView = oldContent
+        attachPanelCallbacks(to: replacement)
+        panel = replacement
+        if wasVisible {
+            panel.orderFrontRegardless()
+            panel.makeKey()
+        }
+    }
+
+    private static func makeDeckPanel(
+        frame: NSRect,
+        sharingType: NSWindow.SharingType,
+        viewModel: PanelViewModel,
+        fieldBridge: SearchFieldBridge
+    ) -> PasteNonActivatingPanel {
+        let panel = PasteNonActivatingPanel(contentRect: frame)
+        panel.sharingType = sharingType
+        let glassView = NSGlassEffectView()
+        glassView.style = .regular
+        glassView.cornerRadius = PanelLayoutGeometry.panelCornerRadius
+        let hosting = NSHostingView(rootView: GlassDeckView(viewModel: viewModel, fieldBridge: fieldBridge))
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.wantsLayer = true
+        hosting.layer?.cornerRadius = PanelLayoutGeometry.panelCornerRadius
+        hosting.layer?.masksToBounds = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        glassView.contentView = hosting
+        panel.contentView = glassView
+        return panel
+    }
+
+    private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
+        target.interceptKey = { [weak self] event in
+            self?.handleQuickPasteKey(event) ?? false
+        }
+        target.onCommandKey = { [weak self] event in
+            self?.handleCommandKey(event) ?? false
+        }
+        target.onKeyDown = { [weak self] event in
+            self?.handlePanelKeyDown(event) ?? false
+        }
+        target.onFlagsChanged = { [weak self] flags in
+            self?.syncModifierFlags(flags)
+        }
+    }
 
     public func toggle() {
         if viewModel.focusState.isVisible {
@@ -132,19 +217,26 @@ public final class PastePanelController {
         hideGeneration &+= 1
         finishHiding?.cancel()
         finishHiding = nil
+        revealTask?.cancel()
+        revealTask = nil
     }
 
     public func show() {
+        let wasVisible = panel.isVisible
         invalidatePendingHide()
         let activeScreen = PanelLayoutGeometry.screen(containing: NSEvent.mouseLocation, screens: NSScreen.screens)
             ?? NSScreen.main
             ?? NSScreen.screens.first
-        let targetFrame = PanelLayoutGeometry.panelFrame(for: activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800))
+        let screenFrame = activeScreen?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let targetFrame = PanelLayoutGeometry.panelFrame(for: screenFrame)
+        restingPanelFrame = targetFrame
 
         viewModel.openPanel(targetPID: frontmostPID())
+        latchHeldSummonModifiers(initialModifierFlags())
         installOutsideClickMonitor()
 
         if reduceMotion() {
+            viewModel.completeRevealImmediately()
             panel.setFrame(targetFrame, display: true)
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.alphaValue = 1
@@ -154,19 +246,44 @@ public final class PastePanelController {
             return
         }
 
-        let startFrame = targetFrame.offsetBy(dx: 0, dy: -16)
-        panel.setFrame(startFrame, display: false)
-        panel.contentView?.layoutSubtreeIfNeeded()
-        panel.alphaValue = 0
+        let isInterruptingHide = wasVisible && panel.frame.width == targetFrame.width && panel.frame.minX == targetFrame.minX
+        if isInterruptingHide {
+            viewModel.completeRevealImmediately()
+        } else {
+            viewModel.prepareRevealAnimation()
+            let hasScreenBelow = PanelLayoutGeometry.hasScreenBelow(
+                screenFrame,
+                among: NSScreen.screens.map(\.frame)
+            )
+            let slideDistance = PanelLayoutGeometry.slideOffset(for: targetFrame, hasScreenBelow: hasScreenBelow)
+            let startFrame = targetFrame.offsetBy(dx: 0, dy: -slideDistance)
+            panel.setFrame(startFrame, display: false)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.alphaValue = 0
+        }
+
         panel.orderFrontRegardless()
         panel.makeKey()
         repositionLiveHUDIfNeeded(on: activeScreen, panelFrame: targetFrame)
 
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            context.allowsImplicitAnimation = true
             panel.animator().setFrame(targetFrame, display: true)
             panel.animator().alphaValue = 1
+        }
+
+        if !isInterruptingHide {
+            let revealGeneration = viewModel.revealGeneration
+            revealTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                guard let self, !Task.isCancelled,
+                      self.viewModel.revealGeneration == revealGeneration,
+                      self.viewModel.focusState.isVisible else { return }
+                self.viewModel.commitRevealAnimation()
+                self.revealTask = nil
+            }
         }
     }
 
@@ -177,22 +294,37 @@ public final class PastePanelController {
 
     public func hide(animated: Bool = true) {
         invalidatePendingHide()
+        suppressedCommandUntilRelease = false
+        suppressedShiftUntilRelease = false
         removeOutsideClickMonitor()
-        previewController?.hide()
+        previewController?.hide(animated: false)
         searchFieldBridge.resignFocus(in: panel)
         viewModel.closePanel()
-        guard panel.isVisible else { return }
+        guard panel.isVisible else {
+            restingPanelFrame = nil
+            viewModel.completeRevealImmediately()
+            return
+        }
 
         guard animated, !reduceMotion() else {
             panel.orderOut(nil)
             panel.alphaValue = 1
+            restingPanelFrame = nil
+            viewModel.completeRevealImmediately()
             return
         }
 
-        let endFrame = panel.frame.offsetBy(dx: 0, dy: -12)
+        let target = restingPanelFrame ?? panel.frame
+        let activeScreen = panel.screen ?? PanelLayoutGeometry.screen(containing: target.origin, screens: NSScreen.screens)
+        let hasScreenBelow = activeScreen.map { screen in
+            PanelLayoutGeometry.hasScreenBelow(screen.frame, among: NSScreen.screens.map(\.frame))
+        } ?? false
+        let slideDistance = PanelLayoutGeometry.slideOffset(for: target, hasScreenBelow: hasScreenBelow)
+        let endFrame = target.offsetBy(dx: 0, dy: -slideDistance)
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            context.allowsImplicitAnimation = true
             panel.animator().setFrame(endFrame, display: true)
             panel.animator().alphaValue = 0
         }
@@ -204,20 +336,47 @@ public final class PastePanelController {
                   !self.viewModel.focusState.isVisible else { return }
             self.panel.orderOut(nil)
             self.panel.alphaValue = 1
+            self.restingPanelFrame = nil
+            self.viewModel.completeRevealImmediately()
             self.finishHiding = nil
         }
     }
 
     public func showHUD(_ notice: HUDNotice) {
         let activeScreen = panel.isVisible
-            ? (panel.screen ?? PanelLayoutGeometry.screen(containing: panel.frame.origin, screens: NSScreen.screens))
+            ? (panel.screen ?? PanelLayoutGeometry.screen(containing: (restingPanelFrame ?? panel.frame).origin, screens: NSScreen.screens))
             : PanelLayoutGeometry.screen(containing: NSEvent.mouseLocation, screens: NSScreen.screens)
         let targetScreen = activeScreen ?? NSScreen.main ?? NSScreen.screens.first
-        hudController.show(notice, on: targetScreen, avoidingPanelFrame: panel.isVisible ? panel.frame : nil)
+        let avoidingFrame = panel.isVisible ? (restingPanelFrame ?? panel.frame) : nil
+        hudController.show(notice, deck: panel, on: targetScreen, avoidingPanelFrame: avoidingFrame, reduceMotion: reduceMotion())
     }
 
     func handlePanelKeyDownForTesting(_ event: NSEvent) -> Bool {
         handlePanelKeyDown(event)
+    }
+
+    func handleFlagsChangedForTesting(_ flags: NSEvent.ModifierFlags) {
+        syncModifierFlags(flags)
+    }
+
+    private func latchHeldSummonModifiers(_ rawFlags: NSEvent.ModifierFlags) {
+        let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
+        let modifier = viewModel.quickPasteModifier
+        suppressedCommandUntilRelease = flags.contains(modifier.eventFlag)
+        suppressedShiftUntilRelease = flags.contains(.shift)
+        viewModel.updateModifiers(command: false, shift: false)
+    }
+
+    private func syncModifierFlags(_ rawFlags: NSEvent.ModifierFlags) {
+        let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
+        let modifier = viewModel.quickPasteModifier
+        let rawQuickPaste = flags.contains(modifier.eventFlag) && flags.isDisjoint(with: modifier.excludedModifierFlags)
+        let rawShift = flags.contains(.shift) && flags.isDisjoint(with: modifier.excludedModifierFlags)
+        if !rawQuickPaste { suppressedCommandUntilRelease = false }
+        if !rawShift { suppressedShiftUntilRelease = false }
+        let quickPaste = rawQuickPaste && !suppressedCommandUntilRelease
+        let shift = rawShift && !suppressedShiftUntilRelease
+        viewModel.updateModifiers(command: quickPaste, shift: shift)
     }
 
     private func installOutsideClickMonitor() {
@@ -229,28 +388,53 @@ public final class PastePanelController {
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             MainActor.assumeIsolated {
-                if event.window?.level == .normal { self?.hide() }
+                guard let self else { return }
+                if case .previewing = self.viewModel.focusState, event.window === self.panel {
+                    self.viewModel.dispatch(.closePreview)
+                    return
+                }
+                if event.window?.level == .normal { self.hide() }
             }
+            return event
+        }
+        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.syncModifierFlags(event.modifierFlags) }
+        }
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.syncModifierFlags(event.modifierFlags) }
             return event
         }
     }
 
     private func removeOutsideClickMonitor() {
-        for monitor in [outsideClickMonitor, localClickMonitor].compactMap({ $0 }) {
+        for monitor in [outsideClickMonitor, localClickMonitor, globalFlagsMonitor, localFlagsMonitor].compactMap({ $0 }) {
             NSEvent.removeMonitor(monitor)
         }
         outsideClickMonitor = nil
         localClickMonitor = nil
+        globalFlagsMonitor = nil
+        localFlagsMonitor = nil
+    }
+
+    private func handleQuickPasteKey(_ event: NSEvent) -> Bool {
+        guard viewModel.focusState.isVisible else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let modifier = viewModel.quickPasteModifier
+        guard flags.contains(modifier.eventFlag),
+              flags.isDisjoint(with: modifier.excludedModifierFlags),
+              let slot = Self.quickPasteSlot(for: event.keyCode) else {
+            return false
+        }
+        let plain = flags.contains(.shift)
+        viewModel.dispatch(.quickPaste(slot: slot, plainText: plain))
+        return true
     }
 
     private func handleCommandKey(_ event: NSEvent) -> Bool {
+        if handleQuickPasteKey(event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else {
             return false
-        }
-        if let slot = Self.quickPasteSlot(for: event.keyCode) {
-            viewModel.dispatch(.quickPaste(slot: slot, plainText: flags.contains(.shift)))
-            return true
         }
         if event.keyCode == UInt16(kVK_ANSI_F), !flags.contains(.shift) {
             if case .browsing = viewModel.focusState {
@@ -263,6 +447,7 @@ public final class PastePanelController {
     }
 
     private func handlePanelKeyDown(_ event: NSEvent) -> Bool {
+        if handleQuickPasteKey(event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch viewModel.focusState {
         case .previewing:
@@ -293,7 +478,8 @@ public final class PastePanelController {
             viewModel.dispatch(.moveSelection(delta: 1))
             return true
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
-            viewModel.dispatch(.confirmPrimary(plainText: flags.contains(.shift), hasMarkedText: false))
+            let plain = flags.contains(.shift)
+            viewModel.dispatch(.confirmPrimary(plainText: plain, hasMarkedText: false))
             return true
         case UInt16(kVK_Space):
             viewModel.dispatch(.requestPreview(cardID: nil))
@@ -334,6 +520,8 @@ public final class PastePanelController {
     }
 
     isolated deinit {
+        revealTask?.cancel()
+        finishHiding?.cancel()
         previewController?.hide()
         removeOutsideClickMonitor()
     }
@@ -342,12 +530,44 @@ public final class PastePanelController {
 @MainActor
 final class PasteNonActivatingPanel: NSPanel {
     var interceptKey: ((NSEvent) -> Bool)?
+    var onBeforeMouseEvent: ((NSEvent) -> Bool)?
+    var onAfterMouseEvent: ((NSEvent) -> Void)?
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, interceptKey?(event) == true { return }
+        if event.type == .scrollWheel, handleHorizontalWheelScroll(event) { return }
+        let isMouseClickEvent = event.type == .leftMouseDown || event.type == .leftMouseUp
+        if isMouseClickEvent, onBeforeMouseEvent?(event) == true { return }
         super.sendEvent(event)
+        if isMouseClickEvent { onAfterMouseEvent?(event) }
     }
+
+    private func handleHorizontalWheelScroll(_ event: NSEvent) -> Bool {
+        let verticalDelta = event.scrollingDeltaY
+        let horizontalDelta = event.scrollingDeltaX
+        guard abs(verticalDelta) > abs(horizontalDelta), let contentView else { return false }
+        // Let AppKit keep control of horizontal gestures and their momentum.
+        if horizontalDelta != 0, !event.phase.isEmpty || !event.momentumPhase.isEmpty { return false }
+        let windowPoint = event.window == nil ? convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
+        let hitPoint = contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint
+        let hitView = contentView.hitTest(hitPoint)
+        guard let scrollView = (hitView as? NSScrollView) ?? hitView?.enclosingScrollView,
+              let documentView = scrollView.documentView else { return false }
+        let clipView = scrollView.contentView
+        guard documentView.bounds.width > clipView.bounds.width,
+              documentView.bounds.height <= clipView.bounds.height + 1 else { return false }
+
+        // Re-dispatching a synthesized wheel event can lose the AppKit scroll target.
+        var proposedBounds = clipView.bounds
+        proposedBounds.origin.x -= event.hasPreciseScrollingDeltas ? verticalDelta : verticalDelta * 32
+        clipView.scroll(to: clipView.constrainBoundsRect(proposedBounds).origin)
+        scrollView.reflectScrolledClipView(clipView)
+        return true
+    }
+
     var onCommandKey: ((NSEvent) -> Bool)?
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
 
     init(contentRect: NSRect) {
         super.init(
@@ -362,7 +582,7 @@ final class PasteNonActivatingPanel: NSPanel {
         level = .popUpMenu
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        hasShadow = false
         isMovable = false
         animationBehavior = .none
     }
@@ -379,16 +599,25 @@ final class PasteNonActivatingPanel: NSPanel {
         if onKeyDown?(event) == true { return }
         super.keyDown(with: event)
     }
+
+    override func flagsChanged(with event: NSEvent) {
+        onFlagsChanged?(event.modifierFlags)
+        super.flagsChanged(with: event)
+    }
 }
 
 @MainActor
 private final class PasteHUDController {
-    private let panel: NSPanel
+    private var panel: NSPanel
     private var dismissTask: Task<Void, Never>?
 
     init() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 42),
+        panel = Self.makePanel(frame: NSRect(x: 0, y: 0, width: 340, height: 42), sharingType: .none)
+    }
+
+    private static func makePanel(frame: NSRect, sharingType: NSWindow.SharingType) -> NSPanel {
+        let panel = NSPanel(
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -398,12 +627,31 @@ private final class PasteHUDController {
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
+        panel.sharingType = sharingType
+        return panel
     }
 
     var isVisible: Bool { panel.isVisible }
     var windowLevel: NSWindow.Level { panel.level }
+    var sharingType: NSWindow.SharingType { panel.sharingType }
     var frame: CGRect { panel.frame }
+
+    func setSharingType(_ sharingType: NSWindow.SharingType) {
+        guard panel.sharingType != sharingType else { return }
+        panel.sharingType = sharingType
+        guard panel.sharingType != sharingType else { return }
+        let wasVisible = panel.isVisible
+        let currentFrame = panel.frame
+        let oldContent = panel.contentView
+        panel.contentView = nil
+        panel.orderOut(nil)
+        panel = Self.makePanel(frame: currentFrame, sharingType: sharingType)
+        panel.contentView = oldContent
+        if wasVisible {
+            panel.orderFrontRegardless()
+        }
+    }
 
     func reposition(on screen: NSScreen?, avoidingPanelFrame panelFrame: CGRect?) {
         guard panel.isVisible else { return }
@@ -415,7 +663,13 @@ private final class PasteHUDController {
         panel.orderFrontRegardless()
     }
 
-    func show(_ notice: HUDNotice, on screen: NSScreen?, avoidingPanelFrame panelFrame: CGRect? = nil) {
+    func show(
+        _ notice: HUDNotice,
+        deck: NSWindow,
+        on screen: NSScreen?,
+        avoidingPanelFrame panelFrame: CGRect? = nil,
+        reduceMotion: Bool = false
+    ) {
         dismissTask?.cancel()
         let content = HUDToastView(notice: notice) { [weak self] in
             if let url = notice.actionURL {
@@ -423,23 +677,29 @@ private final class PasteHUDController {
             }
             self?.dismiss()
         }
-        let hosting = NSHostingView(rootView: content)
+        let hosting = NSHostingView(rootView: content.modifier(PanelGlassWindowAppearance(window: panel, deck: deck)))
         let fittingSize = hosting.fittingSize
-        let width = max(220, min(520, fittingSize.width + 8))
-        let height = max(38, fittingSize.height)
-
-        let glass = NSGlassEffectView()
-        glass.style = .regular
-        glass.cornerRadius = height / 2
-        glass.contentView = hosting
-        panel.contentView = glass
+        // Preserve the 520-point content cap plus the shadow margin on each side.
+        let size = CGSize(width: min(532, fittingSize.width), height: fittingSize.height)
+        panel.contentView = hosting
 
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         panel.setFrame(
-            PanelLayoutGeometry.hudFrame(for: visibleFrame, size: CGSize(width: width, height: height), avoidingPanelFrame: panelFrame),
+            PanelLayoutGeometry.hudFrame(for: visibleFrame, size: size, avoidingPanelFrame: panelFrame),
             display: true
         )
-        panel.orderFrontRegardless()
+        if reduceMotion {
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                panel.animator().alphaValue = 1
+            }
+        }
 
         dismissTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(4.5)) } catch { return }
@@ -479,11 +739,14 @@ private struct HUDToastView: View {
                     .background(Color.accentColor.opacity(0.16), in: Capsule())
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 18)
         .padding(.vertical, 8)
+        .frame(minWidth: 220, minHeight: 38)
+        .background { PanelGlassBackground(shape: Capsule()) }
         .contentShape(Capsule())
         .onTapGesture {
             if notice.actionURL != nil { onAction() }
         }
+        .padding(6)
     }
 }

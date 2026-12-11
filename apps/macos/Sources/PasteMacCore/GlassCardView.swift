@@ -4,8 +4,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct GlassCardView: View {
+    static let selectedLift: CGFloat = 4
     let card: CardSummary
     let shortcutNumber: Int?
+    let showShortcutNumber: Bool
+    let isPlainTextMode: Bool
     let isSelected: Bool
     let dataSource: any PanelDataSource
     let appIcons: AppIconCache
@@ -18,35 +21,68 @@ struct GlassCardView: View {
     let onRevealInFinder: () -> Void
     let onDelete: () -> Void
     let visible: Bool
+    let isRevealed: Bool
+    let revealDelay: Double
     let onDragOutside: () -> Void
     let onMissing: () -> Void
+    let onNoPlainText: () -> Void
     let fileStatus: FileAvailability?
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
     @State private var faviconImage: NSImage?
     @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isCardRevealed: Bool {
+        reduceMotion || isRevealed
+    }
+
+    private var cardSurfaceColor: Color {
+        colorScheme == .dark ? Color(white: 0.16) : Color.white
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBand
-            cardBody
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            footerBar
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                headerBand
+                cardBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                footerBar
+            }
+            .frame(width: 222, height: 222)
+            HStack {
+                Spacer()
+                appIconBadge
+            }
+            .padding(.top, 4)
+            .padding(.trailing, 8)
+            .allowsHitTesting(false)
         }
-        .frame(width: 220, height: 202)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(width: 222, height: 222)
+        .background(cardSurfaceColor)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(selectionOverlay)
-        .shadow(color: cardShadowColor, radius: cardShadowRadius, y: isSelected ? 6 : 3)
+        .shadow(color: cardShadowColor, radius: cardShadowRadius, y: isSelected ? 6 : (isHovered ? 4 : 2))
         .offset(y: cardVerticalOffset)
-        .animation(.snappy(duration: 0.18), value: isSelected)
-        .animation(.snappy(duration: 0.14), value: isHovered)
+        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
+        .offset(y: isCardRevealed ? 0 : 24)
+        .opacity(isCardRevealed ? 1 : 0)
+        .animation(
+            reduceMotion ? nil : (
+                isRevealed
+                    ? .spring(duration: 0.28, bounce: 0.12).delay(revealDelay)
+                    : nil
+            ),
+            value: isRevealed
+        )
         .onHover { isHovered = $0 }
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
-            CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste(false) },
-                           onMissing: onMissing, onExit: onDragOutside, menu: contextMenu)
+            CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste($0) },
+                           onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
         }
         .task(id: visible && card.kind == .files ? card.id : nil) {
             guard visible, let fileStatus else { return }
@@ -67,17 +103,18 @@ struct GlassCardView: View {
     }
 
     private var cardShadowColor: Color {
-        if isSelected { return Color.accentColor.opacity(0.28) }
-        return Color.black.opacity(isHovered ? 0.16 : 0.10)
+        if isSelected { return Color.accentColor.opacity(0.24) }
+        return Color.black.opacity(isHovered ? 0.14 : 0.08)
     }
 
     private var cardShadowRadius: CGFloat {
-        if isSelected { return 14 }
-        return isHovered ? 10 : 6
+        if isSelected { return 12 }
+        return isHovered ? 9 : 5
     }
 
     private var cardVerticalOffset: CGFloat {
-        if isSelected { return -4 }
+        guard !reduceMotion else { return 0 }
+        if isSelected { return -Self.selectedLift }
         return isHovered ? -2 : 0
     }
 
@@ -99,59 +136,55 @@ struct GlassCardView: View {
 
     private var headerBand: some View {
         let palette = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(card.kind.chineseLabel)
-                    .font(.system(size: 13, weight: .semibold))
+                Text(card.kind.localizedLabel)
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.84))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.86))
                     .lineLimit(1)
             }
-            Spacer(minLength: 4)
-            appIconSquircle
+            .padding(.trailing, 54)
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .background(LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing))
-        .overlay(alignment: .top) {
-            Rectangle().fill(.white.opacity(0.24)).frame(height: 0.5)
-        }
+        .padding(.horizontal, 13)
+        .frame(maxWidth: .infinity)
+        .frame(height: 48)
+        .background(
+            Rectangle()
+                .fill(LinearGradient(colors: palette, startPoint: .top, endPoint: .bottom))
+        )
     }
 
-    private var appIconSquircle: some View {
-        Group {
-            if let appIcon {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-            } else {
-                Image(systemName: card.kind.symbolName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(.white.opacity(0.22))
-            }
+    @ViewBuilder
+    private var appIconBadge: some View {
+        if let appIcon {
+            Image(nsImage: appIcon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 48, height: 48)
+                .shadow(color: .black.opacity(0.16), radius: 4, y: 2)
+        } else {
+            Image(systemName: card.kind.symbolName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.white.opacity(0.20), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.top, 2)
         }
-        .frame(width: 28, height: 28)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(.white.opacity(0.32), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.22), radius: 3, y: 1.5)
     }
 
     @ViewBuilder
     private var cardBody: some View {
         switch card.metadata {
-        case let .text(characters, lines, richFormat):
-            textBody(characters: characters, lines: lines, richFormat: richFormat)
-        case let .image(width, height, format):
-            imageBody(width: width, height: height, format: format)
+        case .text:
+            textBody
+        case .image:
+            imageBody
         case let .link(domain, path, title, _):
             linkBody(domain: domain, path: path, title: title)
         case let .files(count, firstName):
@@ -161,66 +194,45 @@ struct GlassCardView: View {
         }
     }
 
-    private func textBody(characters: UInt64, lines: UInt64, richFormat: RichFormat?) -> some View {
+    private var textBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(card.previewText)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.primary)
-                .lineSpacing(2)
-                .lineLimit(5)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(Color(nsColor: .labelColor))
+                .lineSpacing(3)
+                .lineLimit(7)
                 .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
-            HStack(spacing: 6) {
-                if let richFormat {
-                    Text(richFormat == .rtf ? "RTF" : "HTML")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-                }
-                Text("\(characters) 字 · \(max(1, lines)) 行")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
         }
-        .padding(.horizontal, 11)
-        .padding(.top, 9)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
     }
 
-    private func imageBody(width: UInt32, height: UInt32, format: String) -> some View {
-        VStack(spacing: 5) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.quaternary.opacity(0.45))
+    private var imageBody: some View {
+        CheckerboardBackground(isDark: colorScheme == .dark)
+            .frame(maxWidth: .infinity)
+            .frame(height: 118)
+            .overlay {
                 if let thumbnailImage {
                     Image(nsImage: thumbnailImage)
                         .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: 88)
-                        .clipped()
+                        .interpolation(.high)
+                        .scaledToFit()
                 } else {
                     Image(systemName: "photo")
-                        .font(.system(size: 22))
+                        .font(.system(size: 24))
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(height: 88)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            HStack {
-                Text("\(width) × \(height)")
-                Spacer()
-                Text(format.uppercased())
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-            }
-            .font(.system(size: 10.5))
-            .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 5)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 11)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
     }
 
     private func linkBody(domain: String, path: String, title: String?) -> some View {
@@ -230,14 +242,14 @@ struct GlassCardView: View {
             HStack(spacing: 7) {
                 linkFaviconBadge
                 Text(domain)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Text(headline)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .lineLimit(3)
             if !cleanPath.isEmpty {
                 Text(cleanPath)
                     .font(.system(size: 11, design: .monospaced))
@@ -247,9 +259,9 @@ struct GlassCardView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 11)
-        .padding(.top, 9)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 13)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
     }
 
     private var linkFaviconBadge: some View {
@@ -294,13 +306,10 @@ struct GlassCardView: View {
             .saturation(missing ? 0 : 1)
             .opacity(missing ? 0.55 : 1)
             Spacer(minLength: 0)
-            Text(missing ? "文件已失效" : (count > 1 ? "共 \(count) 个项目" : "本地文件引用"))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 11)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 13)
+        .padding(.top, 13)
+        .padding(.bottom, 4)
     }
 
     @ViewBuilder
@@ -347,37 +356,73 @@ struct GlassCardView: View {
         .padding(.vertical, 7)
     }
 
-    private var footerBar: some View {
-        HStack(spacing: 6) {
-            Text(card.sourceAppName.isEmpty ? "剪贴板" : card.sourceAppName)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            if let shortcutNumber {
-                Text("⌘\(shortcutNumber)")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        isSelected ? Color.accentColor : Color.primary.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-                    .foregroundStyle(isSelected ? .white : .secondary)
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
-        .overlay(alignment: .top) {
-            Divider().opacity(0.5)
+    private var footerSummaryText: String {
+        switch card.metadata {
+        case let .text(characters, _, _):
+            return "\(characters) 个字符"
+        case let .image(width, height, format):
+            return "\(width) × \(height) · \(format.uppercased())"
+        case let .link(domain, _, _, _):
+            return domain
+        case let .files(count, _):
+            if fileStatus?.hasMissingFiles == true { return "文件已失效" }
+            if isPlainTextMode { return "纯文本路径" }
+            return count > 1 ? "共 \(count) 个项目" : "本地文件"
+        case .color:
+            return card.sourceAppName.isEmpty ? "颜色" : card.sourceAppName
         }
     }
 
+    private var footerBar: some View {
+        let showsPlainTextIcon = isPlainTextMode && card.kind != .image
+        let showsShortcut = showShortcutNumber && shortcutNumber != nil
+        let showsCornerBadge = showsPlainTextIcon || showsShortcut
+        let isMergedBadge = showsPlainTextIcon && showsShortcut
+        return ZStack {
+            Text(footerSummaryText)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, isMergedBadge ? 44 : 28)
+            if showsCornerBadge {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 4) {
+                        if showsPlainTextIcon {
+                            Image(systemName: "text.alignleft")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        if showsShortcut, let shortcutNumber {
+                            Text("\(shortcutNumber)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        }
+                    }
+                    .padding(.horizontal, isMergedBadge ? 7 : 0)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(
+                        isSelected ? Color.accentColor : Color.primary.opacity(0.10),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.82))
+                    .transition(.opacity)
+                }
+            }
+        }
+        .frame(height: 22)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsShortcut)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsPlainTextIcon)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+
     private var selectionOverlay: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
             .strokeBorder(
-                isSelected ? Color.accentColor : Color.white.opacity(0.28),
-                lineWidth: isSelected ? 2 : 0.75
+                isSelected
+                    ? Color.accentColor
+                    : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                lineWidth: isSelected ? 3 : 0.75
             )
     }
 
@@ -401,40 +446,67 @@ struct GlassCardView: View {
     }
 }
 
+struct CheckerboardBackground: View {
+    let isDark: Bool
+    var translucent: Bool = false
+
+    var body: some View {
+        Canvas { context, size in
+            let tile: CGFloat = 8
+            let lightFill: Color
+            let darkFill: Color
+            if translucent {
+                lightFill = isDark ? Color.white.opacity(0.02) : Color.white.opacity(0.20)
+                darkFill = isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.065)
+            } else {
+                lightFill = isDark ? Color.white.opacity(0.05) : Color.white
+                darkFill = isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.055)
+            }
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(lightFill))
+            let cols = Int(ceil(size.width / tile))
+            let rows = Int(ceil(size.height / tile))
+            var path = Path()
+            for row in 0..<rows {
+                for col in 0..<cols where (row + col).isMultiple(of: 2) {
+                    path.addRect(CGRect(x: CGFloat(col) * tile, y: CGFloat(row) * tile, width: tile, height: tile))
+                }
+            }
+            context.fill(path, with: .color(darkFill))
+        }
+    }
+}
+
 enum CardAccentPalette {
     private static let knownApps: [String: (Color, Color)] = [
-        "com.apple.Safari": (Color(red: 0.12, green: 0.52, blue: 0.96), Color(red: 0.08, green: 0.38, blue: 0.84)),
-        "com.apple.Terminal": (Color(red: 0.16, green: 0.20, blue: 0.28), Color(red: 0.10, green: 0.13, blue: 0.19)),
-        "com.apple.dt.Xcode": (Color(red: 0.13, green: 0.45, blue: 0.92), Color(red: 0.10, green: 0.31, blue: 0.76)),
-        "com.apple.mail": (Color(red: 0.18, green: 0.58, blue: 0.96), Color(red: 0.12, green: 0.42, blue: 0.86)),
-        "com.apple.Notes": (Color(red: 0.90, green: 0.62, blue: 0.10), Color(red: 0.78, green: 0.47, blue: 0.06)),
-        "com.apple.finder": (Color(red: 0.16, green: 0.56, blue: 0.95), Color(red: 0.11, green: 0.41, blue: 0.82)),
-        "com.apple.MobileSMS": (Color(red: 0.15, green: 0.72, blue: 0.38), Color(red: 0.09, green: 0.56, blue: 0.29)),
-        "com.microsoft.VSCode": (Color(red: 0.12, green: 0.50, blue: 0.86), Color(red: 0.08, green: 0.36, blue: 0.72)),
-        "com.google.Chrome": (Color(red: 0.22, green: 0.52, blue: 0.92), Color(red: 0.16, green: 0.39, blue: 0.78)),
-        "company.thebrowser.Browser": (Color(red: 0.42, green: 0.36, blue: 0.92), Color(red: 0.30, green: 0.24, blue: 0.78)),
-        "com.tinyspeck.slackmacgap": (Color(red: 0.46, green: 0.20, blue: 0.52), Color(red: 0.34, green: 0.13, blue: 0.40)),
-        "com.figma.Desktop": (Color(red: 0.55, green: 0.32, blue: 0.92), Color(red: 0.40, green: 0.22, blue: 0.78))
+        "com.apple.Safari": (Color(red: 0.24, green: 0.54, blue: 0.88), Color(red: 0.19, green: 0.46, blue: 0.80)),
+        "com.apple.Terminal": (Color(red: 0.26, green: 0.29, blue: 0.35), Color(red: 0.20, green: 0.23, blue: 0.28)),
+        "com.apple.dt.Xcode": (Color(red: 0.22, green: 0.49, blue: 0.86), Color(red: 0.17, green: 0.40, blue: 0.76)),
+        "com.apple.mail": (Color(red: 0.24, green: 0.56, blue: 0.88), Color(red: 0.18, green: 0.47, blue: 0.79)),
+        "com.apple.Notes": (Color(red: 0.85, green: 0.63, blue: 0.18), Color(red: 0.77, green: 0.54, blue: 0.13)),
+        "com.apple.finder": (Color(red: 0.25, green: 0.56, blue: 0.89), Color(red: 0.19, green: 0.47, blue: 0.80)),
+        "com.apple.MobileSMS": (Color(red: 0.23, green: 0.69, blue: 0.40), Color(red: 0.17, green: 0.59, blue: 0.33)),
+        "com.microsoft.VSCode": (Color(red: 0.20, green: 0.50, blue: 0.82), Color(red: 0.15, green: 0.41, blue: 0.72)),
+        "com.google.Chrome": (Color(red: 0.50, green: 0.53, blue: 0.57), Color(red: 0.44, green: 0.47, blue: 0.51)),
+        "company.thebrowser.Browser": (Color(red: 0.43, green: 0.40, blue: 0.78), Color(red: 0.35, green: 0.32, blue: 0.68)),
+        "com.tinyspeck.slackmacgap": (Color(red: 0.44, green: 0.28, blue: 0.48), Color(red: 0.36, green: 0.21, blue: 0.40)),
+        "com.figma.Desktop": (Color(red: 0.46, green: 0.38, blue: 0.76), Color(red: 0.38, green: 0.30, blue: 0.66))
     ]
 
     static func gradient(sourceAppID: String, kind: ItemKind) -> [Color] {
         if let pair = knownApps[sourceAppID] {
             return [pair.0, pair.1]
         }
-        if !sourceAppID.isEmpty {
-            let hash = sourceAppID.utf8.reduce(UInt64(5381)) { ($0 &* 33) ^ UInt64($1) }
-            let hue = Double(hash % 360) / 360.0
-            return [
-                Color(hue: hue, saturation: 0.68, brightness: 0.74),
-                Color(hue: hue, saturation: 0.74, brightness: 0.58)
-            ]
-        }
         switch kind {
-        case .text: return [Color(red: 0.24, green: 0.48, blue: 0.88), Color(red: 0.16, green: 0.36, blue: 0.74)]
-        case .image: return [Color(red: 0.52, green: 0.34, blue: 0.88), Color(red: 0.38, green: 0.23, blue: 0.74)]
-        case .link: return [Color(red: 0.12, green: 0.56, blue: 0.82), Color(red: 0.08, green: 0.42, blue: 0.68)]
-        case .files: return [Color(red: 0.86, green: 0.52, blue: 0.16), Color(red: 0.72, green: 0.39, blue: 0.10)]
-        case .color: return [Color(red: 0.84, green: 0.28, blue: 0.52), Color(red: 0.68, green: 0.19, blue: 0.41)]
+        case .text:
+            return [Color(red: 0.52, green: 0.54, blue: 0.58), Color(red: 0.46, green: 0.48, blue: 0.52)]
+        case .image:
+            return [Color(red: 0.43, green: 0.42, blue: 0.66), Color(red: 0.36, green: 0.35, blue: 0.58)]
+        case .link:
+            return [Color(red: 0.25, green: 0.53, blue: 0.78), Color(red: 0.19, green: 0.45, blue: 0.70)]
+        case .files:
+            return [Color(red: 0.78, green: 0.54, blue: 0.22), Color(red: 0.69, green: 0.45, blue: 0.17)]
+        case .color:
+            return [Color(red: 0.62, green: 0.38, blue: 0.50), Color(red: 0.53, green: 0.31, blue: 0.42)]
         }
     }
 }

@@ -144,8 +144,9 @@ private final class Fixture {
     try f.write([(.png, pixel), (.string, Data("image caption".utf8))])
     guard case let .inserted(image) = try await f.monitor.poll() else { Issue.record("expected image"); return }
     let version = f.board.changeCount
-    #expect(try await executor.paste(id: image.id, asPlainText: true) {} == .noPlainText)
-    #expect(f.board.changeCount == version)
+    #expect(try await executor.paste(id: image.id, asPlainText: true) {} == .copiedNeedsAccessibilityPermission)
+    #expect(f.board.changeCount > version)
+    #expect(f.board.data(forType: .png) == pixel)
     _ = try await executor.paste(id: image.id) {}
     #expect(f.board.data(forType: .png) == pixel)
     try f.write([(.URL, Data("https://example.org/page".utf8))])
@@ -278,7 +279,7 @@ private final class Fixture {
     let f = try Fixture()
     defer { f.clean() }
     let notifications = NotificationCenter()
-    _ = try f.store.engine.updateSettings(patch: .init(ignoredApps: ["com.example.Secrets"]))
+    _ = try f.store.engine.updateSettings(patch: .init(ignoredApps: ["com.example.Secrets", "com.apple.Passwords"]))
     let monitor = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons, settings: try f.store.engine.getSettings(), source: {
         SourceApplication(id: f.sourceId, name: f.sourceId, icon: { nil })
     }, activations: notifications)

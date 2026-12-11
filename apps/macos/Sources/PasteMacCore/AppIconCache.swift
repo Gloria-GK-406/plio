@@ -45,12 +45,29 @@ public struct AppIconCache {
     func cache(_ source: SourceApplication) throws {
         guard let url = destination(for: source.id), !FileManager.default.fileExists(atPath: url.path),
               let icon = source.icon() else { return }
-        let thumbnail = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { rect in
-            icon.draw(in: rect)
-            return true
+        let pixelSize = 128
+        let pointSize = NSSize(width: 64, height: 64)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelSize,
+            pixelsHigh: pixelSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return }
+        rep.size = pointSize
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            icon.draw(in: NSRect(origin: .zero, size: pointSize), from: .zero, operation: .copy, fraction: 1)
         }
-        guard let tiff = thumbnail.tiffRepresentation,
-              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try png.write(to: url, options: .atomic)
     }

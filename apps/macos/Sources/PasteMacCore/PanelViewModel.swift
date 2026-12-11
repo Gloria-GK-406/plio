@@ -67,11 +67,17 @@ public final class PanelViewModel: EngineEventReceiver {
     public private(set) var nextCursor: CardCursor?
     public private(set) var isPaused: Bool = false
     public private(set) var shortcutDisplay: String = "⇧⌘V"
+    public private(set) var quickPasteModifier: QuickPasteModifier = .command
+    public private(set) var showDuringScreenSharing: Bool = false
     public private(set) var hasLoadedOnce: Bool = false
     public private(set) var scrollTarget: ScrollTarget?
     public private(set) var iconRevision: UInt64 = 0
     public private(set) var lastHUDNotice: HUDNotice?
     public private(set) var lastQueryError: String?
+    public private(set) var isDeckRevealed: Bool = true
+    public private(set) var revealGeneration: UInt64 = 0
+    public private(set) var isCommandPressed: Bool = false
+    public private(set) var isShiftPressed: Bool = false
 
     public var onDismissPanel: () -> Void = {}
     var onDragOutside: () -> Void = {}
@@ -79,9 +85,13 @@ public final class PanelViewModel: EngineEventReceiver {
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onClosePreview: () -> Void = {}
     public var onResumeCapture: () -> Void = {}
+    public var onPauseCapture: () -> Void = {}
+    public var onOpenSettings: () -> Void = {}
+    public var onClearHistory: () -> Void = {}
     var onCopyText: (String) -> Void = { _ in }
     public var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
     public var onRevealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+    var onSettingsUpdated: (Settings) -> Void = { _ in }
 
     private struct PaginationToken: Sendable {
         let sequence: UInt64
@@ -162,11 +172,39 @@ public final class PanelViewModel: EngineEventReceiver {
         loadMoreTask?.cancel()
         pendingResetToFirst = false
         userOverrodeSelectionInCurrentGeneration = false
+        isCommandPressed = false
+        isShiftPressed = false
         focusState = .hidden
+    }
+
+    public func updateModifiers(command: Bool, shift: Bool) {
+        if isCommandPressed != command { isCommandPressed = command }
+        if isShiftPressed != shift { isShiftPressed = shift }
     }
 
     public func setPaused(_ paused: Bool) {
         isPaused = paused
+    }
+
+    public func applySettings(_ settings: Settings) {
+        shortcutDisplay = HotkeyShortcut.displayString(for: settings.shortcut)
+        quickPasteModifier = settings.quickPasteModifier
+        showDuringScreenSharing = settings.showDuringScreenSharing
+        onSettingsUpdated(settings)
+    }
+
+    public func prepareRevealAnimation() {
+        revealGeneration &+= 1
+        isDeckRevealed = false
+    }
+
+    public func commitRevealAnimation() {
+        isDeckRevealed = true
+    }
+
+    public func completeRevealImmediately() {
+        revealGeneration &+= 1
+        isDeckRevealed = true
     }
 
     public func resumeCapture() {
@@ -478,7 +516,7 @@ public final class PanelViewModel: EngineEventReceiver {
                 let (isPausedNow, currentSettings) = try await (paused, settings)
                 guard !Task.isCancelled else { return }
                 self.isPaused = isPausedNow
-                self.shortcutDisplay = currentSettings.shortcut ?? "⇧⌘V"
+                self.applySettings(currentSettings)
             } catch {
                 guard !Task.isCancelled else { return }
                 Logger.paste.error("Refresh panel metadata failed: \(error.localizedDescription)")
@@ -488,7 +526,7 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func handlePasteOutcome(_ outcome: PasteOutcome) {
         switch outcome {
-        case .pasted:
+        case .pasted, .copied:
             break
         case .copiedTargetChanged:
             presentHUD(.init(message: "已复制，按 ⌘V 粘贴"))

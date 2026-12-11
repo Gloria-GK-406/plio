@@ -31,17 +31,26 @@ final class SuggestionLayoutTests: XCTestCase {
         try await waitUntil { content.layoutSubtreeIfNeeded(); return popover(in: content) != nil }
         let scroll = try XCTUnwrap(popover(in: content))
         let editor = try XCTUnwrap(deck.searchField.currentEditor() as? NSTextView)
+        var initialLeft: CGFloat?
         for offset in [0, 4] {
             editor.setSelectedRange(.init(location: offset, length: 0))
             try await waitUntil {
-                let caret = editor.firstRect(forCharacterRange: editor.selectedRange(), actualRange: nil)
-                let local = window.convertFromScreen(caret).minX
+                content.layoutSubtreeIfNeeded()
+                let fieldLeft = deck.searchField.convert(deck.searchField.bounds, to: nil).minX
                 let actual = scroll.convert(scroll.bounds, to: nil).minX
-                return abs(actual - min(max(14, local), content.bounds.width - 282)) < 2
+                // Popover stays left-aligned with the search capsule (to the left of the text field,
+                // because leading magnifier + token sit before the text field) and does not drift with caret.
+                return actual >= 14 && actual <= fieldLeft && actual + 268 <= content.bounds.width - 14
+            }
+            let actual = scroll.convert(scroll.bounds, to: nil).minX
+            if let initialLeft {
+                XCTAssertEqual(actual, initialLeft, accuracy: 1.5)
+            } else {
+                initialLeft = actual
             }
         }
         XCTAssertTrue(scroll.bounds.height <= 206 && scroll.convert(scroll.bounds, to: nil).minY >= 0)
-        for _ in 1..<8 { vm.dispatch(.moveSuggestion(delta: 1)) }
+        for _ in 0..<8 { vm.dispatch(.moveSuggestion(delta: 1)) }
         XCTAssertTrue(vm.focusState.searchState?.highlightedSuggestionID == vm.currentSuggestions.last?.id)
         try await waitUntil { scroll.contentView.bounds.minY >= (scroll.documentView?.bounds.height ?? .infinity) - scroll.contentView.bounds.height - 8 }
     }

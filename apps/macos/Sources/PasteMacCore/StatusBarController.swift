@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
+final class StatusBarController: NSObject, NSMenuItemValidation {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private unowned let coordinator: AppCoordinator
 
@@ -16,7 +16,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
                                      accessibilityDescription: description)
         item.button?.toolTip = description
         let menu = NSMenu()
-        menu.delegate = self
+        if let previous = item.menu {
+            NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: previous)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(menuDidBeginTracking),
+                                               name: NSMenu.didBeginTrackingNotification, object: menu)
         add("呼出面板", #selector(showPanel), to: menu)
         if paused {
             add("恢复记录", #selector(resume), to: menu)
@@ -44,7 +48,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         return entry
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
+    @objc func menuDidBeginTracking(_ notification: Notification) {
         if let panel = coordinator.panel, panel.isVisible { panel.hide(animated: false) }
     }
 

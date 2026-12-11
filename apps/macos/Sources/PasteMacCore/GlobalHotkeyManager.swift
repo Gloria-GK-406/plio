@@ -1,5 +1,34 @@
 import Carbon.HIToolbox
 import AppKit
+import PasteCoreBridge
+
+extension QuickPasteModifier {
+    var eventFlag: NSEvent.ModifierFlags {
+        switch self {
+        case .command: .command
+        case .control: .control
+        case .option: .option
+        }
+    }
+
+    var excludedModifierFlags: NSEvent.ModifierFlags {
+        switch self {
+        case .command: [.control, .option]
+        case .control: [.command, .option]
+        case .option: [.command, .control]
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .command: "⌘ Command"
+        case .control: "⌃ Control"
+        case .option: "⌥ Option"
+        }
+    }
+
+    static let allOptions: [QuickPasteModifier] = [.command, .control, .option]
+}
 
 public struct HotkeyShortcut: Equatable {
     public let keyCode: UInt32
@@ -34,6 +63,30 @@ public struct HotkeyShortcut: Equatable {
               let key = keys.first(where: { $0.value == Int(keyCode) })?.key else { return nil }
         let modifiers: [(NSEvent.ModifierFlags,String)] = [(.control,"ctrl"),(.option,"opt"),(.shift,"shift"),(.command,"cmd")]
         return (modifiers.compactMap { flags.contains($0.0) ? $0.1 : nil } + [key]).joined(separator: "+")
+    }
+
+    static func displayTokens(for configuration: String?) -> [String] {
+        let raw = configuration ?? "⇧⌘V"
+        guard let parsed = try? parse(raw) else { return ["⇧", "⌘", "V"] }
+        var tokens: [String] = []
+        if parsed.modifiers & UInt32(controlKey) != 0 { tokens.append("⌃") }
+        if parsed.modifiers & UInt32(optionKey) != 0 { tokens.append("⌥") }
+        if parsed.modifiers & UInt32(shiftKey) != 0 { tokens.append("⇧") }
+        if parsed.modifiers & UInt32(cmdKey) != 0 { tokens.append("⌘") }
+        if let keyName = keys.first(where: { UInt32($0.value) == parsed.keyCode })?.key {
+            let label = switch keyName {
+            case "space": "Space"
+            case "return": "↩"
+            case "tab": "⇥"
+            default: keyName.uppercased()
+            }
+            tokens.append(label)
+        }
+        return tokens.isEmpty ? ["⇧", "⌘", "V"] : tokens
+    }
+
+    static func displayString(for configuration: String?) -> String {
+        displayTokens(for: configuration).joined()
     }
 
     public static func parse(_ string: String) throws -> Self {

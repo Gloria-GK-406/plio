@@ -8,7 +8,7 @@
 
 ## 用户入口（How to get to it）
 
-从 PasteTarget 复制 URL。通过菜单栏「打开设置…」→「历史与隐私」操作「联网获取链接标题与图标」。
+从 PasteTarget 复制 URL。通过菜单栏「打开设置…」→「隐私」操作「生成链接预览」。
 
 ## 使用 verify 驱动
 

@@ -141,8 +141,8 @@ fi
 data=$(mktemp -d)
 "$helper" backup "$backup" | tee "$evidence/clipboard-backup.log"
 owns_board=1
-if [[ "$mode" == fallback ]]; then
-    # Launch Services uses the same executable, argv and TMPDIR with Paste's own TCC identity.
+if [[ "$mode" == paste || "$mode" == fallback ]]; then
+    # Test event delivery with Paste's own TCC identity, independently of the HID driver.
     paste_pid=$("$helper" launch-paste "$app" "$data")
     /bin/ps -ww -o command= -p "$paste_pid" >"$evidence/paste-command.log"
 else
@@ -391,7 +391,7 @@ elif [[ "$mode" == fallback ]]; then
         sleep 0.2
     done
     sleep 0.3
-    "$helper" press "$paste_pid" AXRadioButton '权限'
+    "$helper" press "$paste_pid" AXButton '权限'
     sleep 0.26
     "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"
     grep -Fq '未授权' "$evidence/fallback-permission-status.log"
