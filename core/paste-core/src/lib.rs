@@ -12,13 +12,14 @@ pub use model::*;
 use blob::Blobs;
 use rusqlite::{Connection, params};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct PasteEngine {
     worker: link::LinkMetadataWorker,
+    data_dir: PathBuf,
     db: Arc<Mutex<Connection>>,
     blobs: Blobs,
     device_id: String,
@@ -55,6 +56,7 @@ impl PasteEngine {
         )?;
         Ok(Self {
             worker,
+            data_dir: dir.to_path_buf(),
             db,
             blobs,
             device_id,
@@ -138,6 +140,18 @@ impl PasteEngine {
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         query::apps(&*self.db()?)
     }
+    pub fn get_storage_stats(&self) -> Result<StorageStats> {
+        let item_count = {
+            let db = self.db()?;
+            storage::item_count(&db)?
+        };
+        let total_bytes =
+            storage::database_bytes(&self.data_dir)?.saturating_add(self.blobs.total_bytes()?);
+        Ok(StorageStats {
+            item_count,
+            total_bytes,
+        })
+    }
 
     /// Moves a pasted item to the front and refreshes its retention timestamp.
     pub fn record_item_pasted(&self, id: &str) -> Result<()> {
@@ -198,7 +212,7 @@ impl PasteEngine {
         let mut notify = false;
         let result = {
             let mut db = self.db()?;
-            storage::with_durable_deletes(&mut db, |db| {
+            let result = storage::with_durable_deletes(&mut db, |db| {
                 let tx = db.transaction()?;
                 let changes = if clear {
                     storage::clear(&tx)?
@@ -208,7 +222,12 @@ impl PasteEngine {
                 tx.commit()?;
                 notify = clear || changes > 0;
                 storage::sweep(db, &self.blobs)
-            })
+            });
+            if clear {
+                result.and_then(|()| storage::compact(&db))
+            } else {
+                result
+            }
         };
         if notify {
             self.notify_history();

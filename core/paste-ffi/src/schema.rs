@@ -3,7 +3,7 @@ use paste_core::{
     CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, FileReference, IgnoreReason,
     IngestResult, ItemDetail, ItemKind, PasteError, PasteMode, PlainTextModifier, QueryFilter,
     QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings,
-    SourceAppSummary,
+    SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
 
@@ -188,6 +188,12 @@ struct SourceAppSummary {
     id: String,
     name: String,
     count: u64,
+}
+
+#[uniffi::remote(Record)]
+struct StorageStats {
+    item_count: u64,
+    total_bytes: u64,
 }
 
 #[uniffi::remote(Enum)]

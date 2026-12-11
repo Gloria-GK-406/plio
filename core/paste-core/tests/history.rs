@@ -1151,3 +1151,65 @@ fn migrates_v2_search_text_to_exclude_source_app_name() {
         .unwrap();
     assert_eq!(by_app.items.len(), 2);
 }
+
+#[test]
+fn storage_stats_tracks_history_excludes_app_icons_and_compacts_on_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+
+    let baseline = e.get_storage_stats().unwrap();
+    assert_eq!(baseline.item_count, 0);
+    assert!(baseline.total_bytes > 0);
+
+    // Unrelated files under the data directory (such as macOS app-icons cache) must not be counted.
+    let icons_dir = dir.path().join("app-icons");
+    std::fs::create_dir_all(&icons_dir).unwrap();
+    std::fs::write(icons_dir.join("cached.bin"), vec![7u8; 512 * 1024]).unwrap();
+    assert_eq!(e.get_storage_stats().unwrap(), baseline);
+
+    // Ingest many inline texts to grow SQLite pages + a large image stored in blobs/.
+    let mut first_id = None;
+    for i in 0..80 {
+        let payload = format!("item-{i:03}-{}", "x".repeat(6000));
+        let card = inserted(e.ingest(snapshot(&payload, "Editor")).unwrap());
+        if first_id.is_none() {
+            first_id = Some(card.id);
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(64, 64)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image_card = inserted(
+        e.ingest(RawClipboardSnapshot {
+            source_app_id: "com.example.preview".into(),
+            source_app_name: "Preview".into(),
+            image: Some(png.into_inner()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    assert_eq!(image_card.kind, ItemKind::Image);
+
+    let populated = e.get_storage_stats().unwrap();
+    assert_eq!(populated.item_count, 81);
+    assert!(
+        populated.total_bytes > baseline.total_bytes + 400_000,
+        "expected populated storage ({}) to grow significantly past baseline ({})",
+        populated.total_bytes,
+        baseline.total_bytes
+    );
+
+    e.delete_item(first_id.as_deref().unwrap()).unwrap();
+    assert_eq!(e.get_storage_stats().unwrap().item_count, 80);
+
+    e.clear_history().unwrap();
+    let cleared = e.get_storage_stats().unwrap();
+    assert_eq!(cleared.item_count, 0);
+    assert!(
+        cleared.total_bytes < baseline.total_bytes + 128 * 1024,
+        "expected clear_history to reclaim SQLite pages and blobs (cleared={}, baseline={})",
+        cleared.total_bytes,
+        baseline.total_bytes
+    );
+}

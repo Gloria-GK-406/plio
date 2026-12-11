@@ -33,6 +33,7 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
 
     override func isCapturePaused() -> Bool { read(paused.withLock { $0 }) }
     override func getSettings() -> Settings { read(saved.withLock { $0! }) }
+    override func getStorageStats() -> StorageStats { read(StorageStats(itemCount: 0, totalBytes: 0)) }
     override func ingest(snapshot: RawClipboardSnapshot) -> IngestResult {
         if let text = snapshot.text { captured.withLock { $0.append(text) } }
         return .ignored(.sensitive)

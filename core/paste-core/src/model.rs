@@ -210,6 +210,12 @@ pub struct SourceAppSummary {
     pub count: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub item_count: u64,
+    pub total_bytes: u64,
+}
+
 pub trait EngineEventListener: Send + Sync {
     fn on_item_updated(&self, card: CardSummary);
     fn on_history_changed(&self);

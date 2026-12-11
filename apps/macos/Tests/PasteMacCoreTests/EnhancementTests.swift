@@ -623,3 +623,35 @@ import Testing
     #expect(opened == [HUDNotice.accessibilitySettingsURL])
     #expect(!model.trusted)
 }
+
+@MainActor @Test func settingsStorageStatsReflectsItemsAndClearHistory() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(),
+                                  register: { _ in }, login: { _ in })
+
+    #expect(model.storageStats == nil)
+    #expect(!model.isHistoryEmpty)
+    #expect(model.clearHistorySubtitle == "永久删除本地保存的全部剪贴板条目")
+
+    await model.refreshStorageStats()
+    #expect(model.storageStats?.itemCount == 0)
+    #expect(model.isHistoryEmpty)
+    #expect(model.clearHistorySubtitle == "暂无本地历史记录")
+
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "com.apple.Notes", sourceAppName: "Notes", text: "第一条测试记录"))
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "com.apple.Notes", sourceAppName: "Notes", text: "第二条测试记录"))
+    await model.refreshStorageStats()
+    let populated = try #require(model.storageStats)
+    #expect(populated.itemCount == 2)
+    #expect(populated.totalBytes > 0)
+    #expect(!model.isHistoryEmpty)
+    #expect(model.clearHistorySubtitle == "共 2 条历史记录 · 已占用 \(SettingsViewModel.formattedStorageSize(populated.totalBytes))")
+    #expect(model.clearHistoryAlertMessage.contains("2 条历史记录"))
+
+    try await store.engine.clearHistoryOffMain()
+    await model.refreshStorageStats()
+    #expect(model.storageStats?.itemCount == 0)
+    #expect(model.isHistoryEmpty)
+    #expect(model.clearHistorySubtitle == "暂无本地历史记录")
+}

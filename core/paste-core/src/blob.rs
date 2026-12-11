@@ -52,6 +52,34 @@ impl Blobs {
         })?;
         Ok(())
     }
+
+    pub fn total_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        let entries = match fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) && file_type.is_dir()
+            {
+                total = total.saturating_add(shard_bytes(&entry.path())?);
+            }
+        }
+        Ok(total)
+    }
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -101,6 +129,31 @@ fn sweep_shard(path: &Path, live: &HashSet<String>) -> std::io::Result<()> {
 
 fn reclaimable(name: &str, live: &HashSet<String>) -> bool {
     name.starts_with(".paste-") || (valid_hash(name) && !live.contains(name))
+}
+
+fn shard_bytes(path: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
 }
 
 #[cfg(all(test, target_os = "macos"))]

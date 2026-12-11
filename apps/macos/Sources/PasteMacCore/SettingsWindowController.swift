@@ -13,10 +13,12 @@ struct IgnoredAppDisplay: Identifiable {
 final class SettingsViewModel {
     private let engine: PasteEngine
     private var revision: UInt64 = 0
+    private var storageRevision: UInt64 = 0
     var onSave: (PasteCoreBridge.Settings) -> Void = { _ in }
     private let register: (String?) throws -> Void
     private let login: (Bool) throws -> Void
     private(set) var settings: PasteCoreBridge.Settings
+    private(set) var storageStats: StorageStats?
     private let persist: (SettingsPatch) throws -> PasteCoreBridge.Settings
     private var effectiveShortcut: String?
     var shortcutDraft: String
@@ -82,14 +84,64 @@ final class SettingsViewModel {
 
     func resetShortcutDraft() { shortcutDraft = effectiveShortcut ?? "⇧⌘V" }
 
+    var clearHistorySubtitle: String {
+        Self.clearHistorySubtitle(for: storageStats)
+    }
+
+    var clearHistoryAlertMessage: String {
+        Self.clearHistoryAlertMessage(for: storageStats)
+    }
+
+    var isHistoryEmpty: Bool {
+        storageStats?.itemCount == 0
+    }
+
+    static func formattedStorageSize(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
+    }
+
+    static func clearHistorySubtitle(for stats: StorageStats?) -> String {
+        guard let stats else { return "永久删除本地保存的全部剪贴板条目" }
+        guard stats.itemCount > 0 else { return "暂无本地历史记录" }
+        return "共 \(stats.itemCount) 条历史记录 · 已占用 \(formattedStorageSize(stats.totalBytes))"
+    }
+
+    static func clearHistoryAlertMessage(for stats: StorageStats?) -> String {
+        guard let stats, stats.itemCount > 0 else {
+            return "此操作会永久删除本地保存的所有历史记录，且无法撤销。"
+        }
+        return "此操作会永久删除本地保存的 \(stats.itemCount) 条历史记录（约 \(formattedStorageSize(stats.totalBytes))），且无法撤销。"
+    }
+
     func refresh(draftOnShow: String) async throws {
         revision &+= 1
         let request = revision
-        let latest = try await engine.readSettings()
-        guard !Task.isCancelled, request == revision else { return }
-        settings = latest
-        effectiveShortcut = latest.shortcut
-        if shortcutDraft == draftOnShow { shortcutDraft = latest.shortcut ?? "⇧⌘V" }
+        storageRevision &+= 1
+        let storageRequest = storageRevision
+        async let latestSettings = engine.readSettings()
+        async let latestStorage = try? engine.readStorageStats()
+        let latest = try await latestSettings
+        let stats = await latestStorage
+        guard !Task.isCancelled else { return }
+        if request == revision {
+            settings = latest
+            effectiveShortcut = latest.shortcut
+            if shortcutDraft == draftOnShow { shortcutDraft = latest.shortcut ?? "⇧⌘V" }
+        }
+        if let stats, storageRequest == storageRevision {
+            storageStats = stats
+        }
+    }
+
+    func refreshStorageStats() async {
+        storageRevision &+= 1
+        let request = storageRevision
+        guard let latest = try? await engine.readStorageStats(),
+              !Task.isCancelled,
+              request == storageRevision else {
+            return
+        }
+        storageStats = latest
     }
 
     func addIgnoredApp(_ input: String) throws {
@@ -166,6 +218,7 @@ extension UInt8 {
     private var permissionGuide: AccessibilityDragPanel?
     private var permissionTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var storageRefreshTask: Task<Void, Never>?
     private let model: SettingsViewModel
 
     init(model: SettingsViewModel, history: HistoryClearAction) {
@@ -284,6 +337,13 @@ extension UInt8 {
         }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        storageRefreshTask?.cancel()
+        storageRefreshTask = Task { [model] in
+            await model.refreshStorageStats()
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         window.level = .normal
     }
@@ -291,6 +351,7 @@ extension UInt8 {
     func windowWillClose(_ notification: Notification) {
         permissionTask?.cancel()
         refreshTask?.cancel()
+        storageRefreshTask?.cancel()
         permissionGuide?.orderOut(nil)
     }
 
