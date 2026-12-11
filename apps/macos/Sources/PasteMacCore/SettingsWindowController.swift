@@ -128,7 +128,7 @@ final class SettingsViewModel {
         return IgnoredAppDisplay(id: bundleID, displayName: cleaned, icon: icon)
     }
 
-    func refreshPermission() { trusted = AXIsProcessTrusted() }
+    func refreshPermission(using isTrusted: () -> Bool = AXIsProcessTrusted) { trusted = isTrusted() }
 
     func observePermission(onCheck: (Bool) -> Void = { _ in }) async {
         while !Task.isCancelled {
@@ -188,13 +188,19 @@ extension UInt8 {
         window.center()
     }
 
-    private func openAccessibilitySettings() throws {
-        model.refreshPermission()
+    func openAccessibilitySettings(
+        isTrusted: () -> Bool = AXIsProcessTrusted,
+        open: (URL) -> Bool = NSWorkspace.shared.open
+    ) throws {
+        model.refreshPermission(using: isTrusted)
         guard !model.trusted else { return }
-        guard NSWorkspace.shared.open(HUDNotice.accessibilitySettingsURL) else {
+        guard open(HUDNotice.accessibilitySettingsURL) else {
             throw SettingsFailure.settingsUnavailable
         }
-        let url = Bundle.main.bundleURL
+        presentPermissionGuide(for: Bundle.main.bundleURL)
+    }
+
+    private func presentPermissionGuide(for url: URL) {
         guard url.pathExtension == "app" else { return }
         let guide = permissionGuide ?? AccessibilityDragPanel(bundleURL: url)
         permissionGuide = guide
@@ -279,11 +285,7 @@ struct ShortcutRecorder: NSViewRepresentable {
         button.reject = reject
         button.onRecordingChanged = onRecordingChanged
         if isRecording != button.isRecording {
-            if isRecording {
-                button.begin()
-            } else {
-                button.cancelRecording()
-            }
+            button.toggleRecording()
         }
     }
 

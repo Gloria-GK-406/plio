@@ -44,6 +44,32 @@ struct GlassCardView: View {
     }
 
     var body: some View {
+        cardSurface
+            .onHover { isHovered = $0 }
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste($0) },
+                               onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
+            }
+            .task(id: visible && card.kind == .files ? card.id : nil) {
+                guard visible, let fileStatus else { return }
+                while !Task.isCancelled {
+                    _ = try? await fileStatus.refresh()
+                    do { try await Task.sleep(for: FileAvailability.freshness) } catch { return }
+                }
+            }
+            .task(id: "\(card.sourceAppId)-\(iconRevision)") {
+                appIcon = await imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: appIcons)
+            }
+            .task(id: card.thumbnailPath) {
+                await loadThumbnail()
+            }
+            .task(id: linkFaviconHash) {
+                await loadFavicon()
+            }
+    }
+
+    private var cardSurface: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 headerBand
@@ -64,47 +90,28 @@ struct GlassCardView: View {
         .background(cardSurfaceColor)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(selectionOverlay)
-        .shadow(color: cardShadowColor, radius: cardShadowRadius, y: isSelected ? 6 : (isHovered ? 4 : 2))
+        .shadow(color: cardShadowColor, radius: cardShadowRadius, y: cardShadowOffset)
         .offset(y: cardVerticalOffset)
         .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
         .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
         .offset(y: isCardRevealed ? 0 : 24)
         .opacity(isCardRevealed ? 1 : 0)
-        .animation(
-            reduceMotion ? nil : (
-                isRevealed
-                    ? .spring(duration: 0.28, bounce: 0.12).delay(revealDelay)
-                    : nil
-            ),
-            value: isRevealed
-        )
-        .onHover { isHovered = $0 }
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste($0) },
-                           onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
-        }
-        .task(id: visible && card.kind == .files ? card.id : nil) {
-            guard visible, let fileStatus else { return }
-            while !Task.isCancelled {
-                _ = try? await fileStatus.refresh()
-                do { try await Task.sleep(for: FileAvailability.freshness) } catch { return }
-            }
-        }
-        .task(id: "\(card.sourceAppId)-\(iconRevision)") {
-            appIcon = await imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: appIcons)
-        }
-        .task(id: card.thumbnailPath) {
-            await loadThumbnail()
-        }
-        .task(id: linkFaviconHash) {
-            await loadFavicon()
-        }
+        .animation(revealAnimation, value: isRevealed)
+    }
+
+    private var revealAnimation: Animation? {
+        guard isRevealed, !reduceMotion else { return nil }
+        return .spring(duration: 0.28, bounce: 0.12).delay(revealDelay)
     }
 
     private var cardShadowColor: Color {
         if isSelected { return Color.accentColor.opacity(0.24) }
         return Color.black.opacity(isHovered ? 0.14 : 0.08)
+    }
+
+    private var cardShadowOffset: CGFloat {
+        if isSelected { return 6 }
+        return isHovered ? 4 : 2
     }
 
     private var cardShadowRadius: CGFloat {
@@ -365,19 +372,25 @@ struct GlassCardView: View {
         case let .link(domain, _, _, _):
             return domain
         case let .files(count, _):
-            if fileStatus?.hasMissingFiles == true { return "文件已失效" }
-            if isPlainTextMode { return "纯文本路径" }
-            return count > 1 ? "共 \(count) 个项目" : "本地文件"
+            return fileSummary(count: count)
         case .color:
             return card.sourceAppName.isEmpty ? "颜色" : card.sourceAppName
         }
     }
 
+    private func fileSummary(count: UInt64) -> String {
+        if fileStatus?.hasMissingFiles == true { return "文件已失效" }
+        if isPlainTextMode { return "纯文本路径" }
+        return count > 1 ? "共 \(count) 个项目" : "本地文件"
+    }
+
     private var footerBar: some View {
         let showsPlainTextIcon = isPlainTextMode && card.kind != .image
-        let showsShortcut = showShortcutNumber && shortcutNumber != nil
+        let number = showShortcutNumber ? shortcutNumber : nil
+        let showsShortcut = number != nil
         let showsCornerBadge = showsPlainTextIcon || showsShortcut
         let isMergedBadge = showsPlainTextIcon && showsShortcut
+        let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.12)
         return ZStack {
             Text(footerSummaryText)
                 .font(.system(size: 12, weight: .regular))
@@ -387,33 +400,37 @@ struct GlassCardView: View {
             if showsCornerBadge {
                 HStack {
                     Spacer()
-                    HStack(spacing: 4) {
-                        if showsPlainTextIcon {
-                            Image(systemName: "text.alignleft")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        if showsShortcut, let shortcutNumber {
-                            Text("\(shortcutNumber)")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        }
-                    }
-                    .padding(.horizontal, isMergedBadge ? 7 : 0)
-                    .frame(minWidth: 20, minHeight: 20)
-                    .background(
-                        isSelected ? Color.accentColor : Color.primary.opacity(0.10),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.82))
-                    .transition(.opacity)
+                    footerBadge(plain: showsPlainTextIcon, number: number)
                 }
             }
         }
         .frame(height: 22)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsShortcut)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsPlainTextIcon)
+        .animation(animation, value: showsShortcut)
+        .animation(animation, value: showsPlainTextIcon)
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+    }
+
+    private func footerBadge(plain: Bool, number: Int?) -> some View {
+        HStack(spacing: 4) {
+            if plain {
+                Image(systemName: "text.alignleft")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            if let number {
+                Text("\(number)")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+            }
+        }
+        .padding(.horizontal, plain && number != nil ? 7 : 0)
+        .frame(minWidth: 20, minHeight: 20)
+        .background(
+            isSelected ? Color.accentColor : Color.primary.opacity(0.10),
+            in: Capsule()
+        )
+        .foregroundStyle(isSelected ? .white : .primary.opacity(0.82))
+        .transition(.opacity)
     }
 
     private var selectionOverlay: some View {

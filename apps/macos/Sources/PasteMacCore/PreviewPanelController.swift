@@ -174,6 +174,72 @@ final class PreviewPanelController {
         }
     }
 
+    private func configureInput(parent: NSPanel, model: PanelViewModel) {
+        window.onCommandKey = (parent as? PasteNonActivatingPanel)?.onCommandKey
+        window.interceptKey = { [weak model] event in
+            guard [UInt16(kVK_Space), UInt16(kVK_Escape)].contains(event.keyCode) else { return false }
+            model?.dispatch(.closePreview)
+            return true
+        }
+        window.onBeforeMouseEvent = { [weak self] event in
+            guard let self, event.type == .leftMouseDown else { return false }
+            self.handledExplicitAction = false
+            self.mouseDownLocation = event.locationInWindow
+            return false
+        }
+        window.onAfterMouseEvent = { [weak self, weak model] event in
+            self?.handleMouseUp(event, model: model)
+        }
+    }
+
+    private func handleMouseUp(_ event: NSEvent, model: PanelViewModel?) {
+        guard event.type == .leftMouseUp else { return }
+        defer {
+            mouseDownLocation = nil
+            handledExplicitAction = false
+        }
+        guard !handledExplicitAction, isVisible, let start = mouseDownLocation else { return }
+        if hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) <= 5 {
+            model?.dispatch(.closePreview)
+        }
+    }
+
+    private func loadDetail(for card: CardSummary, model: PanelViewModel) {
+        loadTask = Task { [weak self] in
+            do {
+                repeat {
+                    let value: ItemDetail
+                    if card.kind == .files {
+                        value = .files(files: try await model.fileStatus(for: card.id).refresh())
+                    } else {
+                        value = try await model.dataSource.loadItemDetail(id: card.id)
+                    }
+                    try Task.checkCancellation()
+                    self?.detail = value
+                    guard card.kind == .files else { return }
+                    try await Task.sleep(for: FileAvailability.freshness)
+                } while !Task.isCancelled
+            } catch {
+                guard !Task.isCancelled else { return }
+                model.dispatch(.closePreview)
+                model.presentHUD(.init(message: "无法读取该条记录"))
+            }
+        }
+    }
+
+    private func animatePresentation() {
+        let generation = showGeneration
+        presentTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard let self, !Task.isCancelled, self.showGeneration == generation, self.isVisible else { return }
+            withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                self.bubbleScale = 1.0
+            }
+            self.animateWindowAlpha(to: 1, duration: 0.10, timing: .easeOut)
+            self.presentTask = nil
+        }
+    }
+
     func performInteractiveAction(_ action: () -> Void) {
         handledExplicitAction = true
         action()
@@ -206,30 +272,7 @@ final class PreviewPanelController {
         applySharingType(parent.sharingType)
         window.ignoresMouseEvents = false
 
-        window.onCommandKey = (parent as? PasteNonActivatingPanel)?.onCommandKey
-        window.interceptKey = { [weak model] event in
-            guard [UInt16(kVK_Space), UInt16(kVK_Escape)].contains(event.keyCode) else { return false }
-            model?.dispatch(.closePreview)
-            return true
-        }
-        window.onBeforeMouseEvent = { [weak self] event in
-            guard let self, event.type == .leftMouseDown else { return false }
-            self.handledExplicitAction = false
-            self.mouseDownLocation = event.locationInWindow
-            return false
-        }
-        window.onAfterMouseEvent = { [weak self, weak model] event in
-            guard let self, event.type == .leftMouseUp else { return }
-            let start = self.mouseDownLocation
-            let handledAction = self.handledExplicitAction
-            self.mouseDownLocation = nil
-            self.handledExplicitAction = false
-            guard !handledAction, self.isVisible, let start else { return }
-            let distance = hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y)
-            if distance <= 5 {
-                model?.dispatch(.closePreview)
-            }
-        }
+        configureInput(parent: parent, model: model)
 
         let hosting = NSHostingView(
             rootView: PreviewModalView(
@@ -249,39 +292,9 @@ final class PreviewPanelController {
         // Keep the bottom deck as key window so its Liquid Glass tint never dims when preview opens.
         window.orderFront(nil)
 
-        if !reduceMotion {
-            let generation = showGeneration
-            presentTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-                guard let self, !Task.isCancelled, self.showGeneration == generation, self.isVisible else { return }
-                withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
-                    self.bubbleScale = 1.0
-                }
-                self.animateWindowAlpha(to: 1, duration: 0.10, timing: .easeOut)
-                self.presentTask = nil
-            }
-        }
+        if !reduceMotion { animatePresentation() }
 
-        loadTask = Task { [weak self] in
-            do {
-                repeat {
-                    let value: ItemDetail
-                    if card.kind == .files {
-                        value = .files(files: try await model.fileStatus(for: card.id).refresh())
-                    } else {
-                        value = try await model.dataSource.loadItemDetail(id: card.id)
-                    }
-                    try Task.checkCancellation()
-                    self?.detail = value
-                    guard card.kind == .files else { return }
-                    try await Task.sleep(for: FileAvailability.freshness)
-                } while !Task.isCancelled
-            } catch {
-                guard !Task.isCancelled else { return }
-                model.dispatch(.closePreview)
-                model.presentHUD(.init(message: "无法读取该条记录"))
-            }
-        }
+        loadDetail(for: card, model: model)
     }
 
     func hide(animated: Bool = false) {
@@ -580,12 +593,7 @@ private struct PreviewModalView: View {
                 Color(nsColor: .textBackgroundColor),
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
-            )
-            .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
+            .modifier(PreviewContentFrame())
         case .image(let path, _, _, _):
             CheckerboardBackground(isDark: colorScheme == .dark, translucent: true)
                 .overlay {
@@ -595,12 +603,7 @@ private struct PreviewModalView: View {
                     )
                     .padding(PreviewPopoverGeometry.imagePadding)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
-                )
-                .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
+                .modifier(PreviewContentFrame())
         case .files(let files):
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -634,12 +637,7 @@ private struct PreviewModalView: View {
                 faviconURL: metadata.1.flatMap { model.dataSource.blobURL(for: $0) },
                 onDismiss: { model.dispatch(.closePreview) }
             )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
-            )
-            .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
+            .modifier(PreviewContentFrame())
         case .color(_, let color):
             let swatch = ColorSwatchFormatter(color: color)
             VStack(spacing: 14) {
@@ -705,19 +703,35 @@ private struct PreviewModalView: View {
         case let .link(url, _, _, _, _):
             return url
         case .text, .none:
-            switch card.metadata {
-            case let .text(characters, lines, _):
-                return "\(characters) 个字符 · \(max(1, lines)) 行"
-            case let .image(width, height, format):
-                return "\(width) × \(height) · \(format.uppercased())"
-            case let .link(domain, _, _, _):
-                return domain
-            case let .files(count, _):
-                return "共 \(count) 个文件"
-            case let .color(color):
-                return color.hex.uppercased()
-            }
+            return summaryMetadataText
         }
+    }
+
+    private var summaryMetadataText: String {
+        switch card.metadata {
+        case let .text(characters, lines, _):
+            return "\(characters) 个字符 · \(max(1, lines)) 行"
+        case let .image(width, height, format):
+            return "\(width) × \(height) · \(format.uppercased())"
+        case let .link(domain, _, _, _):
+            return domain
+        case let .files(count, _):
+            return "共 \(count) 个文件"
+        case let .color(color):
+            return color.hex.uppercased()
+        }
+    }
+}
+
+private struct PreviewContentFrame: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        content
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5))
+            .padding(.horizontal, PreviewPopoverGeometry.contentHorizontalInset)
     }
 }
 
@@ -727,7 +741,7 @@ private enum WebPreviewLoadState: Equatable {
     case failed(String)
 }
 
-private struct LinkWebPreviewView: View {
+struct LinkWebPreviewView: View {
     let urlString: String
     let domain: String
     let title: String?
@@ -750,8 +764,8 @@ private struct LinkWebPreviewView: View {
 
     var body: some View {
         ZStack {
-            if let webURL, case .failed = loadState {
-                fallbackView(url: webURL.absoluteString, failureMessage: failureReason)
+            if let webURL, case let .failed(message) = loadState {
+                fallbackView(url: webURL.absoluteString, failureMessage: message)
             } else if let webURL {
                 PreviewWebView(url: webURL, loadState: $loadState, onClickDismiss: onDismiss)
                 if case .loading = loadState {
@@ -772,11 +786,6 @@ private struct LinkWebPreviewView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var failureReason: String? {
-        if case let .failed(message) = loadState { return message }
-        return nil
     }
 
     private func fallbackView(url: String, failureMessage: String?) -> some View {
@@ -814,7 +823,7 @@ private struct LinkWebPreviewView: View {
     }
 }
 
-private final class PreviewClickWebView: WKWebView {
+final class PreviewClickWebView: WKWebView {
     var onClickDismiss: (() -> Void)?
     private var mouseDownPoint: NSPoint?
 
@@ -823,11 +832,11 @@ private final class PreviewClickWebView: WKWebView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if let start = mouseDownPoint,
-           hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) <= 5 {
+        defer { mouseDownPoint = nil }
+        guard let start = mouseDownPoint else { return }
+        if hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) <= 5 {
             onClickDismiss?()
         }
-        mouseDownPoint = nil
     }
 }
 
@@ -907,8 +916,7 @@ private struct PreviewWebView: NSViewRepresentable {
         }
 
         private func handleFailure(_ error: any Error) {
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+            if (error as? URLError)?.code == .cancelled {
                 return
             }
             loadState = .failed(error.localizedDescription)

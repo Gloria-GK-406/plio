@@ -21,21 +21,23 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match version {
-        0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => {
-            migrate_v1(&tx)?;
-            migrate_v2(&tx)?;
-        }
-        2 => migrate_v2(&tx)?,
-        3 => {}
-        _ => {
-            return Err(PasteError::Storage(format!(
-                "unsupported schema version {version}"
-            )));
-        }
-    }
+    migrate_schema(&tx, version)?;
     Ok(tx.commit()?)
+}
+
+fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    match version {
+        0 => Ok(tx.execute_batch(include_str!("schema.sql"))?),
+        1 => {
+            migrate_v1(tx)?;
+            migrate_v2(tx)
+        }
+        2 => migrate_v2(tx),
+        3 => Ok(()),
+        _ => Err(PasteError::Storage(format!(
+            "unsupported schema version {version}"
+        ))),
+    }
 }
 
 fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
@@ -64,10 +66,8 @@ fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
         let mut stmt = tx.prepare(
             "SELECT seq, search_text, source_app_name, json_extract(meta_json, '$.title') FROM items",
         )?;
-        stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?
+        stmt.query_map([], |row| row.try_into())?
+            .collect::<rusqlite::Result<_>>()?
     };
     let mut update = tx.prepare("UPDATE items SET search_text = ? WHERE seq = ?")?;
     for (seq, search_text, app_name, title) in rows {
@@ -253,8 +253,25 @@ pub(crate) fn save(
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
     let stamp = newest_time(tx, &id, now)?;
-    let search = searchable(item.search, None);
-    let sql = "INSERT INTO items (
+    let card = item.write(tx, blobs, device, s, hash, (stamp, &id))?;
+    Ok(Some(match old {
+        Some(previous) => previous.result(card),
+        None => IngestResult::Inserted(card),
+    }))
+}
+
+impl Prepared<'_> {
+    fn write(
+        &self,
+        tx: &Transaction<'_>,
+        blobs: &Blobs,
+        device: &str,
+        s: &RawClipboardSnapshot,
+        hash: &blake3::Hash,
+        sort_key: (i64, &str),
+    ) -> Result<CardSummary> {
+        let (stamp, id) = sort_key;
+        let sql = "INSERT INTO items (
         id, kind, fingerprint, preview_text, search_text, meta_json, inline_text, payload_blob_hash,
         rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name, byte_size,
         created_at, updated_at, origin_device_id
@@ -265,31 +282,28 @@ pub(crate) fn save(
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
         source_app_name = excluded.source_app_name, search_text = excluded.search_text,
         thumb_blob_hash = excluded.thumb_blob_hash, deleted_at = NULL";
-    tx.execute(
-        sql,
-        named_params! {
-            ":id": id,
-            ":kind": item.kind.key(),
-            ":hash": hash.as_bytes(),
-            ":preview": item.preview,
-            ":search": search,
-            ":meta": item.meta.to_string(),
-            ":inline": item.inline,
-            ":payload": item.payload.map(|v| blobs.put(v)).transpose()?,
-            ":rich": item.rich.map(|v| blobs.put(v)).transpose()?,
-            ":thumb": item.thumb.as_deref().map(|v| blobs.put(v)).transpose()?,
-            ":app": s.source_app_id,
-            ":name": s.source_app_name,
-            ":bytes": item.byte_size as i64,
-            ":stamp": stamp,
-            ":device": device,
-        },
-    )?;
-    let card = query::by_id(tx, blobs, &id)?;
-    Ok(Some(match old {
-        Some(previous) => previous.result(card),
-        None => IngestResult::Inserted(card),
-    }))
+        tx.execute(
+            sql,
+            named_params! {
+                ":id": id,
+                ":kind": self.kind.key(),
+                ":hash": hash.as_bytes(),
+                ":preview": self.preview,
+                ":search": self.search,
+                ":meta": self.meta.to_string(),
+                ":inline": self.inline,
+                ":payload": blobs.put_optional(self.payload)?,
+                ":rich": blobs.put_optional(self.rich)?,
+                ":thumb": blobs.put_optional(self.thumb.as_deref())?,
+                ":app": s.source_app_id,
+                ":name": s.source_app_name,
+                ":bytes": self.byte_size as i64,
+                ":stamp": stamp,
+                ":device": device,
+            },
+        )?;
+        query::by_id(tx, blobs, id)
+    }
 }
 
 pub(crate) fn update_link(

@@ -249,7 +249,7 @@ public enum SuggestionMatcher {
         guard !needleChars.isEmpty, chars.count > needleChars.count else { return nil }
         for index in 1...(chars.count - needleChars.count) {
             let prev = chars[index - 1]
-            let isBoundary = prev.isWhitespace || prev == "-" || prev == "_" || prev == "(" || prev == "."
+            let isBoundary = prev.isWhitespace || "-_(.".contains(prev)
             guard isBoundary else { continue }
             if Array(chars[index..<(index + needleChars.count)]) == needleChars {
                 return index
