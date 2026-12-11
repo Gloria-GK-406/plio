@@ -25,7 +25,36 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> 2/5 Rust tests"
-cargo test --workspace
+/usr/bin/python3 - "${PASTE_RUST_TEST_TIMEOUT_SECONDS:-300}" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+from contextlib import suppress
+
+try:
+    timeout = int(sys.argv[1])
+    if timeout <= 0:
+        raise ValueError
+except ValueError:
+    sys.exit("PASTE_RUST_TEST_TIMEOUT_SECONDS must be a positive integer")
+
+# Cargo launches separate test binaries. Stop the whole process group on timeout.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+with subprocess.Popen(["cargo", "test", "--workspace"], start_new_session=True) as tests:
+    try:
+        status = tests.wait(timeout=timeout)
+        sys.exit(status if status >= 0 else 128 - status)
+    except subprocess.TimeoutExpired:
+        print(f"Rust tests timed out after {timeout}s (cargo test --workspace).", file=sys.stderr)
+        sys.exit(124)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    finally:
+        if tests.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(tests.pid, signal.SIGKILL)
+PY
 
 echo "==> 3/5 Build macOS UniFFI bindings"
 ./scripts/build-macos-ffi.sh
