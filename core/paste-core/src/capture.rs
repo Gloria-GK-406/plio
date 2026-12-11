@@ -1,4 +1,4 @@
-use crate::{blob::Blobs, *};
+use crate::*;
 use image::{GenericImageView, ImageFormat};
 use std::{io::Cursor, path::Path};
 use url::Url;
@@ -89,9 +89,12 @@ impl<'a> Content<'a> {
         if !s.files.is_empty() {
             return Some(Self::Files(&s.files));
         }
-        if let Some(bytes) = s.image.as_deref() {
+        if let Some(bytes) = s.image.as_deref().filter(|b| !b.is_empty()) {
             return Some(Self::Image(bytes));
         }
+        Self::from_text(s)
+    }
+    pub fn from_text(s: &'a RawClipboardSnapshot) -> Option<Self> {
         let text = s.text.as_deref().filter(|s| !s.is_empty())?;
         if let Some(c) = color_value(text) {
             return Some(Self::Color(text, c));
@@ -140,17 +143,35 @@ impl<'a> Content<'a> {
         h.finalize()
     }
 
-    pub fn prepare(self, blobs: &Blobs) -> Result<Prepared> {
-        match self {
+    pub fn prepare_with_fallback(
+        self,
+        s: &'a RawClipboardSnapshot,
+        hash: blake3::Hash,
+    ) -> std::result::Result<(blake3::Hash, Prepared<'a>), IgnoreReason> {
+        match self.prepare() {
+            Ok(item) => Ok((hash, item)),
+            Err(IgnoreReason::Unsupported) => {
+                let text = Self::from_text(s).ok_or(IgnoreReason::Unsupported)?;
+                Ok((text.fingerprint(), text.prepare()?))
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    fn prepare(self) -> std::result::Result<Prepared<'a>, IgnoreReason> {
+        Ok(match self {
             Self::Files(paths) => Prepared::files(paths),
-            Self::Image(bytes) => Prepared::image(bytes, blobs),
-            Self::Text(text, rich) => Prepared::with_format(text, rich, blobs),
+            Self::Image(bytes) => Prepared::image(bytes).map_err(|e| match e {
+                image::ImageError::Limits(_) => IgnoreReason::TooLarge,
+                _ => IgnoreReason::Unsupported,
+            })?,
+            Self::Text(text, rich) => Prepared::with_format(text, rich),
             Self::Color(text, color) => {
                 let hex = color.hex.clone();
-                let mut item = Prepared::text(text, CardMetadata::Color { color }, blobs)?;
+                let mut item = Prepared::text(text, CardMetadata::Color { color });
                 item.search.push('\n');
                 item.search.push_str(&normalize(&hex));
-                Ok(item)
+                item
             }
             Self::Link(text, url) => Prepared::text(
                 text,
@@ -160,9 +181,8 @@ impl<'a> Content<'a> {
                     title: None,
                     favicon_blob_hash: None,
                 },
-                blobs,
             ),
-        }
+        })
     }
 }
 
@@ -183,22 +203,22 @@ pub(crate) fn preview(s: &str) -> String {
     s.chars().take(512).collect()
 }
 
-pub(crate) struct Prepared {
+pub(crate) struct Prepared<'a> {
     pub kind: ItemKind,
     pub meta: serde_json::Value,
     pub preview: String,
     pub search: String,
     pub byte_size: usize,
-    pub inline: Option<String>,
-    pub payload: Option<String>,
-    pub rich: Option<String>,
-    pub thumb: Option<String>,
+    pub inline: Option<&'a str>,
+    pub payload: Option<&'a [u8]>,
+    pub rich: Option<&'a [u8]>,
+    pub thumb: Option<Vec<u8>>,
 }
-impl Prepared {
-    fn new(meta: CardMetadata, display: &str, byte_size: usize) -> Result<Self> {
-        Ok(Self {
+impl<'a> Prepared<'a> {
+    fn new(meta: CardMetadata, display: &str, byte_size: usize) -> Self {
+        Self {
             kind: meta.kind(),
-            meta: serde_json::to_value(meta)?,
+            meta: serde_json::json!(meta),
             preview: preview(display),
             search: indexed_body(display),
             byte_size,
@@ -206,31 +226,31 @@ impl Prepared {
             payload: None,
             rich: None,
             thumb: None,
-        })
-    }
-    fn text(text: &str, meta: CardMetadata, blobs: &Blobs) -> Result<Self> {
-        let mut item = Self::new(meta, text, text.len())?;
-        if text.len() <= 16 * 1024 {
-            item.inline = Some(text.into());
-        } else {
-            item.payload = Some(blobs.put(text.as_bytes())?);
         }
-        Ok(item)
     }
-    fn with_format(text: &str, rich: Option<&RichPayload>, blobs: &Blobs) -> Result<Self> {
+    fn text(text: &'a str, meta: CardMetadata) -> Self {
+        let mut item = Self::new(meta, text, text.len());
+        if text.len() <= 16 * 1024 {
+            item.inline = Some(text);
+        } else {
+            item.payload = Some(text.as_bytes());
+        }
+        item
+    }
+    fn with_format(text: &'a str, rich: Option<&'a RichPayload>) -> Self {
         let meta = CardMetadata::Text {
             characters: text.chars().count(),
             lines: text.lines().count(),
             rich_format: rich.map(|r| r.format),
         };
-        let mut item = Prepared::text(text, meta, blobs)?;
+        let mut item = Prepared::text(text, meta);
         if let Some(r) = rich {
-            item.rich = Some(blobs.put(&r.data)?);
+            item.rich = Some(&r.data);
             item.byte_size += r.data.len();
         }
-        Ok(item)
+        item
     }
-    fn files(paths: &[String]) -> Result<Self> {
+    fn files(paths: &[String]) -> Self {
         let names: Vec<_> = paths
             .iter()
             .map(|p| {
@@ -247,25 +267,177 @@ impl Prepared {
             },
             &names.join("\n"),
             paths.iter().map(String::len).sum(),
-        )?;
-        item.meta["paths"] = serde_json::to_value(paths)?;
-        Ok(item)
+        );
+        item.meta["paths"] = serde_json::json!(paths);
+        item
     }
-    fn image(bytes: &[u8], blobs: &Blobs) -> Result<Self> {
+    fn image(bytes: &'a [u8]) -> image::ImageResult<Self> {
         let format = image::guess_format(bytes)?;
-        let img = image::load(Cursor::new(bytes), format)?;
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        #[cfg(test)]
+        tests::pause_image_decode();
+        let img = reader.decode()?;
         let (width, height) = img.dimensions();
         let meta = CardMetadata::Image {
             width,
             height,
             format: format.extensions_str()[0].into(),
         };
-        let mut item = Self::new(meta, &format!("{width} × {height}"), bytes.len())?;
+        let mut item = Self::new(meta, &format!("{width} × {height}"), bytes.len());
         let thumb = img.thumbnail(width.min(480), height.min(480)).into_rgba8();
         let mut out = Cursor::new(Vec::new());
         thumb.write_to(&mut out, ImageFormat::Png)?;
-        item.payload = Some(blobs.put(bytes)?);
-        item.thumb = Some(blobs.put(out.get_ref())?);
+        item.payload = Some(bytes);
+        item.thumb = Some(out.into_inner());
         Ok(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::{cell::Cell, sync::mpsc, thread, time::Duration};
+
+    // Only the capturing test thread pauses. Other tests decode normally.
+    thread_local! {
+        static DECODE_GATE: Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn pause_image_decode() {
+        if let Some((started, resume)) = DECODE_GATE.take() {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    struct Updates(mpsc::Sender<String>);
+    impl EngineEventListener for Updates {
+        fn on_item_updated(&self, card: CardSummary) {
+            self.0.send(card.id).unwrap();
+        }
+        fn on_history_changed(&self) {}
+    }
+
+    fn clear_during_image_decode(second_handle: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (updated, updates) = mpsc::channel();
+        let engine =
+            PasteEngine::open(dir.path(), "capture", Some(Arc::new(Updates(updated)))).unwrap();
+        let other = second_handle.then(|| {
+            // Start the second handle after an earlier clear, at a nonzero generation.
+            engine.clear_history().unwrap();
+            PasteEngine::open(dir.path(), "clear", None).unwrap()
+        });
+        let clearer = other.as_ref().unwrap_or(&engine);
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(8, 4)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let snapshot = RawClipboardSnapshot {
+            image: Some(png.into_inner()),
+            ..Default::default()
+        };
+
+        let result = thread::scope(|scope| {
+            let (started, decoding) = mpsc::channel();
+            let (resume, blocked) = mpsc::channel();
+            let capture = &engine;
+            let first = snapshot.clone();
+            let task = scope.spawn(move || {
+                DECODE_GATE.set(Some((started, blocked)));
+                capture.ingest(first).unwrap()
+            });
+            decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+            clearer.clear_history().unwrap();
+            clearer
+                .update_settings(SettingsPatch {
+                    sound_enabled: Some(true),
+                    ..Default::default()
+                })
+                .unwrap();
+            resume.send(()).unwrap();
+            task.join().unwrap()
+        });
+        assert_eq!(result, IngestResult::Ignored(IgnoreReason::Empty));
+        assert!(
+            clearer
+                .query_cards(QueryFilter::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+            0
+        );
+
+        let IngestResult::Inserted(card) = engine.ingest(snapshot).unwrap() else {
+            panic!("fresh copy must be inserted")
+        };
+        assert_eq!(updates.try_recv().unwrap(), card.id);
+        assert_eq!(
+            clearer.query_cards(QueryFilter::default()).unwrap().items,
+            [card]
+        );
+    }
+
+    #[test]
+    fn clear_cancels_inflight_image_on_same_engine() {
+        clear_during_image_decode(false);
+    }
+
+    #[test]
+    fn clear_cancels_inflight_image_across_engines() {
+        clear_during_image_decode(true);
+    }
+
+    #[test]
+    fn duplicate_legacy_image_bumps_without_decoding_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        // This image was valid before v2 added a maximum width.
+        let mut original = Cursor::new(Vec::new());
+        image::RgbaImage::new(16385, 1)
+            .write_to(&mut original, ImageFormat::Png)
+            .unwrap();
+        let snap = RawClipboardSnapshot {
+            image: Some(original.into_inner()),
+            source_app_name: "New camera".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.ingest(snap.clone()).unwrap(),
+            IngestResult::Ignored(IgnoreReason::TooLarge)
+        );
+        let mut thumbnail = Cursor::new(Vec::new());
+        image::RgbaImage::new(480, 1)
+            .write_to(&mut thumbnail, ImageFormat::Png)
+            .unwrap();
+        let hash = Content::select(&snap).unwrap().fingerprint();
+        {
+            let mut db = engine.db().unwrap();
+            let tx = db.transaction().unwrap();
+            let bytes = snap.image.as_deref().unwrap();
+            let payload = engine.blobs.put(bytes).unwrap();
+            let thumb = engine.blobs.put(thumbnail.get_ref()).unwrap();
+            tx.execute("INSERT INTO items (id,kind,fingerprint,preview_text,search_text,meta_json,
+                payload_blob_hash,thumb_blob_hash,source_app_id,source_app_name,byte_size,created_at,updated_at,origin_device_id)
+                VALUES ('legacy','image',?,'16385 × 1','16385 × 1','{\"kind\":\"image\",\"width\":16385,\"height\":1,\"format\":\"png\"}',
+                ?,?,'old','Old camera',?,1,1,'device')", params![hash.as_bytes(),payload,thumb,bytes.len() as i64]).unwrap();
+            tx.commit().unwrap();
+        }
+        let IngestResult::Bumped(card) = engine.ingest(snap).unwrap() else {
+            panic!("expected a bump of the stored image")
+        };
+        assert_eq!(card.id, "legacy");
+        assert!(card.updated_at > 1);
+        assert_eq!(card.source_app_name, "New camera");
     }
 }

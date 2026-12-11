@@ -11,7 +11,7 @@ use std::{
     thread,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinSet,
 };
 use url::Url;
@@ -42,7 +42,7 @@ fn shared_generation(dir: &Path) -> Result<Arc<watch::Sender<u64>>> {
 pub(crate) struct LinkMetadataWorker {
     jobs: mpsc::Sender<Job>,
     generation: Arc<watch::Sender<u64>>,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<watch::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -57,21 +57,26 @@ impl LinkMetadataWorker {
         let (jobs, pending) = mpsc::channel::<Job>(48);
         let generation = shared_generation(dir)?;
         let changes = generation.subscribe();
-        let (stop, stopped) = oneshot::channel();
+        let (stop, mut stopped) = watch::channel(());
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(3)
             .enable_all()
             .build()?;
         let thread = thread::Builder::new()
             .name("paste-link-preview".into())
             .spawn(move || {
-                let state = WorkerState {
+                let state = Arc::new(WorkerState {
                     db,
                     blobs,
                     listener,
-                };
-                runtime.block_on(async {
-                    tokio::select! { biased; _ = stopped => (), _ = state.run(Arc::new(net), pending, changes) => () }
+                    stopped: stopped.clone(),
                 });
+                runtime.block_on(async {
+                    tokio::select! { biased; _ = stopped.changed() => (), _ = state.run(Arc::new(net), pending, changes) => () }
+                });
+                // An already running SQLite call cannot be aborted. It owns its resources
+                // and rechecks shutdown after acquiring the writer slot.
+                runtime.shutdown_background();
             })?;
         Ok(Self {
             jobs,
@@ -107,6 +112,7 @@ impl LinkMetadataWorker {
 }
 
 struct WorkerState {
+    stopped: watch::Receiver<()>,
     db: Arc<Mutex<Connection>>,
     blobs: Blobs,
     listener: Option<Arc<dyn EngineEventListener>>,
@@ -114,7 +120,7 @@ struct WorkerState {
 
 impl WorkerState {
     async fn run(
-        &self,
+        self: Arc<Self>,
         net: Arc<impl Network>,
         mut pending: mpsc::Receiver<Job>,
         mut changes: watch::Receiver<u64>,
@@ -122,28 +128,37 @@ impl WorkerState {
         let mut active = JoinSet::new();
         loop {
             tokio::select! {
-                biased;
-                change = changes.changed() => {
-                    if change.is_err() { break; }
-                    active.abort_all();
-                }
-                Some(done) = active.join_next(), if !active.is_empty() => {
-                    if let Ok((job, Some(metadata))) = done {
-                        self.finish(job, metadata, &changes);
-                    }
-                }
-                Some(job) = pending.recv(), if active.len() < 3 => {
-                    if job.generation != *changes.borrow() { continue; }
-                    if let Some(url) = self.pending_url(&job.id) {
-                        let net = Arc::clone(&net);
-                        let permit = changes.clone();
-                        active.spawn(async move {
-                            let value = authorized_fetch(net.as_ref(), url, job.generation, &permit).await;
-                            (job, value)
-                        });
+                _ = active.join_next(), if !active.is_empty() => {}
+                job = pending.recv(), if active.len() < 3 => {
+                    let Some(job) = job else { break };
+                    if job.generation == *changes.borrow_and_update() {
+                        active.spawn(self.clone().process(net.clone(), job, changes.clone()));
                     }
                 }
             }
+        }
+    }
+
+    async fn process(
+        self: Arc<Self>,
+        net: Arc<impl Network>,
+        job: Job,
+        mut changes: watch::Receiver<u64>,
+    ) {
+        let state = self.clone();
+        let id = job.id.clone();
+        let Ok(Some(url)) = tokio::task::spawn_blocking(move || state.pending_url(&id)).await
+        else {
+            return;
+        };
+        let permit = changes.clone();
+        let metadata = tokio::select! {
+            biased;
+            _ = changes.changed() => return,
+            value = authorized_fetch(net.as_ref(), url, job.generation, &permit) => value,
+        };
+        if let Some(metadata) = metadata {
+            let _ = tokio::task::spawn_blocking(move || self.finish(job, metadata, &changes)).await;
         }
     }
 
@@ -186,12 +201,19 @@ impl WorkerState {
             .lock()
             .map_err(|_| PasteError::Storage("database lock poisoned".into()))?;
         let tx = db.transaction()?;
-        if job.generation != *changes.borrow() || !storage::settings(&tx)?.link_previews {
+        if !self.accepts(job, changes) || !storage::settings(&tx)?.link_previews {
             return Ok(None);
         }
         let card = Self::merge(&tx, &self.blobs, &job.id, metadata)?;
+        if !self.accepts(job, changes) {
+            return Ok(None);
+        }
         tx.commit()?;
         Ok(Some(card))
+    }
+
+    fn accepts(&self, job: &Job, changes: &watch::Receiver<u64>) -> bool {
+        self.stopped.has_changed().is_ok() && job.generation == *changes.borrow()
     }
 
     fn merge(

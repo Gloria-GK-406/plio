@@ -1,6 +1,6 @@
 use crate::{
     blob::Blobs,
-    capture::{self, Content},
+    capture::{self, Prepared},
     query, *,
 };
 use rusqlite::{
@@ -14,19 +14,43 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )?;
     db.set_transaction_behavior(TransactionBehavior::Immediate);
+    initialize_schema(&mut db)?;
+    Ok(db)
+}
+
+fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
         0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => {}
+        1 => migrate_v1(&tx)?,
+        2 => {}
         _ => {
             return Err(PasteError::Storage(format!(
                 "unsupported schema version {version}"
             )));
         }
     }
-    tx.commit()?;
-    Ok(db)
+    Ok(tx.commit()?)
+}
+
+fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP TRIGGER items_insert; DROP TRIGGER items_update;
+                DROP TRIGGER items_delete; DROP TABLE items_fts;
+                DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
+                ALTER TABLE items RENAME TO items_v1;",
+    )?;
+    tx.execute_batch(include_str!("schema.sql"))?;
+    // Preserve all v1 columns, including tombstones. The insert trigger rebuilds live FTS rows.
+    tx.execute_batch("INSERT INTO items (seq, id, kind, fingerprint, preview_text, search_text,
+                meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash,
+                source_app_id, source_app_name, byte_size, created_at, updated_at, deleted_at, origin_device_id)
+                SELECT rowid, id, kind, fingerprint, preview_text, search_text, meta_json, inline_text,
+                payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name,
+                byte_size, created_at, updated_at, deleted_at, origin_device_id FROM items_v1;
+                DROP TABLE items_v1;")?;
+    Ok(())
 }
 
 pub(crate) fn settings(db: &Connection) -> Result<Settings> {
@@ -41,19 +65,64 @@ pub(crate) fn paused(db: &Connection, now: i64) -> Result<bool> {
     )?)
 }
 
+pub(crate) struct CapturePolicy {
+    pub clear_generation: i64,
+    pub ignored: Option<IgnoreReason>,
+    pub link_previews: bool,
+}
+
+pub(crate) fn capture_policy(
+    db: &Connection,
+    snapshot: &RawClipboardSnapshot,
+    now: i64,
+) -> Result<CapturePolicy> {
+    // One SELECT observes the policy and clear generation in the same SQLite snapshot.
+    let (json, paused, clear_generation): (String, bool, i64) = db.query_row(
+        "SELECT settings, coalesce(paused_until > ?, 0),
+            coalesce(json_extract(settings, '$.clear_generation'), 0) FROM config WHERE id=1",
+        [now],
+        |row| row.try_into(),
+    )?;
+    let settings: Settings = serde_json::from_str(&json)?;
+    Ok(CapturePolicy {
+        clear_generation,
+        ignored: capture::ignore(snapshot, &settings, paused),
+        link_previews: settings.link_previews,
+    })
+}
+
+pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
+    tx.execute(
+        "UPDATE config SET settings=json_set(settings, '$.clear_generation',
+        coalesce(json_extract(settings, '$.clear_generation'), 0) + 1) WHERE id=1",
+        [],
+    )?;
+    Ok(tx.execute("DELETE FROM items", [])?)
+}
+
 struct Previous {
     id: String,
     deleted: bool,
     title: Option<String>,
+    preview: String,
+    image: bool,
+    thumb: Option<String>,
 }
 
 fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
-    let sql = "SELECT id, deleted_at IS NOT NULL, json_extract(meta_json, '$.title')
+    let sql = "SELECT id, deleted_at IS NOT NULL, json_extract(meta_json, '$.title'), preview_text, kind='image', thumb_blob_hash
                FROM items WHERE fingerprint = ?";
     Ok(db
         .query_row(sql, [hash.as_bytes()], |row| {
-            let (id, deleted, title) = row.try_into()?;
-            Ok(Previous { id, deleted, title })
+            let (id, deleted, title, preview, image, thumb) = row.try_into()?;
+            Ok(Previous {
+                id,
+                deleted,
+                title,
+                preview,
+                image,
+                thumb,
+            })
         })
         .optional()?)
 }
@@ -76,43 +145,69 @@ fn searchable(mut body: String, app: &str, title: Option<&str>) -> String {
     body
 }
 
-pub(crate) fn ingest(
-    tx: &Transaction<'_>,
-    blobs: &Blobs,
-    device: &str,
-    s: &RawClipboardSnapshot,
-    now: i64,
-    settings: &Settings,
-) -> Result<IngestResult> {
-    if let Some(reason) = capture::ignore(s, settings, paused(tx, now)?) {
-        return Ok(IngestResult::Ignored(reason));
+impl Previous {
+    fn ready(&self, blobs: &Blobs) -> Result<bool> {
+        if !self.image {
+            return Ok(true);
+        }
+        match &self.thumb {
+            Some(hash) => Ok(blobs.path(hash)?.try_exists()?),
+            None => Ok(false),
+        }
     }
-    let Some(content) = Content::select(s) else {
-        return Ok(IngestResult::Ignored(IgnoreReason::Empty));
-    };
-    save(tx, blobs, device, s, content, now)
+
+    fn bump(
+        &self,
+        tx: &Transaction<'_>,
+        blobs: &Blobs,
+        s: &RawClipboardSnapshot,
+        prepared: Option<Prepared<'_>>,
+        now: i64,
+    ) -> Result<IngestResult> {
+        // Only images probe before preparation. Their indexed body is the dimension label.
+        let body = prepared.map_or_else(|| capture::indexed_body(&self.preview), |p| p.search);
+        let search = searchable(body, &s.source_app_name, self.title.as_deref());
+        let stamp = newest_time(tx, &self.id, now)?;
+        tx.execute(
+            "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
+            search_text=?, deleted_at=NULL WHERE id=?",
+            params![stamp, s.source_app_id, s.source_app_name, search, self.id],
+        )?;
+        Ok(self.result(query::by_id(tx, blobs, &self.id)?))
+    }
+
+    fn result(&self, card: CardSummary) -> IngestResult {
+        if self.deleted {
+            IngestResult::Inserted(card)
+        } else {
+            IngestResult::Bumped(card)
+        }
+    }
 }
 
-fn save(
+pub(crate) fn save(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     device: &str,
     s: &RawClipboardSnapshot,
-    content: Content<'_>,
+    hash: &blake3::Hash,
+    prepared: Option<Prepared<'_>>,
     now: i64,
-) -> Result<IngestResult> {
-    let hash = content.fingerprint();
-    let old = previous(tx, &hash)?;
+) -> Result<Option<IngestResult>> {
+    let old = previous(tx, hash)?;
+    if let Some(old) = &old
+        && old.ready(blobs)?
+    {
+        return old.bump(tx, blobs, s, prepared, now).map(Some);
+    }
+    let Some(item) = prepared else {
+        return Ok(None);
+    };
     let id = old
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
     let stamp = newest_time(tx, &id, now)?;
-    let item = content.prepare(blobs)?;
-    let search = searchable(
-        item.search,
-        &s.source_app_name,
-        old.as_ref().and_then(|p| p.title.as_deref()),
-    );
+    let search = searchable(item.search, &s.source_app_name, None);
     let sql = "INSERT INTO items (
         id, kind, fingerprint, preview_text, search_text, meta_json, inline_text, payload_blob_hash,
         rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name, byte_size,
@@ -123,7 +218,7 @@ fn save(
     ) ON CONFLICT(fingerprint) DO UPDATE SET
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
         source_app_name = excluded.source_app_name, search_text = excluded.search_text,
-        deleted_at = NULL";
+        thumb_blob_hash = excluded.thumb_blob_hash, deleted_at = NULL";
     tx.execute(
         sql,
         named_params! {
@@ -134,9 +229,9 @@ fn save(
             ":search": search,
             ":meta": item.meta.to_string(),
             ":inline": item.inline,
-            ":payload": item.payload,
-            ":rich": item.rich,
-            ":thumb": item.thumb,
+            ":payload": item.payload.map(|v| blobs.put(v)).transpose()?,
+            ":rich": item.rich.map(|v| blobs.put(v)).transpose()?,
+            ":thumb": item.thumb.as_deref().map(|v| blobs.put(v)).transpose()?,
             ":app": s.source_app_id,
             ":name": s.source_app_name,
             ":bytes": item.byte_size as i64,
@@ -145,11 +240,10 @@ fn save(
         },
     )?;
     let card = query::by_id(tx, blobs, &id)?;
-    Ok(if old.is_some_and(|p| !p.deleted) {
-        IngestResult::Bumped(card)
-    } else {
-        IngestResult::Inserted(card)
-    })
+    Ok(Some(match old {
+        Some(previous) => previous.result(card),
+        None => IngestResult::Inserted(card),
+    }))
 }
 
 pub(crate) fn update_link(
@@ -192,6 +286,24 @@ pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<usize> {
     )?)
 }
 
+pub(crate) fn with_durable_deletes(
+    db: &mut Connection,
+    operation: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<()> {
+    let result = (|| {
+        db.execute_batch("PRAGMA synchronous=FULL")?;
+        #[cfg(target_os = "macos")]
+        db.execute_batch("PRAGMA fullfsync=ON")?;
+        operation(db)
+    })();
+    #[cfg(target_os = "macos")]
+    let result = result.and(db.execute_batch("PRAGMA fullfsync=OFF").map_err(Into::into));
+    result.and(
+        db.execute_batch("PRAGMA synchronous=NORMAL")
+            .map_err(Into::into),
+    )
+}
+
 /// Take the SQLite writer lock *after* committing deletions, so rollbacks cannot
 /// restore references to removed files and other handles cannot race the sweep.
 pub(crate) fn sweep(db: &mut Connection, blobs: &Blobs) -> Result<()> {
@@ -208,4 +320,27 @@ pub(crate) fn sweep(db: &mut Connection, blobs: &Blobs) -> Result<()> {
     blobs.sweep(&hashes)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_sync_settings_are_restored_after_sweep_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).unwrap();
+        let pragma =
+            |db: &Connection, name| db.query_row(name, [], |r| r.get::<_, i64>(0)).unwrap();
+        let failure = with_durable_deletes(&mut db, |db| {
+            assert_eq!(pragma(db, "PRAGMA synchronous"), 2);
+            #[cfg(target_os = "macos")]
+            assert_eq!(pragma(db, "PRAGMA fullfsync"), 1);
+            Err(PasteError::NotFound)
+        });
+        assert!(matches!(failure, Err(PasteError::NotFound)));
+        assert_eq!(pragma(&db, "PRAGMA synchronous"), 1);
+        #[cfg(target_os = "macos")]
+        assert_eq!(pragma(&db, "PRAGMA fullfsync"), 0);
+    }
 }

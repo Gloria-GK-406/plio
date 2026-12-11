@@ -32,6 +32,8 @@ final class EventRecorder: EngineEventListener {
     let store = try TestStore(listener: listener)
     defer { try? store.remove() }
     let engine = store.engine
+    let damagedImage = RawClipboardSnapshot(sourceAppId: "image", sourceAppName: "Preview", image: Data([0]))
+    #expect(try engine.ingest(snapshot: damagedImage) == .ignored(.unsupported))
     var text = RawClipboardSnapshot(sourceAppId: "editor", sourceAppName: "Editor", text: "blue note")
     let first = try await Task.detached { [text] in try engine.ingest(snapshot: text) }.value
     guard case let .inserted(card) = first else { Issue.record("expected text insertion"); return }

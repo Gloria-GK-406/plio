@@ -35,8 +35,7 @@ impl Blobs {
         Ok(hash)
     }
     pub fn sweep(&self, live: &HashSet<String>) -> Result<()> {
-        for shard in fs::read_dir(&self.0)? {
-            let shard = shard?;
+        visit_entries(&self.0, |shard| {
             let name = shard.file_name();
             let name = name.to_string_lossy();
             if name.len() == 2
@@ -45,7 +44,8 @@ impl Blobs {
             {
                 sweep_shard(&shard.path(), live)?;
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -70,19 +70,72 @@ fn valid_hash(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn sweep_shard(path: &Path, live: &HashSet<String>) -> Result<()> {
-    for file in fs::read_dir(path)? {
-        let file = file?;
+fn visit_entries(
+    path: &Path,
+    mut visit: impl FnMut(fs::DirEntry) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut first_error = None;
+    for entry in fs::read_dir(path)? {
+        if let Err(error) = entry.and_then(&mut visit) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn sweep_shard(path: &Path, live: &HashSet<String>) -> std::io::Result<()> {
+    visit_entries(path, |file| {
         let name = file.file_name();
         let name = name.to_string_lossy();
         let orphan = reclaimable(&name, live);
         if file.file_type()?.is_file() && orphan {
             fs::remove_file(file.path())?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn reclaimable(name: &str, live: &HashSet<String>) -> bool {
     name.starts_with(".paste-") || (valid_hash(name) && !live.contains(name))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn immutable_orphan_does_not_block_other_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let shard = blobs.0.join("ab");
+        fs::create_dir(&shard).unwrap();
+        let paths: Vec<_> = (0..4).map(|i| shard.join(format!(".paste-{i}"))).collect();
+        for path in &paths {
+            fs::write(path, b"orphan").unwrap();
+        }
+        // Lock the first directory entry so early exit would leave the rest behind.
+        let locked = fs::read_dir(&shard)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let flags = |flag| {
+            Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&locked)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(flags("uchg"));
+        let result = blobs.sweep(&HashSet::new());
+        assert!(flags("nouchg"));
+        assert!(matches!(result, Err(PasteError::Io(_))));
+        assert_eq!(
+            paths.into_iter().filter(|p| p.exists()).collect::<Vec<_>>(),
+            [locked]
+        );
+    }
 }

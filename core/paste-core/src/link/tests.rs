@@ -3,10 +3,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+type Requests = Arc<Mutex<Vec<(Url, Vec<SocketAddr>)>>>;
+
 #[derive(Default)]
 struct Fixture {
     addresses: Vec<IpAddr>,
-    requests: Arc<Mutex<Vec<(Url, SocketAddr)>>>,
+    requests: Requests,
     delay: Duration,
     page_gate: Option<Arc<tokio::sync::Notify>>,
     icon_gate: Option<Arc<tokio::sync::Notify>>,
@@ -16,7 +18,7 @@ impl Network for Fixture {
     async fn resolve(&self, _: &str) -> Option<Vec<IpAddr>> {
         Some(self.addresses.clone())
     }
-    async fn get(&self, url: Url, peer: SocketAddr) -> Option<reqwest::Response> {
+    async fn get(&self, url: Url, peer: Vec<SocketAddr>) -> Option<reqwest::Response> {
         let icon = url.path() == "/favicon.ico";
         self.requests.lock().unwrap().push((url, peer));
         if let Some(gate) = if icon {
@@ -122,7 +124,7 @@ async fn parses_final_page_entities_and_rejects_oversize_icon() {
     assert!(
         requests
             .iter()
-            .all(|(_, peer)| peer.to_string() == "8.8.4.4:443")
+            .all(|(_, peer)| peer == &["8.8.4.4:443".parse::<SocketAddr>().unwrap()])
     );
 }
 
@@ -324,7 +326,8 @@ async fn bounds_redirect_chain_and_rechecks_favicon_destination() {
         br#"<title>X</title><link rel="apple-touch-icon" href="http://[::1]/icon">"#.to_vec(),
     ));
     assert!(fetch(&net, url()).await.unwrap().icon.is_none());
-    assert_eq!(net.requests.lock().unwrap().len(), 7);
+    assert_eq!(net.requests.lock().unwrap().len(), 8);
+    assert_eq!(net.requests.lock().unwrap()[7].0.path(), "/favicon.ico");
 }
 
 #[test]
@@ -368,4 +371,211 @@ fn another_handle_revokes_inflight_redirects_and_favicons() {
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn transport_falls_back_and_keeps_host_header() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut request = [0; 1024];
+        let n = stream.read(&mut request).unwrap();
+        assert!(
+            String::from_utf8_lossy(&request[..n])
+                .to_ascii_lowercase()
+                .contains("host: site.example:")
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let first = SocketAddr::new("::1".parse().unwrap(), address.port());
+    let url = Url::parse(&format!("http://site.example:{}/", address.port())).unwrap();
+    let net = PublicNetwork::default();
+    let response = tokio::time::timeout(Duration::from_secs(3), net.get(url, vec![first, address]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), "ok");
+    server.join().unwrap();
+}
+
+#[test]
+fn resolver_retries_after_failure_and_refreshes_on_change_or_age() {
+    let mut cache = ResolverCache::default();
+    let start = Instant::now();
+    let stamp = Some(std::time::SystemTime::UNIX_EPOCH);
+    assert_eq!(cache.get(start, None, || None), None);
+    assert_eq!(cache.get(start, None, || Some(1)), Some(1));
+    assert_eq!(cache.get(start, None, || Some(2)), Some(1));
+    assert_eq!(cache.get(start, stamp, || Some(2)), Some(2));
+    assert_eq!(
+        cache.get(start + Duration::from_secs(31), stamp, || Some(3)),
+        Some(3)
+    );
+}
+
+#[tokio::test]
+async fn explicit_non_html_skips_page_and_icons() {
+    for mime in [
+        "application/json",
+        "application/pdf",
+        "application/octet-stream",
+        "image/png",
+        "text/plain",
+    ] {
+        let net = fixture();
+        net.responses.lock().unwrap().push_back(
+            http::Response::builder()
+                .header("content-type", mime)
+                .body(b"<title>ignored</title>".to_vec())
+                .unwrap(),
+        );
+        assert!(fetch(&net, url()).await.is_none(), "{mime}");
+        assert_eq!(net.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn skips_svg_and_undecodable_icons_before_png() {
+    let net = fixture();
+    let html = br#"<head><meta property="og:title" content="fallback"><title>  A
+    B  </title><link rel="icon" href="/typed" type="image/svg+xml"><link rel="icon" href="/icon.SVG?v=1"><link rel="icon" href="/broken"><link rel="icon" href="/good.png"></head>"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    net.responses.lock().unwrap().extend([
+        http::Response::builder()
+            .header("content-type", "Application/XHTML+XML; charset=utf-8")
+            .body(html.to_vec())
+            .unwrap(),
+        response(b"not an icon".to_vec()),
+        response(png.get_ref().clone()),
+    ]);
+    let result = fetch(&net, url()).await.unwrap();
+    assert_eq!(result.title.as_deref(), Some("A B"));
+    assert_eq!(result.icon, Some(png.into_inner()));
+    assert_eq!(
+        net.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.path())
+            .collect::<Vec<_>>(),
+        ["/article", "/broken", "/good.png"]
+    );
+}
+
+struct BlockedRequests {
+    started: mpsc::Sender<String>,
+    cancelled: mpsc::Sender<()>,
+    finish_page: Arc<tokio::sync::Notify>,
+}
+impl Network for BlockedRequests {
+    async fn resolve(&self, _: &str) -> Option<Vec<IpAddr>> {
+        Some(vec!["8.8.8.8".parse().unwrap()])
+    }
+    async fn get(&self, url: Url, _: Vec<SocketAddr>) -> Option<Response> {
+        self.started.send(url.path().into()).unwrap();
+        match url.path() {
+            "/slow" => {
+                struct InFlight(mpsc::Sender<()>);
+                impl Drop for InFlight {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _request = InFlight(self.cancelled.clone());
+                std::future::pending().await
+            }
+            "/fast" => {
+                self.finish_page.notified().await;
+                Some(response(b"<title>fast</title>".to_vec()).into())
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn disk_contention_does_not_delay_network_timeout_or_engine_drop() {
+    for drop_early in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, requests) = mpsc::channel();
+        let (cancelled, cancellations) = mpsc::channel();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let net = BlockedRequests {
+            started,
+            cancelled,
+            finish_page: gate.clone(),
+        };
+        let engine = PasteEngine::open_with_network(dir.path(), "test".into(), None, net).unwrap();
+        for path in ["slow", "fast"] {
+            engine
+                .ingest(RawClipboardSnapshot {
+                    text: Some(format!("https://site.example/{path}")),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                requests.recv_timeout(Duration::from_secs(1)).unwrap(),
+                format!("/{path}")
+            );
+        }
+        let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        gate.notify_one();
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "/favicon.ico"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        if drop_early {
+            let (done, dropped) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                drop(engine);
+                done.send(()).unwrap();
+            });
+            let result = dropped.recv_timeout(Duration::from_millis(700));
+            db.execute_batch("ROLLBACK").unwrap();
+            thread.join().unwrap();
+            assert!(result.is_ok(), "engine drop waited for the SQLite writer");
+        } else {
+            let result = cancellations.recv_timeout(Duration::from_millis(3300));
+            db.execute_batch("ROLLBACK").unwrap();
+            assert!(
+                result.is_ok(),
+                "disk contention delayed the three second timeout"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_request_receives_the_whole_validated_address_set() {
+    let mut net = fixture();
+    net.addresses.push("2606:4700:4700::1111".parse().unwrap());
+    net.responses
+        .lock()
+        .unwrap()
+        .push_back(response(b"<title>Dual stack</title>".to_vec()));
+    assert!(fetch(&net, url()).await.is_some());
+    let expected = [
+        "8.8.4.4:443".parse::<SocketAddr>().unwrap(),
+        "[2606:4700:4700::1111]:443".parse().unwrap(),
+    ];
+    let calls = net.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(_, peers)| peers == &expected));
+}
+
+#[tokio::test]
+async fn system_resolver_initializes_and_resolves_localhost_without_http() {
+    let network = PublicNetwork::default();
+    let ips = network.resolve("localhost").await.unwrap();
+    assert!(!ips.is_empty());
+    assert!(ips.iter().all(IpAddr::is_loopback));
 }

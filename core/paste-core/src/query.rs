@@ -76,8 +76,8 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, term: String) {
         _ => {
             // Keep the outer loop on the chronological index. SQLite materializes
             // the FTS rowids once, then can stop as soon as this page is full.
-            // Unary + disqualifies rowid as the outer lookup index.
-            sql.push_str(" AND +i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
+            // Unary + disqualifies seq as the outer lookup index.
+            sql.push_str(" AND +i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
             args.push(format!("\"{}\"", term.replace('"', "\"\"")).into());
         }
     }

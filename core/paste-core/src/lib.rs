@@ -67,22 +67,7 @@ impl PasteEngine {
             .map_err(|_| PasteError::Storage("database lock poisoned".into()))
     }
     pub fn ingest(&self, snapshot: RawClipboardSnapshot) -> Result<IngestResult> {
-        let (result, epoch) = {
-            let mut db = self.db()?;
-            let tx = db.transaction()?;
-            let settings = storage::settings(&tx)?;
-            let result = storage::ingest(
-                &tx,
-                &self.blobs,
-                &self.device_id,
-                &snapshot,
-                now()?,
-                &settings,
-            )?;
-            let epoch = settings.link_previews.then(|| self.worker.epoch());
-            tx.commit()?;
-            (result, epoch)
-        };
+        let (result, epoch) = self.capture_snapshot(&snapshot)?;
         if let (Some(l), IngestResult::Inserted(card) | IngestResult::Bumped(card)) =
             (&self.listener, &result)
         {
@@ -93,6 +78,60 @@ impl PasteEngine {
         }
         Ok(result)
     }
+    fn capture_snapshot(
+        &self,
+        snapshot: &RawClipboardSnapshot,
+    ) -> Result<(IngestResult, Option<u64>)> {
+        let policy = self.capture_policy(snapshot)?;
+        if let Some(reason) = policy.ignored {
+            return Ok((IngestResult::Ignored(reason), None));
+        }
+        let Some(content) = capture::Content::select(snapshot) else {
+            return Ok((IngestResult::Ignored(IgnoreReason::Empty), None));
+        };
+        let hash = content.fingerprint();
+        if matches!(content, capture::Content::Image(_))
+            && let Some(saved) =
+                self.write_capture(snapshot, policy.clear_generation, &hash, None)?
+        {
+            return Ok(saved);
+        }
+        let (hash, item) = match content.prepare_with_fallback(snapshot, hash) {
+            Ok(prepared) => prepared,
+            Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
+        };
+        Ok(self
+            .write_capture(snapshot, policy.clear_generation, &hash, Some(item))?
+            .expect("prepared capture is complete"))
+    }
+
+    fn capture_policy(&self, snapshot: &RawClipboardSnapshot) -> Result<storage::CapturePolicy> {
+        storage::capture_policy(&*self.db()?, snapshot, now()?)
+    }
+
+    fn write_capture(
+        &self,
+        snapshot: &RawClipboardSnapshot,
+        clear_generation: i64,
+        hash: &blake3::Hash,
+        item: Option<capture::Prepared<'_>>,
+    ) -> Result<Option<(IngestResult, Option<u64>)>> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let now = now()?;
+        let policy = storage::capture_policy(&tx, snapshot, now)?;
+        if policy.clear_generation != clear_generation {
+            return Ok(Some((IngestResult::Ignored(IgnoreReason::Empty), None)));
+        }
+        if let Some(reason) = policy.ignored {
+            return Ok(Some((IngestResult::Ignored(reason), None)));
+        }
+        let result = storage::save(&tx, &self.blobs, &self.device_id, snapshot, hash, item, now)?;
+        let epoch = policy.link_previews.then(|| self.worker.epoch());
+        tx.commit()?;
+        Ok(result.map(|result| (result, epoch)))
+    }
+
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
         query::page(&*self.db()?, &self.blobs, filter)
     }
@@ -131,27 +170,31 @@ impl PasteEngine {
         Ok(())
     }
     pub fn clear_history(&self) -> Result<()> {
-        {
-            let mut db = self.db()?;
-            db.execute("DELETE FROM items", [])?;
-            storage::sweep(&mut db, &self.blobs)?;
-        }
-        self.notify_history();
-        Ok(())
+        self.collect_history(true)
     }
     pub fn run_maintenance_gc(&self) -> Result<()> {
-        let changed = {
+        self.collect_history(false)
+    }
+    fn collect_history(&self, clear: bool) -> Result<()> {
+        let mut notify = false;
+        let result = {
             let mut db = self.db()?;
-            let tx = db.transaction()?;
-            let changed = storage::expire(&tx, now()?)?;
-            tx.commit()?;
-            storage::sweep(&mut db, &self.blobs)?;
-            changed
+            storage::with_durable_deletes(&mut db, |db| {
+                let tx = db.transaction()?;
+                let changes = if clear {
+                    storage::clear(&tx)?
+                } else {
+                    storage::expire(&tx, now()?)?
+                };
+                tx.commit()?;
+                notify = clear || changes > 0;
+                storage::sweep(db, &self.blobs)
+            })
         };
-        if changed > 0 {
+        if notify {
             self.notify_history();
         }
-        Ok(())
+        result
     }
     fn notify_history(&self) {
         if let Some(l) = &self.listener {
@@ -167,7 +210,8 @@ impl PasteEngine {
         let disable = patch.link_previews == Some(false);
         let settings = patch.apply(storage::settings(&tx)?);
         tx.execute(
-            "UPDATE config SET settings=? WHERE id=1",
+            // Merge user preferences without replacing the internal clear generation.
+            "UPDATE config SET settings=json_patch(settings, ?) WHERE id=1",
             [serde_json::to_string(&settings)?],
         )?;
         if disable {

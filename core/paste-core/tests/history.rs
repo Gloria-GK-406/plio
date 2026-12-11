@@ -745,3 +745,170 @@ fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
         }
     );
 }
+
+#[test]
+fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute_batch(include_str!("fixtures/schema_v1.sql"))
+        .unwrap();
+    db.execute(
+        "UPDATE config SET settings='{\"sound_enabled\":true}', paused_until=123",
+        [],
+    )
+    .unwrap();
+    for (n, text) in [
+        (5, "first entry"),
+        (17, "deleted second"),
+        (31, "third entry"),
+    ] {
+        db.execute("INSERT INTO items(rowid,id,kind,fingerprint,preview_text,search_text,meta_json,inline_text,source_app_id,source_app_name,byte_size,created_at,updated_at,deleted_at,origin_device_id)
+            VALUES (?1,?2,'text',randomblob(32),?2,?2,'{\"kind\":\"text\",\"characters\":11,\"lines\":1,\"rich_format\":null}',?2,'app','App',11,1,2,?3,'old')", rusqlite::params![n,text,(n == 17).then_some(3)]).unwrap();
+    }
+    let e = PasteEngine::open(dir.path(), "new", None).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(e.get_settings().unwrap().sound_enabled);
+    assert_eq!(
+        db.query_row("SELECT paused_until FROM config", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        123
+    );
+    assert_eq!(
+        db.query_row("SELECT seq FROM items WHERE deleted_at=3", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        17
+    );
+    db.execute("DELETE FROM items WHERE seq=5", []).unwrap();
+    db.execute_batch("VACUUM").unwrap();
+    assert_eq!(search(&e, "third")[0].id, "third entry");
+    assert!(search(&e, "first").is_empty());
+    assert!(search(&e, "second").is_empty());
+    assert_eq!(
+        e.load_item_detail("third entry").unwrap(),
+        ItemDetail::Text {
+            text: "third entry".into(),
+            rich: None
+        }
+    );
+}
+
+#[test]
+fn corrupt_empty_and_oversized_images_have_defined_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "test", None).unwrap();
+    for (body, kind, image) in [
+        ("hello", ItemKind::Text, vec![]),
+        ("https://example.org", ItemKind::Link, vec![1]),
+        ("#fff", ItemKind::Color, vec![2]),
+    ] {
+        let card = inserted(
+            e.ingest(RawClipboardSnapshot {
+                image: Some(image),
+                ..snapshot(body, "App")
+            })
+            .unwrap(),
+        );
+        assert_eq!(card.kind, kind);
+    }
+    for (image, reason) in [
+        (vec![], IgnoreReason::Empty),
+        (vec![1], IgnoreReason::Unsupported),
+    ] {
+        assert_eq!(
+            e.ingest(RawClipboardSnapshot {
+                image: Some(image),
+                ..Default::default()
+            })
+            .unwrap(),
+            IngestResult::Ignored(reason)
+        );
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(16385, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(
+        e.ingest(RawClipboardSnapshot {
+            image: Some(png.into_inner()),
+            ..Default::default()
+        })
+        .unwrap(),
+        IngestResult::Ignored(IgnoreReason::TooLarge)
+    );
+}
+
+#[test]
+fn image_bump_repairs_missing_thumbnail_and_updates_source_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "test", None).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(2, 3)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut snap = RawClipboardSnapshot {
+        image: Some(png.into_inner()),
+        ..snapshot("", "OldCamera")
+    };
+    let card = inserted(e.ingest(snap.clone()).unwrap());
+    let path = card.thumbnail_path.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE items SET thumb_blob_hash=NULL WHERE id=?",
+        [&card.id],
+    )
+    .unwrap();
+    snap.source_app_name = "NewCamera".into();
+    assert!(
+        matches!(e.ingest(snap).unwrap(),IngestResult::Bumped(c) if c.id == card.id && c.thumbnail_path.as_ref() == Some(&path))
+    );
+    assert!(path.is_file());
+    assert_eq!(search(&e, "newcamera")[0].id, card.id);
+    assert!(search(&e, "oldcamera").is_empty());
+}
+
+#[test]
+fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct Changes(AtomicUsize);
+    impl EngineEventListener for Changes {
+        fn on_item_updated(&self, _: CardSummary) {}
+        fn on_history_changed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for clear in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let changes = Arc::new(Changes::default());
+        let e = PasteEngine::open(dir.path(), "device", Some(changes.clone())).unwrap();
+        let card = inserted(e.ingest(snapshot("doomed", "App")).unwrap());
+        if !clear {
+            e.delete_item(&card.id).unwrap();
+        }
+        let before = changes.0.load(Ordering::SeqCst);
+        std::fs::rename(dir.path().join("blobs"), dir.path().join("unavailable")).unwrap();
+        let result = if clear {
+            e.clear_history()
+        } else {
+            e.run_maintenance_gc()
+        };
+        assert!(result.is_err());
+        assert_eq!(changes.0.load(Ordering::SeqCst), before + 1);
+        let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

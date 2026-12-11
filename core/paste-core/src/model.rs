@@ -161,6 +161,7 @@ pub enum IgnoreReason {
     IgnoredApp,
     TooLarge,
     Empty,
+    Unsupported,
 }
 
 #[derive(Debug, PartialEq)]

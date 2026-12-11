@@ -146,6 +146,7 @@ enum IgnoreReason {
     IgnoredApp,
     TooLarge,
     Empty,
+    Unsupported,
 }
 
 #[uniffi::remote(Enum)]

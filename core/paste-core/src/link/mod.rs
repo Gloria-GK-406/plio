@@ -1,11 +1,16 @@
 //! Every HTTP hop, including favicon redirects, goes through the same pinned transport.
 mod worker;
 use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
-use reqwest::{Client, Response, header::LOCATION, redirect::Policy};
+use reqwest::{
+    Client, Response,
+    header::{CONTENT_TYPE, LOCATION},
+    redirect::Policy,
+};
 use scraper::{Html, Selector};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::OnceLock,
+    sync::{Arc, Mutex},
+    time::SystemTime,
 };
 use tokio::time::{Duration, Instant};
 use url::{Host, Url};
@@ -16,22 +21,57 @@ const ICON_LIMIT: usize = 128 * 1024;
 
 pub(super) trait Network: Send + Sync + 'static {
     fn resolve(&self, host: &str) -> impl Future<Output = Option<Vec<IpAddr>>> + Send;
-    fn get(&self, url: Url, peer: SocketAddr) -> impl Future<Output = Option<Response>> + Send;
+    fn get(
+        &self,
+        url: Url,
+        peers: Vec<SocketAddr>,
+    ) -> impl Future<Output = Option<Response>> + Send;
+}
+
+struct ResolverCache<T>(Option<(Instant, Option<SystemTime>, T)>);
+
+impl<T> Default for ResolverCache<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Clone> ResolverCache<T> {
+    fn get(
+        &mut self,
+        now: Instant,
+        modified: Option<SystemTime>,
+        build: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if let Some((created, stamp, value)) = &self.0
+            && *stamp == modified
+            && now.duration_since(*created) < Duration::from_secs(30)
+        {
+            return Some(value.clone());
+        }
+        self.0 = build().map(|value| (now, modified, value));
+        self.0.as_ref().map(|(_, _, value)| value.clone())
+    }
 }
 
 #[derive(Default)]
-pub(super) struct PublicNetwork(OnceLock<Option<TokioResolver>>);
+pub(super) struct PublicNetwork(Arc<Mutex<ResolverCache<TokioResolver>>>);
 
 impl Network for PublicNetwork {
     async fn resolve(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let resolver = self
-            .0
-            .get_or_init(|| {
+        let cache = self.0.clone();
+        let resolver = tokio::task::spawn_blocking(move || {
+            let modified = std::fs::metadata("/etc/resolv.conf")
+                .and_then(|m| m.modified())
+                .ok();
+            cache.lock().ok()?.get(Instant::now(), modified, || {
                 let mut builder = TokioResolver::builder_tokio().ok()?;
                 builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
                 Some(builder.build())
             })
-            .as_ref()?;
+        })
+        .await
+        .ok()??;
         Some(
             resolver
                 .lookup_ip(format!("{}.", host.trim_end_matches('.')))
@@ -42,11 +82,11 @@ impl Network for PublicNetwork {
         )
     }
 
-    async fn get(&self, url: Url, peer: SocketAddr) -> Option<Response> {
+    async fn get(&self, url: Url, peers: Vec<SocketAddr>) -> Option<Response> {
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
-            .resolve(url.host_str()?, peer)
+            .resolve_to_addrs(url.host_str()?, &peers)
             .build()
             .ok()?;
         client.get(url).send().await.ok()
@@ -79,7 +119,7 @@ fn public_address(address: IpAddr) -> bool {
     }
 }
 
-async fn peer(net: &impl Network, url: &Url) -> Option<SocketAddr> {
+async fn peers(net: &impl Network, url: &Url) -> Option<Vec<SocketAddr>> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -87,10 +127,15 @@ async fn peer(net: &impl Network, url: &Url) -> Option<SocketAddr> {
         return None;
     }
     let ips = addresses(net, url.host()?).await?;
-    ips.iter()
-        .copied()
-        .all(public_address)
-        .then_some(SocketAddr::new(*ips.first()?, url.port_or_known_default()?))
+    if ips.is_empty() || !ips.iter().copied().all(public_address) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
+    )
 }
 
 async fn addresses(net: &impl Network, host: Host<&str>) -> Option<Vec<IpAddr>> {
@@ -127,27 +172,61 @@ async fn checked_get(net: &impl Network, url: &Url, until: Instant) -> Option<Re
     if Instant::now() >= until {
         return None;
     }
-    let peer = peer(net, url).await?;
+    let peers = peers(net, url).await?;
     if Instant::now() >= until {
         return None;
     }
-    net.get(url.clone(), peer).await
+    net.get(url.clone(), peers).await
+}
+
+#[derive(Clone, Copy)]
+enum Resource {
+    Page,
+    Icon,
+}
+
+fn is_html(response: &Response) -> bool {
+    let Some(value) = response.headers().get(CONTENT_TYPE) else {
+        return true;
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|mime| {
+            let mime = mime.trim();
+            mime.eq_ignore_ascii_case("text/html")
+                || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+}
+
+impl Resource {
+    fn limit(self, response: &Response) -> Option<usize> {
+        match self {
+            Self::Page => is_html(response).then_some(HTML_LIMIT),
+            Self::Icon => Some(ICON_LIMIT),
+        }
+    }
+}
+
+fn redirect_target(url: &Url, response: &Response) -> Option<Url> {
+    url.join(response.headers().get(LOCATION)?.to_str().ok()?)
+        .ok()
 }
 
 async fn download(
     net: &impl Network,
     mut url: Url,
-    limit: usize,
+    resource: Resource,
     until: Instant,
 ) -> Option<(Url, Vec<u8>)> {
     for _ in 0..=5 {
         let response = checked_get(net, &url, until).await?;
         if !response.status().is_redirection() {
+            let limit = resource.limit(&response)?;
             return Some((url, limited_body(response, limit).await?));
         }
-        url = url
-            .join(response.headers().get(LOCATION)?.to_str().ok()?)
-            .ok()?;
+        url = redirect_target(&url, &response)?;
     }
     None
 }
@@ -157,31 +236,50 @@ struct Metadata {
     icon: Option<Vec<u8>>,
 }
 
-fn page(html: &[u8]) -> (Option<String>, String) {
+fn page(html: &[u8], base: &Url) -> (Option<String>, Vec<Url>) {
     let doc = Html::parse_document(&String::from_utf8_lossy(html));
     let select = |s| Selector::parse(s).expect("static HTML selector");
     let title = doc
-        .select(&select("title"))
+        .select(&select("head title"))
         .map(|el| el.text().collect::<String>())
         .chain(
             doc.select(&select("meta[property='og:title']"))
                 .filter_map(|el| el.attr("content").map(String::from)),
         )
-        .map(|s| crate::capture::preview(s.trim()))
+        .map(|s| crate::capture::preview(&s.split_whitespace().collect::<Vec<_>>().join(" ")))
         .find(|s| !s.is_empty());
-    let icon = doc
-        .select(&select("link[rel][href]"))
-        .find(|el| {
-            el.attr("rel")
-                .unwrap_or_default()
-                .split_ascii_whitespace()
-                .any(|rel| {
-                    rel.eq_ignore_ascii_case("icon") || rel.eq_ignore_ascii_case("apple-touch-icon")
-                })
-        })
-        .and_then(|el| el.attr("href"))
-        .unwrap_or("/favicon.ico");
-    (title, icon.to_owned())
+    let fallback = base.join("/favicon.ico").expect("HTTP base URL");
+    let mut icons = Vec::new();
+    for el in doc.select(&select("link[rel][href]")) {
+        let is_icon = el
+            .attr("rel")
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|rel| {
+                rel.eq_ignore_ascii_case("icon") || rel.eq_ignore_ascii_case("apple-touch-icon")
+            });
+        if !is_icon
+            || el
+                .attr("type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image/svg+xml"))
+        {
+            continue;
+        }
+        let Ok(icon) = base.join(el.attr("href").unwrap_or_default()) else {
+            continue;
+        };
+        if !icon.path().to_ascii_lowercase().ends_with(".svg")
+            && icon != fallback
+            && !icons.contains(&icon)
+        {
+            icons.push(icon);
+            if icons.len() == 3 {
+                break;
+            }
+        }
+    }
+    icons.push(fallback);
+    (title, icons)
 }
 
 fn valid_icon(bytes: &[u8]) -> bool {
@@ -210,15 +308,17 @@ async fn fetch(net: &impl Network, url: Url) -> Option<Metadata> {
 }
 
 async fn fetch_until(net: &impl Network, url: Url, until: Instant) -> Option<Metadata> {
-    let (final_url, html) = download(net, url, HTML_LIMIT, until).await?;
-    let (title, href) = page(&html);
-    let icon = match final_url.join(&href) {
-        Ok(url) => download(net, url, ICON_LIMIT, until)
-            .await
-            .map(|(_, bytes)| bytes)
-            .filter(|b| valid_icon(b)),
-        Err(_) => None,
-    };
+    let (final_url, html) = download(net, url, Resource::Page, until).await?;
+    let (title, candidates) = page(&html, &final_url);
+    let mut icon = None;
+    for candidate in candidates {
+        if let Some((_, bytes)) = download(net, candidate, Resource::Icon, until).await
+            && valid_icon(&bytes)
+        {
+            icon = Some(bytes);
+            break;
+        }
+    }
     (title.is_some() || icon.is_some()).then_some(Metadata { title, icon })
 }
 
