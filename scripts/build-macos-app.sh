@@ -25,15 +25,21 @@ bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$products/PasteApp" "$bundle/MacOS/PasteApp"
 install -m 644 apps/macos/Sources/PasteMacCore/Sounds/{Copy,Paste}.aiff "$bundle/Resources/"
-iconset="$tmp/Paste.iconset"
-mkdir "$iconset"
-sips -s format png -z 1024 1024 assets/icon.svg --out "$tmp/master.png" >/dev/null
-for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$tmp/master.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    retina=$((2 * size))
-    sips -z "$retina" "$retina" "$tmp/master.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$bundle/Resources/Paste.icns"
+if ! xcrun actool assets/Paste.icon \
+    --compile "$bundle/Resources" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --output-partial-info-plist "$tmp/icon-info.plist" \
+    --app-icon Paste \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 26.0 \
+    --platform macosx >"$tmp/actool.log" 2>&1; then
+    cat "$tmp/actool.log" >&2
+    exit 1
+fi
 cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -44,7 +50,8 @@ cat > "$bundle/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleIconFile</key><string>Paste.icns</string>
+    <key>CFBundleIconFile</key><string>Paste</string>
+    <key>CFBundleIconName</key><string>Paste</string>
     <key>LSUIElement</key><true/>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
 </dict></plist>
