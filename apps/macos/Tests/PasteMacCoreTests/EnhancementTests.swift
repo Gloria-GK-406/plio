@@ -94,18 +94,18 @@ import Testing
     let coordinator = try AppCoordinator(
         dataDirectory: dir, board: .init(name: .init(UUID().uuidString)))
     defer { coordinator.stop() }
+    let existingWindows = NSApp.windows
     coordinator.onShowSettings()
-    let first = try #require(NSApp.windows.first { $0.title == "Paste 设置" && $0.isVisible })
-    #expect(first.level == .floating)
+    let first = try #require(NSApp.windows.first { $0.title == "Paste 设置" && !existingWindows.contains($0) })
+    try await waitUntil { first.isVisible }
     first.contentView?.layoutSubtreeIfNeeded()
     first.close()
     coordinator.onShowSettings()
-    #expect(first.isVisible)
+    try await waitUntil { first.isVisible }
     first.miniaturize(nil)
     try await waitUntil { first.isMiniaturized }
     coordinator.panelViewModel.onOpenSettings()
     try await waitUntil { !first.isMiniaturized && first.isVisible }
-    #expect(first.level == .floating)
 }
 
 @MainActor @Test func recorderConfigurationRejectsShiftOnlyAndSupportsHardwareKeys() throws {

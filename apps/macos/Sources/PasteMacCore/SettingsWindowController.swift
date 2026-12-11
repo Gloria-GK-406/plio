@@ -221,20 +221,62 @@ extension UInt8 {
         refreshTask?.cancel()
         let draft = model.settings.shortcut ?? "⇧⌘V"
         model.shortcutDraft = draft
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        // The frontmost app can raise its normal windows while dismissing a menu.
-        window.level = .floating
-        window.orderFrontRegardless()
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
         refreshTask = Task { [model, window] in
+            guard await Self.present(window) else { return }
             do { try await model.refresh(draftOnShow: draft) }
             catch {
                 guard !Task.isCancelled, window.isVisible else { return }
                 AppCoordinator.presentError(error)
             }
+        }
+    }
+
+    private static func present(_ window: NSWindow) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        await activateForPresentation()
+        guard !Task.isCancelled else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        if !NSApp.isActive {
+            // Keep settings reachable from an unbundled build or if activation failed.
+            window.level = .floating
+            window.orderFrontRegardless()
+            NSApp.activate()
+        }
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    private static func activateForPresentation() async {
+        let workspace = NSWorkspace.shared
+        let currentPID = NSRunningApplication.current.processIdentifier
+        let bundleURL = Bundle.main.bundleURL
+        // The nonactivating clipboard panel can hold keyboard focus while another app is frontmost.
+        var activating = workspace.frontmostApplication?.processIdentifier == currentPID
+        if !activating, bundleURL.pathExtension == "app" {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.addsToRecentItems = false
+            configuration.allowsRunningApplicationSubstitution = false
+            configuration.promptsUserIfNeeded = false
+            let opened = try? await workspace.openApplication(at: bundleURL, configuration: configuration)
+            activating = opened?.processIdentifier == currentPID
+        }
+        guard activating, !Task.isCancelled, !NSApp.isActive else { return }
+
+        // Launch Services can report foreground status before AppKit delivers the activation event.
+        let (activation, completion) = AsyncStream<Void>.makeStream()
+        let center = NotificationCenter.default
+        let observer = center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in
+            completion.finish()
+        }
+        defer { center.removeObserver(observer) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var events = activation.makeAsyncIterator()
+                _ = await events.next()
+            }
+            group.addTask { try? await Task.sleep(for: .milliseconds(250)) }
+            await group.next()
+            group.cancelAll()
         }
     }
 
