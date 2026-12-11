@@ -7,10 +7,19 @@ extension Logger {
 }
 
 @MainActor
-enum SoundFeedback {
-    static func play() {
-        let sound = NSSound(named: "Pop")
-        sound?.volume = 0.2
+struct SoundFeedback {
+    static let copy = SoundFeedback("Copy")
+    static let paste = SoundFeedback("Paste")
+    private let sound: NSSound?
+
+    private init(_ name: String) {
+        let url = Bundle.main.url(forResource: name, withExtension: "aiff")
+            ?? Bundle.module.url(forResource: name, withExtension: "aiff")
+        sound = url.flatMap { NSSound(contentsOf: $0, byReference: false) }
+    }
+
+    func play() {
+        if sound?.isPlaying == true { sound?.stop() }
         sound?.play()
     }
 }

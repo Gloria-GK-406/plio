@@ -14,7 +14,7 @@ public enum SearchToken: Hashable, Identifiable, Sendable {
 
     public var displayTitle: String {
         switch self {
-        case let .kind(kind): kind.englishLabel
+        case let .kind(kind): kind.localizedLabel
         case let .sourceApp(_, name): name
         }
     }
@@ -25,14 +25,25 @@ public struct SearchSuggestion: Hashable, Identifiable, Sendable {
     public let title: String
     public let subtitle: String
     public let matchedPrefixLength: Int
+    public let matchedOffset: Int
+    public let matchedLength: Int
 
     public var id: String { token.id }
 
-    public init(token: SearchToken, title: String, subtitle: String, matchedPrefixLength: Int) {
+    public init(
+        token: SearchToken,
+        title: String,
+        subtitle: String,
+        matchedPrefixLength: Int,
+        matchedOffset: Int = 0,
+        matchedLength: Int? = nil
+    ) {
         self.token = token
         self.title = title
         self.subtitle = subtitle
         self.matchedPrefixLength = matchedPrefixLength
+        self.matchedOffset = matchedOffset
+        self.matchedLength = matchedLength ?? matchedPrefixLength
     }
 }
 
@@ -112,6 +123,18 @@ public enum PanelFocusState: Equatable, Sendable {
 public extension ItemKind {
     static let allKinds: [ItemKind] = [.text, .image, .link, .files, .color]
 
+    /// Cached once per process so search suggestion matching never re-queries locale settings.
+    static let usesChineseLocale: Bool = {
+        if let preferred = Locale.preferredLanguages.first?.lowercased() {
+            return preferred.hasPrefix("zh")
+        }
+        return Locale.current.language.languageCode?.identifier.lowercased() == "zh"
+    }()
+
+    var localizedLabel: String {
+        Self.usesChineseLocale ? chineseLabel : englishLabel
+    }
+
     var tokenKey: String {
         switch self {
         case .text: "text"
@@ -154,11 +177,11 @@ public extension ItemKind {
 
     var searchAliases: [String] {
         switch self {
-        case .text: ["text", "txt", "rtf", "html", "文本", "文字", "纯文本", "富文本"]
-        case .image: ["image", "img", "photo", "picture", "screenshot", "图片", "图像", "截图"]
-        case .link: ["link", "url", "web", "http", "链接", "网址", "网页"]
-        case .files: ["file", "files", "path", "folder", "文件", "路径", "目录"]
-        case .color: ["color", "colour", "hex", "rgb", "hsl", "颜色", "色值", "色彩"]
+        case .text: ["text", "txt", "文本", "文字"]
+        case .image: ["image", "img", "photo", "picture", "图片", "图像", "截图"]
+        case .link: ["link", "url", "链接", "网址"]
+        case .files: ["file", "files", "文件"]
+        case .color: ["color", "colour", "颜色"]
         }
     }
 }
@@ -174,9 +197,7 @@ public enum SuggestionMatcher {
         guard !needle.isEmpty else { return [] }
         let selected = Set(tokens)
         let kindHits = ItemKind.allKinds.compactMap { matchKind($0, needle: needle, selected: selected) }
-        let appHits = sourceApps
-            .sorted { ($0.count, $1.name.lowercased()) > ($1.count, $0.name.lowercased()) }
-            .compactMap { matchApp($0, needle: needle, selected: selected) }
+        let appHits = sourceApps.compactMap { matchApp($0, needle: needle, selected: selected) }
         return Array((kindHits + appHits).prefix(limit))
     }
 
@@ -187,14 +208,12 @@ public enum SuggestionMatcher {
     ) -> SearchSuggestion? {
         let token = SearchToken.kind(kind)
         guard !selected.contains(token) else { return nil }
-        if kind.chineseLabel.lowercased().hasPrefix(needle) {
-            return SearchSuggestion(token: token, title: kind.chineseLabel, subtitle: kind.englishLabel, matchedPrefixLength: needle.count)
-        }
-        if kind.englishLabel.lowercased().hasPrefix(needle) {
-            return SearchSuggestion(token: token, title: kind.englishLabel, subtitle: kind.chineseLabel, matchedPrefixLength: needle.count)
+        let label = kind.localizedLabel
+        if label.lowercased().hasPrefix(needle) {
+            return SearchSuggestion(token: token, title: label, subtitle: "", matchedPrefixLength: needle.count)
         }
         guard kind.searchAliases.contains(where: { $0.hasPrefix(needle) }) else { return nil }
-        return SearchSuggestion(token: token, title: kind.englishLabel, subtitle: kind.chineseLabel, matchedPrefixLength: 0)
+        return SearchSuggestion(token: token, title: label, subtitle: "", matchedPrefixLength: 0)
     }
 
     private static func matchApp(
@@ -205,12 +224,38 @@ public enum SuggestionMatcher {
         guard !app.id.isEmpty, !app.name.isEmpty else { return nil }
         let token = SearchToken.sourceApp(id: app.id, name: app.name)
         guard !selected.contains(token) else { return nil }
-        if app.name.lowercased().hasPrefix(needle) {
-            return SearchSuggestion(token: token, title: app.name, subtitle: "\(app.count) 条", matchedPrefixLength: needle.count)
+        let lowered = app.name.lowercased()
+        if lowered.hasPrefix(needle) {
+            return SearchSuggestion(token: token, title: app.name, subtitle: "", matchedPrefixLength: needle.count)
+        }
+        if let wordOffset = wordPrefixMatchOffset(in: lowered, needle: needle) {
+            return SearchSuggestion(
+                token: token,
+                title: app.name,
+                subtitle: "",
+                matchedPrefixLength: 0,
+                matchedOffset: wordOffset,
+                matchedLength: needle.count
+            )
         }
         let bundleTail = app.id.split(separator: ".").last?.lowercased() ?? ""
         guard bundleTail.hasPrefix(needle) else { return nil }
-        return SearchSuggestion(token: token, title: app.name, subtitle: "\(app.count) 条", matchedPrefixLength: 0)
+        return SearchSuggestion(token: token, title: app.name, subtitle: "", matchedPrefixLength: 0)
+    }
+
+    private static func wordPrefixMatchOffset(in text: String, needle: String) -> Int? {
+        let chars = Array(text)
+        let needleChars = Array(needle)
+        guard !needleChars.isEmpty, chars.count > needleChars.count else { return nil }
+        for index in 1...(chars.count - needleChars.count) {
+            let prev = chars[index - 1]
+            let isBoundary = prev.isWhitespace || prev == "-" || prev == "_" || prev == "(" || prev == "."
+            guard isBoundary else { continue }
+            if Array(chars[index..<(index + needleChars.count)]) == needleChars {
+                return index
+            }
+        }
+        return nil
     }
 }
 
@@ -393,11 +438,10 @@ public enum PanelFocusMachine {
     ) -> [PanelEffect] {
         guard case let .browsing(selected) = state else { return [] }
         let query = initialText ?? ""
-        let hits = SuggestionMatcher.match(query: query, excluding: [], sourceApps: sourceApps)
         let search = SearchState(
             tokens: [],
             query: query,
-            highlightedSuggestionID: hits.first?.id,
+            highlightedSuggestionID: nil,
             selectedCardID: selected
         )
         state = .searching(search)
@@ -411,8 +455,7 @@ public enum PanelFocusMachine {
     ) -> [PanelEffect] {
         guard case var .searching(search) = state, search.query != query else { return [] }
         search.query = query
-        let hits = SuggestionMatcher.match(query: query, excluding: search.tokens, sourceApps: sourceApps)
-        search.highlightedSuggestionID = hits.first?.id
+        search.highlightedSuggestionID = nil
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }
@@ -472,8 +515,7 @@ public enum PanelFocusMachine {
     ) -> [PanelEffect] {
         guard case var .searching(search) = state else { return [] }
         search.tokens.removeAll { $0 == token }
-        let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
-        search.highlightedSuggestionID = hits.first?.id
+        search.highlightedSuggestionID = nil
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }

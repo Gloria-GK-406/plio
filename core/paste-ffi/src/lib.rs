@@ -1,7 +1,7 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, IngestResult, ItemDetail, QueryFilter, RawClipboardSnapshot, Result,
-    RetentionPolicy, Settings, SourceAppSummary,
+    CardPage, CardSummary, IngestResult, ItemDetail, PasteMode, QueryFilter, QuickPasteModifier,
+    RawClipboardSnapshot, Result, RetentionPolicy, Settings, SourceAppSummary,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -53,6 +53,20 @@ pub struct SettingsPatch {
     pub launch_at_login: Option<bool>,
     #[uniffi(default = None)]
     pub shortcut: Option<ShortcutChange>,
+    #[uniffi(default = None)]
+    pub paste_mode: Option<PasteMode>,
+    #[uniffi(default = None)]
+    pub always_paste_plain_text: Option<bool>,
+    #[uniffi(default = None)]
+    pub quick_paste_modifier: Option<QuickPasteModifier>,
+    #[uniffi(default = None)]
+    pub ignore_concealed: Option<bool>,
+    #[uniffi(default = None)]
+    pub ignore_transient: Option<bool>,
+    #[uniffi(default = None)]
+    pub show_during_screen_sharing: Option<bool>,
+    #[uniffi(default = None)]
+    pub ignored_apps_initialized: Option<bool>,
 }
 
 #[derive(uniffi::Object)]
@@ -105,6 +119,13 @@ impl PasteEngine {
             sound_enabled: patch.sound_enabled,
             launch_at_login: patch.launch_at_login,
             shortcut: patch.shortcut.map(ShortcutChange::into_override),
+            paste_mode: patch.paste_mode,
+            always_paste_plain_text: patch.always_paste_plain_text,
+            quick_paste_modifier: patch.quick_paste_modifier,
+            ignore_concealed: patch.ignore_concealed,
+            ignore_transient: patch.ignore_transient,
+            show_during_screen_sharing: patch.show_during_screen_sharing,
+            ignored_apps_initialized: patch.ignored_apps_initialized,
         })
     }
     pub fn set_capture_paused(&self, until_epoch_ms: Option<i64>) -> Result<()> {

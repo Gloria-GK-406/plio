@@ -86,7 +86,7 @@ import Testing
     #expect(try Data(contentsOf: path) == pixel)
 }
 
-@MainActor @Test func settingsEntryOpensAndReusesNativeWindow() throws {
+@MainActor @Test func settingsEntryOpensAndReusesNativeWindow() async throws {
     _ = NSApplication.shared
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -95,10 +95,16 @@ import Testing
     defer { coordinator.stop() }
     coordinator.onShowSettings()
     let first = try #require(NSApp.windows.first { $0.title == "Paste 设置" && $0.isVisible })
+    #expect(first.level == .floating)
     first.contentView?.layoutSubtreeIfNeeded()
     first.close()
     coordinator.onShowSettings()
     #expect(first.isVisible)
+    first.miniaturize(nil)
+    try await waitUntil { first.isMiniaturized }
+    coordinator.panelViewModel.onOpenSettings()
+    try await waitUntil { !first.isMiniaturized && first.isVisible }
+    #expect(first.level == .floating)
 }
 
 @MainActor @Test func recorderConfigurationRejectsShiftOnlyAndSupportsHardwareKeys() throws {
@@ -284,7 +290,7 @@ import Testing
     #expect(coordinator.panelViewModel.cards.count == 1)
     let menuBar = StatusBarController(coordinator: coordinator)
     defer { menuBar.remove() }
-    menuBar.menuWillOpen(NSMenu())
+    menuBar.menuDidBeginTracking(Notification(name: NSMenu.didBeginTrackingNotification))
     #expect(coordinator.panel?.isVisible == false)
     coordinator.togglePanel()
     try await waitUntil { coordinator.panelViewModel.isCurrentPageReady && coordinator.panelViewModel.cards.count == 1 }
@@ -292,4 +298,142 @@ import Testing
     coordinator.clearHistory.run()
     try await waitUntil { !coordinator.clearHistory.isRunning && coordinator.panelViewModel.emptyState == .noHistory }
     #expect(try coordinator.engine.queryCards(filter: .init()).items.isEmpty)
+}
+
+@MainActor @Test func copyModeAndAlwaysPlainTextControlPasteExecution() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let icons = AppIconCache(dataDirectory: store.dir)
+    let monitor = ClipboardMonitor(board: board, engine: store.engine, icons: icons, settings: try store.engine.getSettings())
+    let rich = RichPayload(format: .html, data: Data("<b>Styled</b>".utf8))
+    guard case let .inserted(card) = try store.engine.ingest(
+        snapshot: .init(sourceAppId: "a", sourceAppName: "A", text: "Styled", rich: rich)
+    ) else { Issue.record("expected card"); return }
+
+    var sentEvents = 0
+    let executor = PasteExecutor(
+        engine: store.engine, board: board, monitor: monitor,
+        isTrusted: { false }, frontmostPID: { 101 }, sendPaste: { sentEvents += 1 }
+    )
+    _ = try store.engine.updateSettings(patch: .init(pasteMode: .copyToClipboard, alwaysPastePlainText: true))
+
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: icons) { id, plain, target, isCurrent, dismiss in
+        try await executor.paste(id: id, asPlainText: plain, target: target, isCurrent: isCurrent, dismiss: dismiss)
+    }
+    vm.openPanel(targetPID: 101)
+    await vm.queryTask?.value
+    let outcome = await vm.executePaste(id: card.id, plainText: false)
+    #expect(outcome == .copied)
+    #expect(sentEvents == 0)
+    #expect(board.string(forType: .string) == "Styled")
+    #expect(board.data(forType: .html) == nil)
+    #expect(vm.lastHUDNotice == nil)
+}
+
+@MainActor @Test func defaultIgnoredAppsSeedOnceAndRespectUserDeletion() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let installed: Set<String> = ["com.apple.Passwords", "com.apple.keychainaccess", "com.bitwarden.desktop"]
+    let first = try DefaultIgnoredApps.seedIfNeeded(
+        engine: store.engine,
+        current: try store.engine.getSettings(),
+        isInstalled: { installed.contains($0) }
+    )
+    #expect(first.ignoredAppsInitialized)
+    #expect(first.ignoredApps == ["com.apple.Passwords", "com.apple.keychainaccess", "com.bitwarden.desktop"])
+
+    let model = SettingsViewModel(engine: store.engine, settings: first, register: { _ in }, login: { _ in })
+    try model.removeIgnoredApp("com.bitwarden.desktop")
+    #expect(model.settings.ignoredApps == ["com.apple.Passwords", "com.apple.keychainaccess"])
+
+    // Re-running seed after user deletion must not re-add the removed password manager.
+    let afterRestart = try DefaultIgnoredApps.seedIfNeeded(
+        engine: store.engine,
+        current: try store.engine.getSettings(),
+        isInstalled: { installed.contains($0) }
+    )
+    #expect(afterRestart.ignoredApps == ["com.apple.Passwords", "com.apple.keychainaccess"])
+    #expect(
+        try store.engine.ingest(
+            snapshot: .init(sourceAppId: "com.bitwarden.desktop", sourceAppName: "Bitwarden", text: "allowed")
+        ) != .ignored(.ignoredApp)
+    )
+}
+
+@MainActor @Test func privacyTogglesAllowCapturingConcealedAndTransientDataWhenDisabled() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let icons = AppIconCache(dataDirectory: store.dir)
+    let monitor = ClipboardMonitor(
+        board: board, engine: store.engine, icons: icons,
+        settings: try store.engine.getSettings(),
+        source: { .init(id: "com.example.App", name: "App", icon: { nil }) }
+    )
+
+    func write(_ types: [(NSPasteboard.PasteboardType, Data)]) throws {
+        let item = NSPasteboardItem()
+        for (type, data) in types { #expect(item.setData(data, forType: type)) }
+        board.clearContents()
+        try #require(board.writeObjects([item]))
+    }
+
+    _ = try store.engine.updateSettings(patch: .init(ignoreConcealed: false, ignoreTransient: false))
+    try write([(.string, Data("secret-ok".utf8)), (.init("org.nspasteboard.ConcealedType"), Data())])
+    guard case let .inserted(first) = try await monitor.poll() else { Issue.record("expected concealed capture"); return }
+    #expect(first.previewText == "secret-ok")
+
+    try write([(.string, Data("temp-ok".utf8)), (.init("org.nspasteboard.TransientType"), Data())])
+    guard case let .inserted(second) = try await monitor.poll() else { Issue.record("expected transient capture"); return }
+    #expect(second.previewText == "temp-ok")
+}
+
+@MainActor @Test func quickPasteModifierAndScreenSharingApplyToPanel() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "a", sourceAppName: "A", text: "card-1"))
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    var pasted: [(String, Bool)] = []
+    let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { id, plain, dismiss in
+        pasted.append((id, plain))
+        dismiss()
+        return .copied
+    }
+    let controller = PastePanelController(viewModel: vm, frontmostPID: { 101 })
+    defer { controller.hide(animated: false) }
+
+    // Default hides from screen sharing.
+    #expect(controller.panelSharingType == .none)
+    #expect(controller.hudSharingType == .none)
+
+    let updated = try store.engine.updateSettings(
+        patch: .init(quickPasteModifier: .option, showDuringScreenSharing: true)
+    )
+    vm.applySettings(updated)
+    #expect(controller.panelSharingType == .readOnly)
+    #expect(controller.hudSharingType == .readOnly)
+
+    controller.show()
+    await vm.queryTask?.value
+    controller.handleFlagsChangedForTesting([.option])
+    #expect(vm.isCommandPressed && !vm.isShiftPressed)
+    controller.handleFlagsChangedForTesting([.option, .shift])
+    #expect(vm.isCommandPressed && vm.isShiftPressed)
+
+    let optionShiftOne = try #require(
+        NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.option, .shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "⁄", charactersIgnoringModifiers: "1",
+            isARepeat: false, keyCode: 18
+        )
+    )
+    #expect(controller.handlePanelKeyDownForTesting(optionShiftOne))
+    try await waitUntil { pasted.count == 1 }
+    #expect(pasted.first?.1 == true)
+    #expect(HotkeyShortcut.displayTokens(for: "cmd+opt+k") == ["⌥", "⌘", "K"])
 }

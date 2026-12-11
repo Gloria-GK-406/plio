@@ -242,8 +242,11 @@ struct SearchTokenField: NSViewRepresentable {
 
         private func handleEditingCommand(_ selector: Selector, isEmpty: Bool) -> Bool {
             switch selector {
-            case #selector(NSResponder.insertNewline(_:)):
+            case #selector(NSResponder.insertNewline(_:)),
+                 #selector(NSResponder.insertLineBreak(_:)),
+                 #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
                 let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                    || selector == #selector(NSResponder.insertLineBreak(_:))
                 parent.onConfirmPrimary(shift, false)
                 return true
             case #selector(NSResponder.insertTab(_:)):

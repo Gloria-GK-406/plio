@@ -23,8 +23,12 @@ fn initialize_schema(db: &mut Connection) -> Result<()> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
         0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => migrate_v1(&tx)?,
-        2 => {}
+        1 => {
+            migrate_v1(&tx)?;
+            migrate_v2(&tx)?;
+        }
+        2 => migrate_v2(&tx)?,
+        3 => {}
         _ => {
             return Err(PasteError::Storage(format!(
                 "unsupported schema version {version}"
@@ -51,6 +55,45 @@ fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
                 byte_size, created_at, updated_at, deleted_at, origin_device_id FROM items_v1;
                 DROP TABLE items_v1;")?;
     Ok(())
+}
+
+/// Remove legacy `source_app_name` segments from `search_text` so free-text queries
+/// match item content only, while source app filtering uses explicit `source_app_ids`.
+fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
+    let rows: Vec<(i64, String, String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT seq, search_text, source_app_name, json_extract(meta_json, '$.title') FROM items",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut update = tx.prepare("UPDATE items SET search_text = ? WHERE seq = ?")?;
+    for (seq, search_text, app_name, title) in rows {
+        let cleaned = strip_legacy_app_from_search(&search_text, &app_name, title.as_deref());
+        if cleaned != search_text {
+            update.execute(params![cleaned, seq])?;
+        }
+    }
+    tx.execute_batch("PRAGMA user_version=3;")?;
+    Ok(())
+}
+
+fn strip_legacy_app_from_search(search_text: &str, app_name: &str, title: Option<&str>) -> String {
+    let normalized_app = capture::normalize(app_name);
+    if let Some(title) = title {
+        let normalized_title = capture::normalize(title);
+        let legacy_suffix = format!("\n{normalized_app}\n{normalized_title}");
+        if let Some(prefix) = search_text.strip_suffix(&legacy_suffix) {
+            return searchable(prefix.to_string(), Some(title));
+        }
+    }
+    let legacy_tail = format!("\n{normalized_app}");
+    if let Some(prefix) = search_text.strip_suffix(&legacy_tail) {
+        return prefix.to_string();
+    }
+    search_text.to_string()
 }
 
 pub(crate) fn settings(db: &Connection) -> Result<Settings> {
@@ -137,10 +180,13 @@ fn newest_time(db: &Connection, id: &str, now: i64) -> Result<i64> {
     }))
 }
 
-fn searchable(mut body: String, app: &str, title: Option<&str>) -> String {
-    for s in std::iter::once(app).chain(title) {
-        body.push('\n');
-        body.push_str(&capture::normalize(s));
+fn searchable(mut body: String, title: Option<&str>) -> String {
+    if let Some(title) = title {
+        let normalized = capture::normalize(title);
+        if !normalized.is_empty() {
+            body.push('\n');
+            body.push_str(&normalized);
+        }
     }
     body
 }
@@ -166,7 +212,7 @@ impl Previous {
     ) -> Result<IngestResult> {
         // Only images probe before preparation. Their indexed body is the dimension label.
         let body = prepared.map_or_else(|| capture::indexed_body(&self.preview), |p| p.search);
-        let search = searchable(body, &s.source_app_name, self.title.as_deref());
+        let search = searchable(body, self.title.as_deref());
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
             "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
@@ -207,7 +253,7 @@ pub(crate) fn save(
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
     let stamp = newest_time(tx, &id, now)?;
-    let search = searchable(item.search, &s.source_app_name, None);
+    let search = searchable(item.search, None);
     let sql = "INSERT INTO items (
         id, kind, fingerprint, preview_text, search_text, meta_json, inline_text, payload_blob_hash,
         rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name, byte_size,
@@ -266,11 +312,7 @@ pub(crate) fn update_link(
         unreachable!("link metadata")
     };
     let title = title.as_deref().map(capture::preview);
-    let search = searchable(
-        capture::indexed_body(&url),
-        &card.source_app_name,
-        title.as_deref(),
-    );
+    let search = searchable(capture::indexed_body(&url), title.as_deref());
     let sql =
         "UPDATE items SET meta_json = json_set(meta_json, '$.title', ?, '$.favicon_blob_hash', ?),
                search_text = ? WHERE id = ?";

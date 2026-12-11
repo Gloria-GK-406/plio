@@ -1,0 +1,1012 @@
+import AppKit
+import PasteCoreBridge
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general
+    case shortcuts
+    case privacy
+    case permissions
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "通用"
+        case .shortcuts: "快捷键"
+        case .privacy: "隐私"
+        case .permissions: "权限"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .general: "gearshape.fill"
+        case .shortcuts: "command"
+        case .privacy: "hand.raised.fill"
+        case .permissions: "checkmark.shield.fill"
+        }
+    }
+}
+
+struct SettingsView: View {
+    @Bindable var model: SettingsViewModel
+    let historyAction: HistoryClearAction
+    let authorize: () throws -> Void
+
+    @State private var selectedSection: SettingsSection = .general
+    @State private var errorMessage: String?
+    @State private var confirmClear = false
+    @State private var isRecordingShortcut = false
+    @State private var shortcutFeedback: ShortcutFeedback?
+    @State private var feedbackResetTask: Task<Void, Never>?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum ShortcutFeedback: Equatable {
+        case info(String)
+        case success(String)
+        case error(String)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08))
+                .frame(width: 0.5)
+                .ignoresSafeArea()
+            detailPane
+        }
+        .frame(width: 700, height: 520)
+        .background(detailCanvasBackground)
+        .alert(
+            "无法应用设置",
+            isPresented: .init(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("好") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .alert("清空全部剪贴板历史？", isPresented: $confirmClear) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部历史", role: .destructive) { historyAction.run() }
+        } message: {
+            Text("此操作会永久删除本地保存的所有历史记录，且无法撤销。")
+        }
+        .onChange(of: selectedSection) {
+            isRecordingShortcut = false
+            shortcutFeedback = nil
+        }
+        .onDisappear {
+            feedbackResetTask?.cancel()
+            isRecordingShortcut = false
+        }
+    }
+
+    private var detailCanvasBackground: Color {
+        colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(white: 0.965)
+    }
+
+    private var sidebarBackground: some View {
+        Rectangle()
+            .fill(.regularMaterial)
+            .overlay(colorScheme == .dark ? Color.black.opacity(0.14) : Color.black.opacity(0.025))
+            .ignoresSafeArea()
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: 36)
+
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.11, green: 0.31, blue: 0.85)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 30, height: 30)
+                    .overlay {
+                        Image(systemName: "doc.on.clipboard.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .shadow(color: Color.accentColor.opacity(0.28), radius: 4, y: 2)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Paste")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("剪贴板偏好设置")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.07))
+                .frame(height: 0.5)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+
+            VStack(spacing: 3) {
+                ForEach(SettingsSection.allCases) { section in
+                    SidebarNavRow(
+                        section: section,
+                        isSelected: selectedSection == section,
+                        trusted: model.trusted
+                    ) {
+                        selectedSection = section
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+
+            Spacer()
+
+            HStack {
+                Text("本地存储")
+                Spacer()
+                Text(appVersionLabel)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+        }
+        .frame(width: 196)
+        .background(sidebarBackground)
+    }
+
+    private var appVersionLabel: String {
+        if let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !short.isEmpty {
+            return "v\(short)"
+        }
+        return "macOS"
+    }
+
+    private var detailPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(selectedSection.title)
+                    .font(.system(size: 18, weight: .semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(.primary)
+                    .padding(.top, 22)
+                    .padding(.bottom, 2)
+
+                switch selectedSection {
+                case .general:
+                    generalContent
+                case .shortcuts:
+                    shortcutsContent
+                case .privacy:
+                    privacyContent
+                case .permissions:
+                    permissionsContent
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 1. 通用
+
+    private var generalContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsGroupCard(title: "登录与反馈") {
+                SettingsRow(
+                    title: "登录时打开",
+                    subtitle: Bundle.main.bundleURL.pathExtension == "app"
+                        ? "随 macOS 启动并在菜单栏静默运行"
+                        : "从 Paste.app 启动后可设置开机自启"
+                ) {
+                    Toggle("", isOn: binding(\.launchAtLogin, model.setLogin))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(Bundle.main.bundleURL.pathExtension != "app")
+                        .accessibilityLabel("登录时打开")
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "提示音",
+                    subtitle: "复制或粘贴内容时播放轻柔提示音"
+                ) {
+                    Toggle("", isOn: binding(\.soundEnabled) { try model.save(.init(soundEnabled: $0)) })
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("提示音")
+                }
+            }
+
+            SettingsGroupCard(title: "粘贴方式") {
+                SettingsRow(
+                    title: "选中卡片后",
+                    subtitle: model.settings.pasteMode == .pasteToActiveApp
+                        ? "自动将内容粘贴到当前活跃应用"
+                        : "仅将内容复制到系统剪贴板，不自动粘贴"
+                ) {
+                    Picker(
+                        "选中卡片后",
+                        selection: binding(\.pasteMode) { mode in
+                            if mode == .pasteToActiveApp { model.refreshPermission() }
+                            try model.save(.init(pasteMode: mode))
+                        }
+                    ) {
+                        Text("粘贴到当前应用").tag(PasteMode.pasteToActiveApp)
+                        Text("复制到剪贴板").tag(PasteMode.copyToClipboard)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 212)
+                }
+
+                if model.settings.pasteMode == .pasteToActiveApp && !model.trusted {
+                    HStack {
+                        Label("需要辅助功能权限", systemImage: "hand.raised")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("去授权…") { attempt(authorize) }
+                            .buttonStyle(.link)
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "始终以纯文本粘贴",
+                    subtitle: "粘贴富文本或链接时默认去除格式"
+                ) {
+                    Toggle(
+                        "",
+                        isOn: binding(\.alwaysPastePlainText) { try model.save(.init(alwaysPastePlainText: $0)) }
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .accessibilityLabel("始终以纯文本粘贴")
+                }
+            }
+
+            SettingsGroupCard(title: "历史记录") {
+                SettingsRow(title: "保留时长") {
+                    RetentionSlider(policy: binding(\.retentionPolicy) {
+                        try model.save(.init(retentionPolicy: $0))
+                    })
+                    .frame(width: 244)
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "单条体积上限",
+                    subtitle: "超过上限的大图片或长文本将被跳过"
+                ) {
+                    Picker(
+                        "单条体积上限",
+                        selection: binding(\.maxItemBytes) { try model.save(.init(maxItemBytes: $0)) }
+                    ) {
+                        ForEach([10, 25, 50, 100], id: \.self) { mb in
+                            Text("\(mb) MB").tag(UInt64(mb) * 1024 * 1024)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 118)
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "清空历史记录",
+                    subtitle: "永久删除本地保存的全部剪贴板条目"
+                ) {
+                    Button(role: .destructive) {
+                        confirmClear = true
+                    } label: {
+                        Text("清空全部历史…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(Color.red.opacity(0.24), lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(historyAction.isRunning)
+                }
+            }
+        }
+    }
+
+    // MARK: - 2. 快捷键
+
+    private var shortcutsContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsGroupCard(title: "全局唤起") {
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsRow(
+                        title: "打开 Paste",
+                        subtitle: "在任意应用中呼出剪贴板历史面板"
+                    ) {
+                        HStack(spacing: 6) {
+                            ShortcutKeycapRecorder(
+                                tokens: model.shortcutTokens,
+                                isRecording: $isRecordingShortcut,
+                                hasError: isErrorFeedback,
+                                onReject: {
+                                    setTransientFeedback(.error("组合无效：须至少包含 ⌘、⌃ 或 ⌥ 中的一项"), autoClear: false)
+                                },
+                                onRecord: { value in
+                                    do {
+                                        try model.setShortcut(value)
+                                        setTransientFeedback(
+                                            .success("已更新快捷键 \(HotkeyShortcut.displayString(for: value))"),
+                                            autoClear: true
+                                        )
+                                    } catch {
+                                        setTransientFeedback(.error(error.localizedDescription), autoClear: false)
+                                    }
+                                }
+                            )
+
+                            if !model.isDefaultShortcut {
+                                Button {
+                                    isRecordingShortcut = false
+                                    do {
+                                        try model.setShortcut(nil)
+                                        setTransientFeedback(.success("已恢复默认快捷键 ⇧⌘V"), autoClear: true)
+                                    } catch {
+                                        setTransientFeedback(.error(error.localizedDescription), autoClear: false)
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                        .background(
+                                            controlSurfaceColor,
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(controlBorderColor, lineWidth: 0.5)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("恢复默认快捷键 (⇧⌘V)")
+                                .accessibilityLabel("恢复默认快捷键")
+                            }
+                        }
+                    }
+
+                    if let feedback = activeShortcutFeedback {
+                        HStack(spacing: 6) {
+                            Image(systemName: feedback.iconName)
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(feedback.text)
+                                .font(.system(size: 11.5))
+                        }
+                        .foregroundStyle(feedback.color)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                    }
+                }
+            }
+
+            SettingsGroupCard(title: "面板内粘贴") {
+                SettingsRow(
+                    title: "快速粘贴",
+                    subtitle: "按住控制键并按数字键 1…9 快速粘贴前 9 条记录"
+                ) {
+                    HStack(spacing: 6) {
+                        Picker(
+                            "快速粘贴控制键",
+                            selection: binding(\.quickPasteModifier) { try model.save(.init(quickPasteModifier: $0)) }
+                        ) {
+                            ForEach(QuickPasteModifier.allOptions, id: \.self) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 116)
+
+                        Text("+")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        KeycapChip(label: "1…9")
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "纯文本模式",
+                    subtitle: "按住 Shift，回车或双击卡片即可以纯文本粘贴"
+                ) {
+                    KeycapChip(label: "⇧ Shift")
+                        .accessibilityLabel("Shift")
+                }
+            }
+        }
+    }
+
+    private var isErrorFeedback: Bool {
+        if case .error = shortcutFeedback { return true }
+        return false
+    }
+
+    private var activeShortcutFeedback: (iconName: String, text: String, color: Color)? {
+        if let shortcutFeedback {
+            switch shortcutFeedback {
+            case let .info(text): return ("info.circle", text, .secondary)
+            case let .success(text): return ("checkmark.circle.fill", text, .green)
+            case let .error(text): return ("exclamationmark.circle.fill", text, .red)
+            }
+        }
+        if isRecordingShortcut {
+            return ("keyboard", "按下新组合键（须包含 ⌘、⌃ 或 ⌥），按 Esc 取消", .secondary)
+        }
+        return nil
+    }
+
+    private func setTransientFeedback(_ feedback: ShortcutFeedback, autoClear: Bool) {
+        feedbackResetTask?.cancel()
+        shortcutFeedback = feedback
+        guard autoClear else { return }
+        feedbackResetTask = Task {
+            do { try await Task.sleep(for: .seconds(2.4)) } catch { return }
+            if shortcutFeedback == feedback {
+                shortcutFeedback = nil
+            }
+        }
+    }
+
+    // MARK: - 3. 隐私
+
+    private var privacyContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsGroupCard(title: "采集与展示") {
+                SettingsRow(
+                    title: "忽略机密内容",
+                    subtitle: "跳过密码管理器或系统标记为机密的剪贴板内容"
+                ) {
+                    Toggle("", isOn: binding(\.ignoreConcealed) { try model.save(.init(ignoreConcealed: $0)) })
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("忽略机密内容")
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "忽略临时内容",
+                    subtitle: "不保留其他 App 生成的临时数据"
+                ) {
+                    Toggle("", isOn: binding(\.ignoreTransient) { try model.save(.init(ignoreTransient: $0)) })
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("忽略临时内容")
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "在屏幕共享期间显示",
+                    subtitle: "关闭后，在会议共享屏幕或系统录屏中自动隐藏剪贴板面板"
+                ) {
+                    Toggle(
+                        "",
+                        isOn: binding(\.showDuringScreenSharing) {
+                            try model.save(.init(showDuringScreenSharing: $0))
+                        }
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .accessibilityLabel("在屏幕共享期间显示")
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "生成链接预览",
+                    subtitle: "联网获取复制链接的网页标题与网站图标"
+                ) {
+                    Toggle("", isOn: binding(\.linkPreviews) { try model.save(.init(linkPreviews: $0)) })
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("生成链接预览")
+                }
+            }
+
+            SettingsGroupCard(title: "忽略的应用程序") {
+                if model.settings.ignoredApps.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "app.dashed")
+                            .font(.system(size: 18, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("未忽略任何应用程序")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("点击右上角「选择 App…」添加不希望被记录的应用")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 16)
+                } else {
+                    ForEach(Array(model.settings.ignoredApps.enumerated()), id: \.element) { index, id in
+                        if index > 0 { SettingsRowDivider() }
+                        let info = model.ignoredAppDisplay(for: id)
+                        IgnoredAppRow(info: info) {
+                            attempt { try model.removeIgnoredApp(id) }
+                        }
+                    }
+                }
+            } headerTrailing: {
+                Button(action: chooseApp) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("选择 App…")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - 4. 权限
+
+    private var permissionsContent: some View {
+        SettingsGroupCard(title: nil) {
+            SettingsRow(title: "辅助功能") {
+                if model.trusted {
+                    Label("已授权", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Button("授权…") { attempt(authorize) }
+                        .buttonStyle(.glassProminent)
+                        .accessibilityHint("辅助功能未授权")
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var controlSurfaceColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.white
+    }
+
+    private var controlBorderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.13)
+    }
+
+    private func attempt(_ action: () throws -> Void) {
+        do { try action() } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func binding<T>(
+        _ key: KeyPath<PasteCoreBridge.Settings, T>, _ set: @escaping (T) throws -> Void
+    ) -> Binding<T> {
+        Binding(get: { model.settings[keyPath: key] }, set: { value in attempt { try set(value) } })
+    }
+
+    private func chooseApp() {
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.applicationBundle]
+        picker.directoryURL = URL(fileURLWithPath: "/Applications")
+        picker.allowsMultipleSelection = true
+        if picker.runModal() == .OK {
+            for url in picker.urls {
+                attempt {
+                    try model.addIgnoredApp(Bundle(url: url)?.bundleIdentifier ?? "")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Sidebar Navigation Row
+
+private struct SidebarNavRow: View {
+    let section: SettingsSection
+    let isSelected: Bool
+    let trusted: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var badgeGradient: [Color] {
+        switch section {
+        case .general: [Color(red: 0.44, green: 0.49, blue: 0.56), Color(red: 0.31, green: 0.36, blue: 0.43)]
+        case .shortcuts: [Color(red: 0.25, green: 0.56, blue: 0.98), Color(red: 0.13, green: 0.40, blue: 0.88)]
+        case .privacy: [Color(red: 0.44, green: 0.42, blue: 0.95), Color(red: 0.32, green: 0.29, blue: 0.86)]
+        case .permissions:
+            trusted
+                ? [Color(red: 0.14, green: 0.76, blue: 0.44), Color(red: 0.06, green: 0.60, blue: 0.34)]
+                : [Color(red: 0.96, green: 0.62, blue: 0.08), Color(red: 0.86, green: 0.47, blue: 0.04)]
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? AnyShapeStyle(Color.white.opacity(0.24))
+                            : AnyShapeStyle(LinearGradient(colors: badgeGradient, startPoint: .top, endPoint: .bottom))
+                    )
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Image(systemName: section == .permissions && !trusted ? "exclamationmark.shield.fill" : section.symbolName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+
+                Text(section.title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white : .primary)
+
+                Spacer()
+
+                if section == .permissions {
+                    Circle()
+                        .fill(trusted ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                        .overlay {
+                            if isSelected {
+                                Circle().strokeBorder(Color.white.opacity(0.8), lineWidth: 1.2)
+                            }
+                        }
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                rowBackground,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var rowBackground: Color {
+        if isSelected { return Color.accentColor }
+        if isHovered { return Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05) }
+        return .clear
+    }
+}
+
+// MARK: - Grouped Card & Row Primitives
+
+private struct SettingsGroupCard<Content: View, HeaderTrailing: View>: View {
+    let title: String?
+    @ViewBuilder let content: Content
+    @ViewBuilder let headerTrailing: HeaderTrailing
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        title: String?,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder headerTrailing: () -> HeaderTrailing = { EmptyView() }
+    ) {
+        self.title = title
+        self.content = content()
+        self.headerTrailing = headerTrailing()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                HStack(alignment: .center) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    headerTrailing
+                }
+                .padding(.horizontal, 4)
+            }
+
+            VStack(spacing: 0) {
+                content
+            }
+            .background(
+                colorScheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.88),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07),
+                        lineWidth: 0.5
+                    )
+            )
+            .shadow(color: colorScheme == .dark ? .clear : Color.black.opacity(0.03), radius: 2, y: 1)
+        }
+    }
+}
+
+private struct SettingsRow<Control: View>: View {
+    let title: String
+    let subtitle: String?
+    @ViewBuilder let control: Control
+
+    init(title: String, subtitle: String? = nil, @ViewBuilder control: () -> Control) {
+        self.title = title
+        self.subtitle = subtitle
+        self.control = control()
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            control
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+    }
+}
+
+private struct SettingsRowDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.065))
+            .frame(height: 0.5)
+    }
+}
+
+// MARK: - Inline Keycap Shortcut Recorder
+
+private struct ShortcutKeycapRecorder: View {
+    let tokens: [String]
+    @Binding var isRecording: Bool
+    let hasError: Bool
+    let onReject: () -> Void
+    let onRecord: (String) -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 4) {
+                if isRecording {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text("按下组合键…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+                        KeycapChip(label: token)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minWidth: 102, minHeight: 30, maxHeight: 30)
+            .background(pillBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(pillBorderColor, lineWidth: isRecording || hasError ? 1.5 : 0.5)
+            )
+            .shadow(color: pillRingColor, radius: isRecording || hasError ? 3 : 0)
+
+            ShortcutRecorder(
+                isRecording: isRecording,
+                onRecordingChanged: { recording in
+                    if isRecording != recording {
+                        isRecording = recording
+                    }
+                },
+                reject: onReject,
+                record: onRecord
+            )
+            .frame(minWidth: 102, minHeight: 30, maxHeight: 30)
+            .accessibilityLabel("录制全局呼出快捷键")
+            .accessibilityValue(isRecording ? "正在录制" : tokens.joined())
+        }
+        .fixedSize()
+        .onHover { isHovered = $0 }
+    }
+
+    private var pillBackground: Color {
+        if isRecording { return Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10) }
+        return colorScheme == .dark ? Color.white.opacity(0.08) : Color.white
+    }
+
+    private var pillBorderColor: Color {
+        if hasError { return Color.red }
+        if isRecording { return Color.accentColor }
+        if isHovered { return Color.accentColor.opacity(0.45) }
+        return colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.14)
+    }
+
+    private var pillRingColor: Color {
+        if hasError { return Color.red.opacity(0.28) }
+        if isRecording { return Color.accentColor.opacity(0.32) }
+        return .clear
+    }
+}
+
+private struct KeycapChip: View {
+    let label: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 21, minHeight: 20, maxHeight: 20)
+            .background(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color.white.opacity(0.15), Color.white.opacity(0.08)]
+                        : [Color.white, Color(white: 0.94)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.14), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.10), radius: 0.5, y: 1)
+    }
+}
+
+// MARK: - Ignored App Row
+
+private struct IgnoredAppRow: View {
+    let info: IgnoredAppDisplay
+    let onRemove: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let icon = info.icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.secondary.opacity(0.16))
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Image(systemName: "app.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+            }
+
+            Text(info.displayName)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isHovered ? Color.red : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        isHovered ? Color.red.opacity(0.12) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("移除 \(info.displayName)")
+            .accessibilityLabel("移除 \(info.displayName)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025) : .clear)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct RetentionSlider: View {
+    @Binding var policy: RetentionPolicy
+    @State private var draft: Int?
+
+    private static let stops: [(policy: RetentionPolicy, label: String)] = [
+        (.hours24, "天"), (.days7, "周"), (.days30, "月"), (.days365, "年"), (.forever, "永久")
+    ]
+
+    private var index: Int {
+        draft ?? Self.stops.firstIndex(where: { $0.policy == policy })!
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Slider(value: Binding(
+                get: { Double(index) },
+                set: { value in
+                    let next = Int(value.rounded())
+                    if draft != nil { draft = next }
+                    else { policy = Self.stops[next].policy }
+                }
+            ), in: 0...Double(Self.stops.count - 1), step: 1) { editing in
+                if editing {
+                    draft = index
+                } else if let selected = draft {
+                    draft = nil
+                    let next = Self.stops[selected].policy
+                    if policy != next { policy = next }
+                }
+            }
+            .accessibilityLabel("保留时长")
+            .accessibilityValue(Self.stops[index].label)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .glassEffect(.regular, in: .capsule)
+
+            HStack(spacing: 0) {
+                ForEach(Self.stops.indices, id: \.self) { i in
+                    if i > 0 { Spacer(minLength: 0) }
+                    Text(Self.stops[i].label)
+                        .font(.caption)
+                        .foregroundStyle(i == index ? .primary : .secondary)
+                        .frame(width: 26)
+                }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}

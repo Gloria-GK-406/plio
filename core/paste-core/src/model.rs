@@ -222,6 +222,7 @@ pub enum RetentionPolicy {
     #[default]
     Days30,
     Forever,
+    Days365,
 }
 
 impl RetentionPolicy {
@@ -230,10 +231,28 @@ impl RetentionPolicy {
             Self::Hours24 => 1,
             Self::Days7 => 7,
             Self::Days30 => 30,
+            Self::Days365 => 365,
             Self::Forever => return None,
         };
         Some(days * 86_400_000)
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteMode {
+    #[default]
+    PasteToActiveApp,
+    CopyToClipboard,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickPasteModifier {
+    #[default]
+    Command,
+    Control,
+    Option,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +266,13 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// None selects the host platform's default shortcut.
     pub shortcut: Option<String>,
+    pub paste_mode: PasteMode,
+    pub always_paste_plain_text: bool,
+    pub quick_paste_modifier: QuickPasteModifier,
+    pub ignore_concealed: bool,
+    pub ignore_transient: bool,
+    pub show_during_screen_sharing: bool,
+    pub ignored_apps_initialized: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -258,6 +284,13 @@ impl Default for Settings {
             sound_enabled: false,
             launch_at_login: false,
             shortcut: None,
+            paste_mode: PasteMode::PasteToActiveApp,
+            always_paste_plain_text: false,
+            quick_paste_modifier: QuickPasteModifier::Command,
+            ignore_concealed: true,
+            ignore_transient: true,
+            show_during_screen_sharing: false,
+            ignored_apps_initialized: false,
         }
     }
 }
@@ -271,6 +304,13 @@ pub struct SettingsPatch {
     pub sound_enabled: Option<bool>,
     pub launch_at_login: Option<bool>,
     pub shortcut: Option<Option<String>>,
+    pub paste_mode: Option<PasteMode>,
+    pub always_paste_plain_text: Option<bool>,
+    pub quick_paste_modifier: Option<QuickPasteModifier>,
+    pub ignore_concealed: Option<bool>,
+    pub ignore_transient: Option<bool>,
+    pub show_during_screen_sharing: Option<bool>,
+    pub ignored_apps_initialized: Option<bool>,
 }
 impl SettingsPatch {
     pub(crate) fn apply(self, old: Settings) -> Settings {
@@ -282,6 +322,21 @@ impl SettingsPatch {
             sound_enabled: self.sound_enabled.unwrap_or(old.sound_enabled),
             launch_at_login: self.launch_at_login.unwrap_or(old.launch_at_login),
             shortcut: self.shortcut.unwrap_or(old.shortcut),
+            paste_mode: self.paste_mode.unwrap_or(old.paste_mode),
+            always_paste_plain_text: self
+                .always_paste_plain_text
+                .unwrap_or(old.always_paste_plain_text),
+            quick_paste_modifier: self
+                .quick_paste_modifier
+                .unwrap_or(old.quick_paste_modifier),
+            ignore_concealed: self.ignore_concealed.unwrap_or(old.ignore_concealed),
+            ignore_transient: self.ignore_transient.unwrap_or(old.ignore_transient),
+            show_during_screen_sharing: self
+                .show_during_screen_sharing
+                .unwrap_or(old.show_during_screen_sharing),
+            ignored_apps_initialized: self
+                .ignored_apps_initialized
+                .unwrap_or(old.ignored_apps_initialized),
         }
     }
 }

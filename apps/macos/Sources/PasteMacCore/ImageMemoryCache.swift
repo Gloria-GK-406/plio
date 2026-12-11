@@ -35,21 +35,30 @@ public final class ImageMemoryCache {
         return await task.value
     }
 
-    public func loadAppIcon(bundleID: String, diskCache: AppIconCache) async -> NSImage? {
+    public func cachedOrLiveAppIcon(bundleID: String) -> NSImage? {
         guard !bundleID.isEmpty else { return nil }
         let cacheKey = "app:\(bundleID)"
         if let existing = cache.object(forKey: cacheKey as NSString) {
             return existing
         }
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            icon.size = NSSize(width: 128, height: 128)
+            cache.setObject(icon, forKey: cacheKey as NSString, cost: 128 * 128 * 4)
+            return icon
+        }
+        return nil
+    }
+
+    public func loadAppIcon(bundleID: String, diskCache: AppIconCache) async -> NSImage? {
+        if let immediate = cachedOrLiveAppIcon(bundleID: bundleID) {
+            return immediate
+        }
+        guard !bundleID.isEmpty else { return nil }
+        let cacheKey = "app:\(bundleID)"
         if let diskURL = diskCache.url(for: bundleID),
            let loaded = await loadImage(at: diskURL, key: cacheKey) {
             return loaded
-        }
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            icon.size = NSSize(width: 48, height: 48)
-            cache.setObject(icon, forKey: cacheKey as NSString, cost: 48 * 48 * 4)
-            return icon
         }
         return nil
     }

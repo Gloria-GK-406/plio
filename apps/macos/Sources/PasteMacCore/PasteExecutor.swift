@@ -5,7 +5,7 @@ import PasteCoreBridge
 import UniformTypeIdentifiers
 
 public enum PasteOutcome: Equatable, Sendable {
-    case pasted, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
+    case pasted, copied, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
 @MainActor
@@ -43,8 +43,10 @@ public final class PasteExecutor {
         guard !isPasting else { throw CancellationError() }
         isPasting = true
         defer { isPasting = false }
+        let settings = try await engine.readSettings()
+        let effectivePlain = asPlainText || settings.alwaysPastePlainText
         let detail = try await readDetail(id)
-        let items = try await Self.representations(of: detail, plain: asPlainText)
+        let items = try await Self.representations(of: detail, plain: effectivePlain)
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         guard !items.isEmpty else {
@@ -53,16 +55,24 @@ public final class PasteExecutor {
         }
         let version = try write(items)
         dismiss()
-        return try await sendIfTargetUnchanged(version: version, target: target, isCurrent: isCurrent)
+        if settings.pasteMode == .copyToClipboard {
+            if settings.soundEnabled { SoundFeedback.copy.play() }
+            return .copied
+        }
+        return try await sendIfTargetUnchanged(
+            version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
+        )
     }
 
-    private func sendIfTargetUnchanged(version: Int, target: pid_t?, isCurrent: () -> Bool) async throws -> PasteOutcome {
+    private func sendIfTargetUnchanged(
+        version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
+    ) async throws -> PasteOutcome {
         guard isTrusted() else { return .copiedNeedsAccessibilityPermission }
         try await Task.sleep(for: .milliseconds(30))
         guard board.changeCount == version else { throw Failure.clipboardChanged }
         guard isCurrent(), let target, frontmostPID() == target else { return .copiedTargetChanged }
         try sendPaste()
-        if try engine.getSettings().soundEnabled { SoundFeedback.play() }
+        if soundEnabled { SoundFeedback.paste.play() }
         return .pasted
     }
 
@@ -92,7 +102,6 @@ public final class PasteExecutor {
         case let .color(text, _):
             item.setString(text, forType: .string)
         case let .image(path, _, _, format):
-            guard !plain else { return [] }
             return [try await imageItem(path: path, format: format, includeURL: forDrag)]
         case let .files(files):
             return fileItems(files, plain: plain)

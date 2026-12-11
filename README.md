@@ -6,13 +6,17 @@ Paste 是 macOS 26 及以上版本的菜单栏剪贴板历史工具。按 ⇧⌘
 
 ## 构建与运行
 
-需要 Rust 稳定版和提供 Swift 6.4 与 macOS 26 或更新 SDK 的 Xcode。在仓库根目录运行以下命令，生成带本机临时签名的应用。
+需要 Rust 稳定版和提供 Swift 6.4 与 macOS 26 或更新 SDK 的 Xcode。在仓库根目录运行以下命令。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 ./scripts/build-macos-app.sh
 open dist/Paste.app
 ```
+
+本地构建优先使用登录钥匙串中名为 `Paste Local Development` 的代码签名证书。可用「钥匙串访问」的「证书助理」创建同名自签名代码签名证书并在当前用户下设置信任。首次切换到此签名后，需在系统设置的「辅助功能」里重新授权一次。没有该证书的机器会使用临时签名。
+
+制作 GitHub Release 安装包时，用 `./scripts/build-macos-app.sh --adhoc` 显式生成临时签名版本。发布包升级后，用户可能需要重新授予辅助功能权限。
 
 开发时可用独立数据目录启动，退出后历史保留在该目录中。
 

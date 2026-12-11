@@ -126,18 +126,47 @@ pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<Car
 }
 
 pub(crate) fn apps(db: &Connection) -> Result<Vec<SourceAppSummary>> {
-    let sql = "WITH sources AS (
-        SELECT source_app_id,source_app_name,count(*) OVER (PARTITION BY source_app_id) AS n,
-        row_number() OVER (PARTITION BY source_app_id ORDER BY updated_at DESC,id DESC) AS rank
-        FROM items WHERE deleted_at IS NULL AND source_app_id<>'')
-        SELECT source_app_id,source_app_name,n FROM sources WHERE rank=1 ORDER BY n DESC,source_app_name,source_app_id";
+    // Index skip-scan over `items_app_recent(source_app_id, updated_at DESC, id DESC)
+    // WHERE deleted_at IS NULL` avoids full-table counting on large histories.
+    let sql = "WITH RECURSIVE app_ids(id) AS (
+        SELECT MIN(source_app_id)
+        FROM items
+        WHERE deleted_at IS NULL AND source_app_id > ''
+        UNION ALL
+        SELECT (
+            SELECT MIN(source_app_id)
+            FROM items
+            WHERE deleted_at IS NULL AND source_app_id > app_ids.id
+        )
+        FROM app_ids
+        WHERE app_ids.id IS NOT NULL
+    )
+    SELECT
+        a.id,
+        (
+            SELECT i.source_app_name
+            FROM items i
+            WHERE i.deleted_at IS NULL AND i.source_app_id = a.id
+            ORDER BY i.updated_at DESC, i.id DESC
+            LIMIT 1
+        ) AS name,
+        (
+            SELECT i.updated_at
+            FROM items i
+            WHERE i.deleted_at IS NULL AND i.source_app_id = a.id
+            ORDER BY i.updated_at DESC, i.id DESC
+            LIMIT 1
+        ) AS last_used
+    FROM app_ids a
+    WHERE a.id IS NOT NULL
+    ORDER BY last_used DESC, name, a.id";
     let mut stmt = db.prepare_cached(sql)?;
     Ok(stmt
         .query_map([], |row| {
             Ok(SourceAppSummary {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                count: row.get::<_, i64>(2)? as u64,
+                count: 0,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)

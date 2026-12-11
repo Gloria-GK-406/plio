@@ -3,8 +3,8 @@ import PasteCoreBridge
 import SwiftUI
 
 extension PanelDataSource {
-    @MainActor func dragItems(id: String) async throws -> [NSPasteboardItem] {
-        try await PasteExecutor.representations(of: loadItemDetail(id: id), plain: false, forDrag: true)
+    @MainActor func dragItems(id: String, plain: Bool = false) async throws -> [NSPasteboardItem] {
+        try await PasteExecutor.representations(of: loadItemDetail(id: id), plain: plain, forDrag: true)
     }
 }
 
@@ -12,8 +12,9 @@ struct CardDragSource: NSViewRepresentable {
     let card: CardSummary
     let source: any PanelDataSource
     let onSelect: () -> Void
-    let onDoubleClick: () -> Void
+    let onDoubleClick: (_ plainText: Bool) -> Void
     let onMissing: () -> Void
+    let onNoPlainText: () -> Void
     let onExit: () -> Void
     let menu: () -> NSMenu
 
@@ -39,25 +40,32 @@ struct CardDragSource: NSViewRepresentable {
             preparing?.cancel()
             preparing = nil
             down = nil
-            if event.clickCount == 2 { card?.onDoubleClick() }
+            if event.clickCount == 2 {
+                card?.onDoubleClick(event.modifierFlags.contains(.shift))
+            }
         }
         override func mouseDragged(with event: NSEvent) {
             guard let start = down, let card else { return }
             let a = start.locationInWindow
             let b = event.locationInWindow
             guard hypot(a.x - b.x, a.y - b.y) >= 4 else { return }
+            let plain = start.modifierFlags.contains(.shift) || event.modifierFlags.contains(.shift)
             down = nil
             preparing = Task { [weak self] in
-                let items = try? await card.source.dragItems(id: card.card.id)
+                let items = try? await card.source.dragItems(id: card.card.id, plain: plain)
                 guard !Task.isCancelled else { return }
-                self?.startDrag(items ?? [], card: card, event: start)
+                self?.startDrag(items ?? [], card: card, event: start, plain: plain)
             }
         }
 
-        private func startDrag(_ items: [NSPasteboardItem], card: CardDragSource, event: NSEvent) {
+        private func startDrag(_ items: [NSPasteboardItem], card: CardDragSource, event: NSEvent, plain: Bool) {
             guard window?.isVisible == true, self.card?.card.id == card.card.id else { return }
             guard !items.isEmpty else {
-                card.onMissing()
+                if plain, card.card.kind == .image {
+                    card.onNoPlainText()
+                } else {
+                    card.onMissing()
+                }
                 return
             }
             beginDraggingSession(

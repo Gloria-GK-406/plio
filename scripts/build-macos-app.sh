@@ -2,6 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+identity='Paste Local Development'
+case "${1:-}" in
+    '') ;;
+    --adhoc) identity=- ;;
+    *) echo "Usage: $0 [--adhoc]" >&2; exit 2 ;;
+esac
+if [[ "$identity" != - ]] && ! security find-certificate -c "$identity" >/dev/null 2>&1; then
+    echo "No Paste Local Development certificate found. Building with an ad-hoc signature."
+    identity=-
+fi
+
 ./scripts/build-macos-ffi.sh
 swift build --package-path apps/macos -c release --product PasteApp
 products=$(swift build --package-path apps/macos -c release --show-bin-path)
@@ -13,6 +24,7 @@ staged="$tmp/Paste.app"
 bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$products/PasteApp" "$bundle/MacOS/PasteApp"
+install -m 644 apps/macos/Sources/PasteMacCore/Sounds/{Copy,Paste}.aiff "$bundle/Resources/"
 iconset="$tmp/Paste.iconset"
 mkdir "$iconset"
 sips -s format png -z 1024 1024 assets/icon.svg --out "$tmp/master.png" >/dev/null
@@ -38,7 +50,7 @@ cat > "$bundle/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Info.plist"
-codesign --force --sign - "$staged"
+codesign --force --sign "$identity" "$staged"
 codesign --verify --strict --verbose "$staged"
 
 # Both directories are on the same volume. A failed swap leaves the installed bundle intact.

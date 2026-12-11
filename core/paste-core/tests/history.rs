@@ -1,4 +1,5 @@
 use paste_core::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn snapshot(text: &str, app: &str) -> RawClipboardSnapshot {
     RawClipboardSnapshot {
@@ -68,8 +69,9 @@ fn search_filters_sources_and_metadata_refresh() {
     );
     inserted(e.ingest(snapshot("https://example.org", "Mail")).unwrap());
     assert_eq!(search(&e, "AMPLE").len(), 3);
+    // Free-text query must NOT match source_app_name unless source_app_ids filter is explicitly set.
     for term in ["编", "文编", "文编辑", "中文编辑器"] {
-        assert_eq!(search(&e, term).len(), 2);
+        assert!(search(&e, term).is_empty());
     }
     let page = e
         .query_cards(QueryFilter {
@@ -80,14 +82,11 @@ fn search_filters_sources_and_metadata_refresh() {
         })
         .unwrap();
     assert_eq!(page.items.as_slice(), std::slice::from_ref(&link));
-    assert_eq!(
-        e.list_source_apps()
-            .unwrap()
-            .iter()
-            .map(|s| s.count)
-            .sum::<u64>(),
-        3
-    );
+    let apps = e.list_source_apps().unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].name, "Mail");
+    assert_eq!(apps[1].name, "中文编辑器");
+    assert!(apps.iter().all(|s| s.count == 0));
     e.update_link_metadata(&link.id, Some("页面标题".into()), None)
         .unwrap();
     assert_eq!(search(&e, "面标题")[0].id, link.id);
@@ -96,8 +95,16 @@ fn search_filters_sources_and_metadata_refresh() {
         .unwrap();
     assert!(matches!(bumped, IngestResult::Bumped(_)));
     assert_eq!(search(&e, "面标题").len(), 1);
-    assert_eq!(search(&e, "编辑器").len(), 1);
-    assert_eq!(search(&e, "afari").len(), 1);
+    assert!(search(&e, "编辑器").is_empty());
+    assert!(search(&e, "afari").is_empty());
+    let safari_only = e
+        .query_cards(QueryFilter {
+            source_app_ids: vec!["safari".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(safari_only.items.len(), 1);
+    assert_eq!(safari_only.items[0].id, link.id);
     e.delete_item(&link.id).unwrap();
     assert!(search(&e, "面标题").is_empty());
     assert!(
@@ -299,21 +306,30 @@ fn colors_and_links_require_the_entire_value() {
 
 #[test]
 fn privacy_limits_and_pause_are_enforced_and_persisted() {
-    use std::time::{SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();
     let open = || PasteEngine::open(dir.path(), "device", None).unwrap();
     let e = open();
-    assert_eq!(
-        e.get_settings().unwrap().retention_policy,
-        RetentionPolicy::Days30
-    );
-    assert_eq!(e.get_settings().unwrap().max_item_bytes, 50 * 1024 * 1024);
+    let initial = e.get_settings().unwrap();
+    assert_eq!(initial.retention_policy, RetentionPolicy::Days30);
+    assert_eq!(initial.max_item_bytes, 50 * 1024 * 1024);
+    assert_eq!(initial.paste_mode, PasteMode::PasteToActiveApp);
+    assert!(!initial.always_paste_plain_text);
+    assert_eq!(initial.quick_paste_modifier, QuickPasteModifier::Command);
+    assert!(initial.ignore_concealed);
+    assert!(initial.ignore_transient);
+    assert!(!initial.show_during_screen_sharing);
+    assert!(!initial.ignored_apps_initialized);
     let patch = SettingsPatch {
         retention_policy: Some(RetentionPolicy::Days7),
         max_item_bytes: Some(9),
-        ignored_apps: Some(vec!["blocked".into()]),
+        ignored_apps: Some(vec!["blocked".into(), "com.apple.Passwords".into()]),
         link_previews: Some(false),
         sound_enabled: Some(true),
+        paste_mode: Some(PasteMode::CopyToClipboard),
+        always_paste_plain_text: Some(true),
+        quick_paste_modifier: Some(QuickPasteModifier::Option),
+        show_during_screen_sharing: Some(true),
+        ignored_apps_initialized: Some(true),
         ..Default::default()
     };
     let settings = e.update_settings(patch).unwrap();
@@ -321,16 +337,13 @@ fn privacy_limits_and_pause_are_enforced_and_persisted() {
     assert_eq!(settings.max_item_bytes, 9);
     assert!(!settings.link_previews);
     assert!(settings.sound_enabled);
-    assert_eq!(settings.ignored_apps, ["blocked"]);
-    for app in [
-        "Blocked",
-        "com.apple.Passwords",
-        "com.apple.keychainaccess",
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc",
-    ] {
+    assert_eq!(settings.ignored_apps, ["blocked", "com.apple.Passwords"]);
+    assert_eq!(settings.paste_mode, PasteMode::CopyToClipboard);
+    assert!(settings.always_paste_plain_text);
+    assert_eq!(settings.quick_paste_modifier, QuickPasteModifier::Option);
+    assert!(settings.show_during_screen_sharing);
+    assert!(settings.ignored_apps_initialized);
+    for app in ["Blocked", "com.apple.passwords"] {
         assert_eq!(
             e.ingest(snapshot("secret", app)).unwrap(),
             IngestResult::Ignored(IgnoreReason::IgnoredApp)
@@ -355,6 +368,44 @@ fn privacy_limits_and_pause_are_enforced_and_persisted() {
             IngestResult::Ignored(IgnoreReason::Sensitive)
         );
     }
+    // Disabling privacy flags or removing an ignored app allows capture.
+    e.update_settings(SettingsPatch {
+        ignored_apps: Some(vec![]),
+        ignore_concealed: Some(false),
+        ignore_transient: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    for allowed in [
+        snapshot("pw1", "com.apple.Passwords"),
+        RawClipboardSnapshot {
+            concealed: true,
+            ..snapshot("pw2", "ok")
+        },
+        RawClipboardSnapshot {
+            transient: true,
+            ..snapshot("pw3", "ok")
+        },
+        RawClipboardSnapshot {
+            auto_generated: true,
+            ..snapshot("pw4", "ok")
+        },
+    ] {
+        assert!(matches!(
+            e.ingest(allowed).unwrap(),
+            IngestResult::Inserted(_)
+        ));
+    }
+    e.clear_history().unwrap();
+    // Restore expected settings for persistence assertions below.
+    let settings = e
+        .update_settings(SettingsPatch {
+            ignored_apps: Some(vec!["blocked".into(), "com.apple.Passwords".into()]),
+            ignore_concealed: Some(true),
+            ignore_transient: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(
         e.ingest(snapshot("0123456789", "ok")).unwrap(),
         IngestResult::Ignored(IgnoreReason::TooLarge)
@@ -570,8 +621,35 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
 }
 
 #[test]
+fn yearly_retention_keeps_364_day_items_and_expires_366_day_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (age, text) in [(364, "recent"), (366, "expired")] {
+        let card = inserted(engine.ingest(snapshot(text, "App")).unwrap());
+        db.execute(
+            "UPDATE items SET updated_at=? WHERE id=?",
+            rusqlite::params![now - age * 86_400_000_i64, card.id],
+        )
+        .unwrap();
+    }
+    engine
+        .update_settings(SettingsPatch {
+            retention_policy: Some(RetentionPolicy::Days365),
+            ..Default::default()
+        })
+        .unwrap();
+    engine.run_maintenance_gc().unwrap();
+    assert_eq!(search(&engine, "recent").len(), 1);
+    assert!(search(&engine, "expired").is_empty());
+}
+
+#[test]
 fn retention_policies_use_last_copy_and_preserve_referenced_favicons() {
-    use std::time::{SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();
     let e = PasteEngine::open(dir.path(), "device", None).unwrap();
     let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
@@ -699,7 +777,7 @@ fn long_link_search_bounds_body_and_preserves_source_and_title() {
         assert!(search(&e, "tailmarker").is_empty());
     };
     check_index();
-    assert_eq!(search(&e, "初始来源")[0].id, card.id);
+    assert!(search(&e, "初始来源").is_empty());
     e.update_link_metadata(&card.id, Some("异步标题".into()), None)
         .unwrap();
     check_index();
@@ -710,8 +788,11 @@ fn long_link_search_bounds_body_and_preserves_source_and_title() {
     ));
     check_index();
     assert_eq!(search(&e, "异步标题")[0].id, card.id);
-    assert_eq!(search(&e, "新来源")[0].id, card.id);
+    assert!(search(&e, "新来源").is_empty());
     assert!(search(&e, "初始来源").is_empty());
+    let apps = e.list_source_apps().unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name, "新来源");
     assert!(
         matches!(e.load_item_detail(&card.id).unwrap(), ItemDetail::Link {url: original,..} if original == url)
     );
@@ -732,11 +813,11 @@ fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
             |r| r.get(0),
         )
         .unwrap();
-    let indexed_body = index.strip_suffix("\neditor").unwrap();
+    let indexed_body = index.as_str();
     assert!(indexed_body.len() <= 32 * 1024);
     assert!(indexed_body.len() >= 32 * 1024 - 3);
     assert!(search(&e, "尾部标记").is_empty());
-    assert_eq!(search(&e, "editor")[0].id, card.id);
+    assert!(search(&e, "editor").is_empty());
     assert_eq!(
         e.load_item_detail(&card.id).unwrap(),
         ItemDetail::Text {
@@ -769,7 +850,7 @@ fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert!(e.get_settings().unwrap().sound_enabled);
     assert_eq!(
@@ -869,8 +950,11 @@ fn image_bump_repairs_missing_thumbnail_and_updates_source_search() {
         matches!(e.ingest(snap).unwrap(),IngestResult::Bumped(c) if c.id == card.id && c.thumbnail_path.as_ref() == Some(&path))
     );
     assert!(path.is_file());
-    assert_eq!(search(&e, "newcamera")[0].id, card.id);
+    assert!(search(&e, "newcamera").is_empty());
     assert!(search(&e, "oldcamera").is_empty());
+    let apps = e.list_source_apps().unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name, "NewCamera");
 }
 
 #[test]
@@ -911,4 +995,45 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
             0
         );
     }
+}
+
+#[test]
+fn migrates_v2_search_text_to_exclude_source_app_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let text = inserted(e.ingest(snapshot("alpha payload", "T3 Code")).unwrap());
+    let link = inserted(
+        e.ingest(snapshot("https://example.org/guide", "T3 Code"))
+            .unwrap(),
+    );
+    e.update_link_metadata(&link.id, Some("Awesome Title".into()), None)
+        .unwrap();
+    drop(e);
+
+    // Simulate legacy v2 rows where normalized `source_app_name` was appended to `search_text`.
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE items SET search_text = 'alpha payload\nt3 code' WHERE id = ?",
+        [&text.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE items SET search_text = 'https://example.org/guide\nt3 code\nawesome title' WHERE id = ?",
+        [&link.id],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA user_version=2;").unwrap();
+    drop(db);
+
+    let reopened = PasteEngine::open(dir.path(), "device", None).unwrap();
+    assert!(search(&reopened, "t3 code").is_empty());
+    assert_eq!(search(&reopened, "alpha").len(), 1);
+    assert_eq!(search(&reopened, "awesome title")[0].id, link.id);
+    let by_app = reopened
+        .query_cards(QueryFilter {
+            source_app_ids: vec!["t3 code".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_app.items.len(), 2);
 }

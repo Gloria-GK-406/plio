@@ -2,7 +2,12 @@ import AppKit
 import ApplicationServices
 import PasteCoreBridge
 import SwiftUI
-import UniformTypeIdentifiers
+
+struct IgnoredAppDisplay: Identifiable {
+    let id: String
+    let displayName: String
+    let icon: NSImage?
+}
 
 @MainActor @Observable
 final class SettingsViewModel {
@@ -16,6 +21,7 @@ final class SettingsViewModel {
     private var effectiveShortcut: String?
     var shortcutDraft: String
     var trusted = AXIsProcessTrusted()
+    private var resolvedApps: [String: IgnoredAppDisplay] = [:]
 
     init(
         engine: PasteEngine, settings saved: PasteCoreBridge.Settings, register: @escaping (String?) throws -> Void,
@@ -29,6 +35,17 @@ final class SettingsViewModel {
         settings = saved
         effectiveShortcut = saved.shortcut
         shortcutDraft = saved.shortcut ?? "⇧⌘V"
+    }
+
+    var shortcutTokens: [String] {
+        HotkeyShortcut.displayTokens(for: settings.shortcut)
+    }
+
+    var isDefaultShortcut: Bool {
+        guard let configured = settings.shortcut else { return true }
+        let current = try? HotkeyShortcut.parse(configured)
+        let platformDefault = try? HotkeyShortcut.parse("⇧⌘V")
+        return current != nil && current == platformDefault
     }
 
     func save(_ patch: SettingsPatch) throws {
@@ -71,6 +88,7 @@ final class SettingsViewModel {
         let latest = try await engine.readSettings()
         guard !Task.isCancelled, request == revision else { return }
         settings = latest
+        effectiveShortcut = latest.shortcut
         if shortcutDraft == draftOnShow { shortcutDraft = latest.shortcut ?? "⇧⌘V" }
     }
 
@@ -83,27 +101,57 @@ final class SettingsViewModel {
         else { return }
         try save(.init(ignoredApps: settings.ignoredApps + [id]))
     }
+
     func removeIgnoredApp(_ id: String) throws {
         try save(.init(ignoredApps: settings.ignoredApps.filter { $0 != id }))
     }
-    func observePermission() async {
+
+    func ignoredAppDisplay(for bundleID: String) -> IgnoredAppDisplay {
+        if let cached = resolvedApps[bundleID] { return cached }
+        let resolved = Self.resolveAppDisplay(bundleID: bundleID)
+        resolvedApps[bundleID] = resolved
+        return resolved
+    }
+
+    private static func resolveAppDisplay(bundleID: String) -> IgnoredAppDisplay {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return IgnoredAppDisplay(id: bundleID, displayName: bundleID, icon: nil)
+        }
+        let bundle = Bundle(url: url)
+        let name = (bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.localizedInfoDictionary?["CFBundleName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleName"] as? String)
+            ?? FileManager.default.displayName(atPath: url.path)
+        let cleaned = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        return IgnoredAppDisplay(id: bundleID, displayName: cleaned, icon: icon)
+    }
+
+    func refreshPermission() { trusted = AXIsProcessTrusted() }
+
+    func observePermission(onCheck: (Bool) -> Void = { _ in }) async {
         while !Task.isCancelled {
-            trusted = AXIsProcessTrusted()
+            refreshPermission()
+            onCheck(trusted)
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
     }
 }
 
 private enum SettingsFailure: LocalizedError {
+    case settingsUnavailable
     case invalidBundleID
     case rollback(any Error, any Error)
     var errorDescription: String? {
         switch self {
-        case .invalidBundleID: "请输入有效的 App Bundle ID，例如 com.example.Editor。"
+        case .settingsUnavailable: "无法打开系统辅助功能设置。"
+        case .invalidBundleID: "无法读取所选应用的 Bundle ID，请确认选择了有效的 .app 应用包。"
         case let .rollback(save, restore): "保存失败（\(save.localizedDescription)）。恢复原设置也失败（\(restore.localizedDescription)）。"
         }
     }
 }
+
 extension UInt8 {
     fileprivate var isBundleIDCharacter: Bool {
         switch self {
@@ -113,23 +161,66 @@ extension UInt8 {
     }
 }
 
-@MainActor final class SettingsWindowController {
+@MainActor final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let window: NSWindow
+    private var permissionGuide: AccessibilityDragPanel?
+    private var permissionTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private let model: SettingsViewModel
+
     init(model: SettingsViewModel, history: HistoryClearAction) {
         self.model = model
-        window = NSWindow(
-            contentViewController: NSHostingController(rootView: SettingsView(model: model, historyAction: history)))
+        window = NSWindow()
+        super.init()
+        window.contentViewController = NSHostingController(rootView: SettingsView(
+            model: model, historyAction: history, authorize: { [weak self] in
+                try self?.openAccessibilitySettings()
+            }))
+        window.delegate = self
         window.title = "Paste 设置"
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.setContentSize(NSSize(width: 700, height: 520))
         window.center()
     }
+
+    private func openAccessibilitySettings() throws {
+        model.refreshPermission()
+        guard !model.trusted else { return }
+        guard NSWorkspace.shared.open(HUDNotice.accessibilitySettingsURL) else {
+            throw SettingsFailure.settingsUnavailable
+        }
+        let url = Bundle.main.bundleURL
+        guard url.pathExtension == "app" else { return }
+        let guide = permissionGuide ?? AccessibilityDragPanel(bundleURL: url)
+        permissionGuide = guide
+        guide.position(near: window.screen)
+        guide.orderFrontRegardless()
+    }
+
     func show() {
+        permissionTask?.cancel()
+        model.refreshPermission()
+        permissionTask = Task { [weak self, model] in
+            await model.observePermission { trusted in
+                guard let self, let guide = self.permissionGuide, guide.isVisible else { return }
+                if trusted { guide.orderOut(nil) }
+                else { guide.position(near: self.window.screen) }
+            }
+        }
         refreshTask?.cancel()
         let draft = model.settings.shortcut ?? "⇧⌘V"
         model.shortcutDraft = draft
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        // The frontmost app can raise its normal windows while dismissing a menu.
+        window.level = .floating
+        window.orderFrontRegardless()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         refreshTask = Task { [model, window] in
@@ -141,187 +232,113 @@ extension UInt8 {
         }
     }
 
-    func close() {
+    func windowDidResignKey(_ notification: Notification) {
+        window.level = .normal
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        permissionTask?.cancel()
         refreshTask?.cancel()
+        permissionGuide?.orderOut(nil)
+    }
+
+    func close() {
         window.close()
     }
 }
 
-private struct SettingsView: View {
-    @Bindable var model: SettingsViewModel
-    let historyAction: HistoryClearAction
-    @State private var bundleID = ""
-    @State private var errorMessage: String?
-    @State private var confirmClear = false
-
-    var body: some View {
-        TabView {
-            general.tabItem { Label("通用", systemImage: "gearshape") }
-            history.tabItem { Label("历史与隐私", systemImage: "clock") }
-            permissions.tabItem { Label("权限", systemImage: "hand.raised") }
-        }
-        .padding(14).frame(width: 560, height: 510)
-        .alert(
-            "无法应用设置",
-            isPresented: .init(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
-        ) {
-            Button("好") { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
-        }
-    }
-
-    private var general: some View {
-        Form {
-            Section {
-                Toggle("登录时启动 Paste", isOn: binding(\.launchAtLogin, model.setLogin))
-                    .disabled(Bundle.main.bundleURL.pathExtension != "app")
-                if Bundle.main.bundleURL.pathExtension != "app" {
-                    Text("从 Paste.app 启动后可设置开机自启。").foregroundStyle(.secondary)
-                }
-                Toggle("提示音", isOn: binding(\.soundEnabled) { try model.save(.init(soundEnabled: $0)) })
-            }
-            Section("全局呼出快捷键") {
-                TextField("快捷键", text: $model.shortcutDraft).onSubmit { applyShortcut() }
-                HStack {
-                    ShortcutRecorder(reject: model.resetShortcutDraft) {
-                        model.shortcutDraft = $0
-                        applyShortcut()
-                    }
-                    Spacer()
-                    Button("恢复默认") {
-                        attempt {
-                            try model.setShortcut(nil)
-                        }
-                    }
-                    Button("保存") { applyShortcut() }
-                }
-                Text("至少包含 ⌘、⌃、⌥ 中的一项。").foregroundStyle(.secondary)
-            }
-        }.formStyle(.grouped)
-    }
-
-    private var history: some View {
-        Form {
-            Picker(
-                "保留时长", selection: binding(\.retentionPolicy) { try model.save(.init(retentionPolicy: $0)) }
-            ) {
-                Text("24 小时").tag(RetentionPolicy.hours24)
-                Text("7 天").tag(RetentionPolicy.days7)
-                Text("30 天").tag(RetentionPolicy.days30)
-                Text("永久").tag(RetentionPolicy.forever)
-            }
-            Picker(
-                "单条体积上限", selection: binding(\.maxItemBytes) { try model.save(.init(maxItemBytes: $0)) }
-            ) {
-                ForEach([10, 25, 50, 100], id: \.self) { Text("\($0) MB").tag(UInt64($0) * 1024 * 1024) }
-            }
-            Toggle(
-                "联网获取链接标题与图标", isOn: binding(\.linkPreviews) { try model.save(.init(linkPreviews: $0)) })
-            Section("忽略的 App") {
-                Text("始终忽略系统密码、钥匙串访问、1Password、Bitwarden 和 KeePassXC。").foregroundStyle(.secondary)
-                ForEach(model.settings.ignoredApps, id: \.self) { id in
-                    HStack {
-                        Text(id)
-                        Spacer()
-                        Button("移除") { attempt { try model.removeIgnoredApp(id) } }
-                    }
-                }
-                HStack {
-                    TextField("Bundle ID", text: $bundleID).onSubmit { addBundleID() }
-                    Button("添加") { addBundleID() }.disabled(bundleID.isEmpty)
-                    Button("选择 App…") { chooseApp() }
-                }
-            }
-            Button("清空全部历史…", role: .destructive) { confirmClear = true }
-                .disabled(historyAction.isRunning)
-                .alert("清空全部剪贴板历史？", isPresented: $confirmClear) {
-                    Button("取消", role: .cancel) {}
-                    Button("清空全部历史", role: .destructive) { historyAction.run() }
-                } message: {
-                    Text("此操作会删除所有历史记录，无法撤销。")
-                }
-        }.formStyle(.grouped)
-    }
-
-    private var permissions: some View {
-        Form {
-            LabeledContent("辅助功能", value: model.trusted ? "已授权" : "未授权")
-            Button("刷新状态") { model.trusted = AXIsProcessTrusted() }
-            Button("打开系统辅助功能设置") { NSWorkspace.shared.open(HUDNotice.accessibilitySettingsURL) }
-        }
-        .formStyle(.grouped)
-        .task { await model.observePermission() }
-    }
-
-    private func attempt(_ action: () throws -> Void) {
-        do { try action() } catch { errorMessage = error.localizedDescription }
-    }
-
-    private func binding<T>(
-        _ key: KeyPath<PasteCoreBridge.Settings, T>, _ set: @escaping (T) throws -> Void
-    ) -> Binding<T> {
-        Binding(get: { model.settings[keyPath: key] }, set: { value in attempt { try set(value) } })
-    }
-
-    private func applyShortcut() { attempt { try model.setShortcut(model.shortcutDraft) } }
-    private func addBundleID() {
-        attempt {
-            try model.addIgnoredApp(bundleID)
-            bundleID = ""
-        }
-    }
-    private func chooseApp() {
-        let picker = NSOpenPanel()
-        picker.allowedContentTypes = [.applicationBundle]
-        picker.directoryURL = URL(fileURLWithPath: "/Applications")
-        if picker.runModal() == .OK {
-            attempt {
-                try model.addIgnoredApp(picker.url.flatMap(Bundle.init(url:))?.bundleIdentifier ?? "")
-            }
-        }
-    }
-}
-
 struct ShortcutRecorder: NSViewRepresentable {
+    let isRecording: Bool
+    let onRecordingChanged: (Bool) -> Void
     let reject: () -> Void
     let record: (String) -> Void
-    func makeNSView(context: Context) -> RecorderButton {
-        RecorderButton(title: "录制快捷键", target: nil, action: nil)
+
+    init(
+        isRecording: Bool = false,
+        onRecordingChanged: @escaping (Bool) -> Void = { _ in },
+        reject: @escaping () -> Void,
+        record: @escaping (String) -> Void
+    ) {
+        self.isRecording = isRecording
+        self.onRecordingChanged = onRecordingChanged
+        self.reject = reject
+        self.record = record
     }
+
+    func makeNSView(context: Context) -> RecorderButton {
+        let button = RecorderButton(title: "", target: nil, action: nil)
+        button.isBordered = false
+        button.isTransparent = true
+        return button
+    }
+
     func updateNSView(_ button: RecorderButton, context: Context) {
         button.target = button
-        button.action = #selector(RecorderButton.begin)
+        button.action = #selector(RecorderButton.toggleRecording)
         button.record = record
         button.reject = reject
+        button.onRecordingChanged = onRecordingChanged
+        if isRecording != button.isRecording {
+            if isRecording {
+                button.begin()
+            } else {
+                button.cancelRecording()
+            }
+        }
     }
+
     final class RecorderButton: NSButton {
         var record: ((String) -> Void)?
         var reject: (() -> Void)?
-        private var recording = false
+        var onRecordingChanged: ((Bool) -> Void)?
+        private(set) var isRecording = false
+
         override var acceptsFirstResponder: Bool { true }
+
+        @objc func toggleRecording() {
+            if isRecording {
+                cancelRecording()
+            } else {
+                begin()
+            }
+        }
+
         @objc func begin() {
             window?.makeFirstResponder(self)
-            recording = true
+            guard !isRecording else { return }
+            isRecording = true
             title = "请按快捷键…"
+            onRecordingChanged?(true)
         }
+
+        func cancelRecording() {
+            finish()
+        }
+
         override func resignFirstResponder() -> Bool {
             finish()
             return super.resignFirstResponder()
         }
+
         private func finish() {
-            recording = false
+            let wasRecording = isRecording
+            isRecording = false
             title = "录制快捷键"
+            if wasRecording {
+                onRecordingChanged?(false)
+            }
         }
+
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            if recording {
+            if isRecording {
                 keyDown(with: event)
                 return true
             }
             return super.performKeyEquivalent(with: event)
         }
+
         override func keyDown(with event: NSEvent) {
-            guard recording else {
+            guard isRecording else {
                 super.keyDown(with: event)
                 return
             }
