@@ -37,7 +37,7 @@ impl ShortcutChange {
         }
     }
 }
-#[derive(uniffi::Record)]
+#[derive(Default, uniffi::Record)]
 pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub retention_policy: Option<RetentionPolicy>,
@@ -141,5 +141,39 @@ impl PasteEngine {
         favicon_blob_hash: Option<String>,
     ) -> Result<()> {
         self.0.update_link_metadata(&id, title, favicon_blob_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_settings_updates_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || PasteEngine::open(dir.path().display().to_string(), "mac".into(), None).unwrap();
+        let engine = open();
+        let settings = engine
+            .update_settings(SettingsPatch {
+                shortcut: Some(ShortcutChange::Custom {
+                    value: "cmd+k".into(),
+                }),
+                always_paste_plain_text: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(settings.shortcut.as_deref(), Some("cmd+k"));
+        assert!(settings.always_paste_plain_text);
+        engine
+            .update_settings(SettingsPatch {
+                shortcut: Some(ShortcutChange::PlatformDefault),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(engine);
+        let saved = open().get_settings().unwrap();
+        assert!(saved.shortcut.is_none());
+        assert!(saved.always_paste_plain_text);
     }
 }

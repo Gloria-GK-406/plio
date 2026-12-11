@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import PasteCoreBridge
 import Testing
 
@@ -436,4 +437,134 @@ import Testing
     try await waitUntil { pasted.count == 1 }
     #expect(pasted.first?.1 == true)
     #expect(HotkeyShortcut.displayTokens(for: "cmd+opt+k") == ["⌥", "⌘", "K"])
+}
+
+@MainActor @Test func shortcutPreferencesRecordAndPersistFromTheRenderedPane() throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(),
+                                  register: { _ in }, login: { _ in })
+    let clear = HistoryClearAction(clear: {}, onError: { _ in Issue.record("意外的历史清除错误") })
+    let host = NSHostingView(rootView: SettingsView(model: model, historyAction: clear, authorize: {},
+                                                    selectedSection: .shortcuts))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    func recorder(in view: NSView) -> ShortcutRecorder.RecorderButton? {
+        if let button = view as? ShortcutRecorder.RecorderButton { return button }
+        return view.subviews.lazy.compactMap { recorder(in: $0) }.first
+    }
+    let button = try #require(recorder(in: host))
+    #expect(model.isDefaultShortcut)
+    button.performClick(nil)
+    #expect(button.isRecording)
+    let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40))
+    button.keyDown(with: key)
+    #expect(try store.engine.getSettings().shortcut == "cmd+k")
+    #expect(!model.isDefaultShortcut)
+    #expect(!button.isRecording)
+}
+
+@MainActor @Test func privacyPreferencesResolveInstalledAndMissingApps() throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(),
+                                  register: { _ in }, login: { _ in })
+    let ids = ["com.apple.finder", "org.example.missing-paste-test"]
+    for id in ids { try model.addIgnoredApp(id) }
+    let host = NSHostingView(rootView: SettingsView(
+        model: model, historyAction: HistoryClearAction(clear: {}, onError: { _ in }), authorize: {},
+        selectedSection: .privacy))
+    host.frame = CGRect(x: 0, y: 0, width: 700, height: 520)
+    host.layoutSubtreeIfNeeded()
+    let finder = model.ignoredAppDisplay(for: ids[0])
+    #expect(!finder.displayName.isEmpty && finder.icon != nil)
+    #expect(model.ignoredAppDisplay(for: ids[1]).icon == nil)
+    try model.removeIgnoredApp(ids[0])
+    #expect(try store.engine.getSettings().ignoredApps == [ids[1]])
+}
+
+@MainActor @Test func permissionGuideStaysInsideVisibleScreen() throws {
+    let screen = try #require(NSScreen.main)
+    let panel = AccessibilityDragPanel(bundleURL: Bundle.main.bundleURL)
+    panel.position(near: screen)
+    #expect(NSScreen.screens.contains { $0.visibleFrame.contains(panel.frame) })
+}
+
+@MainActor @Test func previewSharingCanBeDisabledAndEnabledAgain() {
+    let preview = PreviewPanelController()
+    preview.applySharingType(.none)
+    #expect(preview.panelForTesting.sharingType == .none)
+    preview.applySharingType(.readOnly)
+    #expect(preview.panelForTesting.sharingType == .readOnly)
+    #expect(!preview.isVisible)
+}
+
+@MainActor @Test func unsupportedWebLinkRendersFallbackAndClicksDismissOnlyWithoutDragging() throws {
+    let host = NSHostingView(rootView: LinkWebPreviewView(urlString: "file:///missing", domain: "本地",
+                                                          title: "本地链接", faviconURL: nil, onDismiss: {}))
+    host.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+    host.layoutSubtreeIfNeeded()
+    #expect(LinkWebPreviewView.previewableURL(from: "file:///missing") == nil)
+    #expect(LinkWebPreviewView.previewableURL(from: "https://example.org")?.host == "example.org")
+    var dismissals = 0
+    let web = PreviewClickWebView(frame: host.bounds)
+    web.onClickDismiss = { dismissals += 1 }
+    func mouse(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: 4), modifierFlags: [],
+                                        timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+                                        clickCount: 1, pressure: 1))
+    }
+    web.mouseDown(with: try mouse(.leftMouseDown, x: 0))
+    web.mouseUp(with: try mouse(.leftMouseUp, x: 12))
+    #expect(dismissals == 0)
+    web.mouseDown(with: try mouse(.leftMouseDown, x: 0))
+    web.mouseUp(with: try mouse(.leftMouseUp, x: 2))
+    #expect(dismissals == 1)
+}
+
+@MainActor @Test func commandFindRoutesToSearchAndEscapeReturnsToBrowsing() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                            appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .copied }
+    let controller = PastePanelController(viewModel: vm, frontmostPID: { nil })
+    controller.show()
+    defer { controller.hide(animated: false) }
+    await vm.queryTask?.value
+    let panel = try #require(controller.searchField.window as? PasteNonActivatingPanel)
+    func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags, _ text: String) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                      windowNumber: panel.windowNumber, context: nil, characters: text,
+                                      charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+    }
+    let find = try key(3, [.command], "f")
+    #expect(panel.performKeyEquivalent(with: find))
+    #expect(vm.focusState.searchState != nil)
+    #expect(!controller.handlePanelKeyDownForTesting(try key(40, [], "k")))
+    #expect(controller.handlePanelKeyDownForTesting(try key(53, [], "\u{1b}")))
+    #expect(vm.focusState.searchState == nil)
+    for arrow in [UInt16(123), 124] {
+        #expect(controller.handlePanelKeyDownForTesting(try key(arrow, [], "")))
+    }
+}
+
+@MainActor @Test func accessibilityShortcutChecksTrustBeforeOpeningSystemSettings() throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(),
+                                  register: { _ in }, login: { _ in })
+    let settings = SettingsWindowController(model: model, history: HistoryClearAction(clear: {}, onError: { _ in }))
+    var opened: [URL] = []
+    let open: (URL) -> Bool = { opened.append($0); return false }
+    try settings.openAccessibilitySettings(isTrusted: { true }, open: open)
+    #expect(opened.isEmpty && model.trusted)
+    #expect(throws: (any Error).self) {
+        try settings.openAccessibilitySettings(isTrusted: { false }, open: open)
+    }
+    #expect(opened == [HUDNotice.accessibilitySettingsURL])
+    #expect(!model.trusted)
 }

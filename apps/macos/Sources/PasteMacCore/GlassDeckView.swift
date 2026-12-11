@@ -27,10 +27,7 @@ struct GlassDeckView: View {
                 .padding(.horizontal, 16)
                 .offset(y: isDeckRevealed ? 0 : 10)
                 .opacity(isDeckRevealed ? 1 : 0)
-                .animation(
-                    reduceMotion ? nil : (viewModel.isDeckRevealed ? .spring(duration: 0.26, bounce: 0.0) : nil),
-                    value: viewModel.isDeckRevealed
-                )
+                .animation(deckRevealAnimation, value: viewModel.isDeckRevealed)
             deckContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -47,24 +44,33 @@ struct GlassDeckView: View {
         .coordinateSpace(name: "deck")
         .overlay(alignment: .topLeading) {
             if case let .searching(search) = viewModel.focusState, !viewModel.currentSuggestions.isEmpty {
-                GeometryReader { geometry in
-                    let width = min(268, max(0, geometry.size.width - 28))
-                    let left = min(max(14, searchBarLeft), geometry.size.width - width - 14)
-                    SuggestionPopoverView(
-                        suggestions: viewModel.currentSuggestions,
-                        highlightedID: search.highlightedSuggestionID,
-                        appIcons: viewModel.appIcons,
-                        imageCache: viewModel.imageCache,
-                        iconRevision: viewModel.iconRevision,
-                        onSelect: { viewModel.dispatch(.addToken($0.token)) }
-                    )
-                    .frame(width: width)
-                    .offset(x: left, y: 44)
-                    .transaction { $0.animation = nil }
-                }
+                suggestionPopover(for: search)
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: viewModel.focusState.searchState != nil)
+    }
+
+    private func suggestionPopover(for search: SearchState) -> some View {
+        GeometryReader { geometry in
+            let width = min(268, max(0, geometry.size.width - 28))
+            let left = min(max(14, searchBarLeft), geometry.size.width - width - 14)
+            SuggestionPopoverView(
+                suggestions: viewModel.currentSuggestions,
+                highlightedID: search.highlightedSuggestionID,
+                appIcons: viewModel.appIcons,
+                imageCache: viewModel.imageCache,
+                iconRevision: viewModel.iconRevision,
+                onSelect: { viewModel.dispatch(.addToken($0.token)) }
+            )
+            .frame(width: width)
+            .offset(x: left, y: 44)
+            .transaction { $0.animation = nil }
+        }
+    }
+
+    private var deckRevealAnimation: Animation? {
+        guard !reduceMotion, viewModel.isDeckRevealed else { return nil }
+        return .spring(duration: 0.26, bounce: 0)
     }
 
     private var topBar: some View {
@@ -205,20 +211,24 @@ struct GlassDeckView: View {
         .frame(height: isExpanded ? 32 : 1)
         .background {
             if isExpanded {
-                Capsule()
-                    .fill(colorScheme == .dark ? Color(white: 0.20, opacity: 0.96) : Color.white.opacity(0.96))
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.accentColor.opacity(0.82), lineWidth: 1.5)
-                    )
-                    .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+                searchFieldBackground
             }
         }
         .opacity(isExpanded ? 1 : 0)
         .allowsHitTesting(isExpanded)
         .accessibilityHidden(!isExpanded)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { searchBarLeft = $0 }
+    }
+
+    private var searchFieldBackground: some View {
+        Capsule()
+            .fill(colorScheme == .dark ? Color(white: 0.20, opacity: 0.96) : Color.white.opacity(0.96))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.accentColor.opacity(0.82), lineWidth: 1.5)
+            )
+            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
     }
 
     private func searchFieldView(
@@ -425,6 +435,13 @@ struct GlassDeckView: View {
     }
 }
 
+private extension SearchToken {
+    @MainActor func appIcon(loaded: NSImage?, cache: ImageMemoryCache) -> NSImage? {
+        guard case let .sourceApp(id, _) = self else { return nil }
+        return loaded ?? cache.cachedOrLiveAppIcon(bundleID: id)
+    }
+}
+
 private struct SearchTokenPill: View {
     let token: SearchToken
     let appIcons: AppIconCache
@@ -433,14 +450,6 @@ private struct SearchTokenPill: View {
     let onRemove: () -> Void
 
     @State private var loadedAppIcon: NSImage?
-
-    private var resolvedAppIcon: NSImage? {
-        if let loadedAppIcon { return loadedAppIcon }
-        if case let .sourceApp(id, _) = token {
-            return imageCache.cachedOrLiveAppIcon(bundleID: id)
-        }
-        return nil
-    }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -479,7 +488,7 @@ private struct SearchTokenPill: View {
             Image(systemName: kind.symbolName)
                 .font(.system(size: 10.5, weight: .semibold))
         case .sourceApp:
-            if let appIcon = resolvedAppIcon {
+            if let appIcon = token.appIcon(loaded: loadedAppIcon, cache: imageCache) {
                 Image(nsImage: appIcon)
                     .resizable()
                     .scaledToFit()
@@ -551,14 +560,6 @@ private struct SuggestionRowView: View {
     @State private var loadedAppIcon: NSImage?
     @State private var isHovered = false
 
-    private var resolvedAppIcon: NSImage? {
-        if let loadedAppIcon { return loadedAppIcon }
-        if case let .sourceApp(id, _) = suggestion.token {
-            return imageCache.cachedOrLiveAppIcon(bundleID: id)
-        }
-        return nil
-    }
-
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 9) {
@@ -573,8 +574,7 @@ private struct SuggestionRowView: View {
             }
             .padding(.horizontal, 9)
             .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .leading)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .selectableRowBackground(rowBackground)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -608,19 +608,24 @@ private struct SuggestionRowView: View {
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
         case .sourceApp:
-            if let appIcon = resolvedAppIcon {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 20, height: 20)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            } else {
-                Image(systemName: "app.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(isHighlighted ? .white : .secondary)
-                    .frame(width: 20, height: 20)
-            }
+            sourceAppIcon
+        }
+    }
+
+    @ViewBuilder
+    private var sourceAppIcon: some View {
+        if let appIcon = suggestion.token.appIcon(loaded: loadedAppIcon, cache: imageCache) {
+            Image(nsImage: appIcon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 20, height: 20)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        } else {
+            Image(systemName: "app.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(isHighlighted ? .white : .secondary)
+                .frame(width: 20, height: 20)
         }
     }
 

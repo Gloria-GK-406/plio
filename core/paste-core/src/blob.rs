@@ -34,6 +34,10 @@ impl Blobs {
         write_atomic(&path, data)?;
         Ok(hash)
     }
+    pub fn put_optional(&self, data: Option<&[u8]>) -> Result<Option<String>> {
+        data.map(|bytes| self.put(bytes)).transpose()
+    }
+
     pub fn sweep(&self, live: &HashSet<String>) -> Result<()> {
         visit_entries(&self.0, |shard| {
             let name = shard.file_name();

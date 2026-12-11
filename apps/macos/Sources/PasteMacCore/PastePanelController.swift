@@ -221,6 +221,18 @@ public final class PastePanelController {
         revealTask = nil
     }
 
+    private func scheduleCardReveal() {
+        let revealGeneration = viewModel.revealGeneration
+        revealTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard let self, !Task.isCancelled,
+                  self.viewModel.revealGeneration == revealGeneration,
+                  self.viewModel.focusState.isVisible else { return }
+            self.viewModel.commitRevealAnimation()
+            self.revealTask = nil
+        }
+    }
+
     public func show() {
         let wasVisible = panel.isVisible
         invalidatePendingHide()
@@ -233,15 +245,14 @@ public final class PastePanelController {
 
         viewModel.openPanel(targetPID: frontmostPID())
         latchHeldSummonModifiers(initialModifierFlags())
-        installOutsideClickMonitor()
 
         if reduceMotion() {
             viewModel.completeRevealImmediately()
             panel.setFrame(targetFrame, display: true)
-            panel.contentView?.layoutSubtreeIfNeeded()
             panel.alphaValue = 1
             panel.orderFrontRegardless()
             panel.makeKey()
+            installOutsideClickMonitor()
             repositionLiveHUDIfNeeded(on: activeScreen, panelFrame: targetFrame)
             return
         }
@@ -258,12 +269,12 @@ public final class PastePanelController {
             let slideDistance = PanelLayoutGeometry.slideOffset(for: targetFrame, hasScreenBelow: hasScreenBelow)
             let startFrame = targetFrame.offsetBy(dx: 0, dy: -slideDistance)
             panel.setFrame(startFrame, display: false)
-            panel.contentView?.layoutSubtreeIfNeeded()
-            panel.alphaValue = 0
+            panel.alphaValue = 0.85
         }
 
         panel.orderFrontRegardless()
         panel.makeKey()
+        installOutsideClickMonitor()
         repositionLiveHUDIfNeeded(on: activeScreen, panelFrame: targetFrame)
 
         NSAnimationContext.runAnimationGroup { context in
@@ -275,15 +286,7 @@ public final class PastePanelController {
         }
 
         if !isInterruptingHide {
-            let revealGeneration = viewModel.revealGeneration
-            revealTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-                guard let self, !Task.isCancelled,
-                      self.viewModel.revealGeneration == revealGeneration,
-                      self.viewModel.focusState.isVisible else { return }
-                self.viewModel.commitRevealAnimation()
-                self.revealTask = nil
-            }
+            scheduleCardReveal()
         }
     }
 
@@ -433,17 +436,13 @@ public final class PastePanelController {
     private func handleCommandKey(_ event: NSEvent) -> Bool {
         if handleQuickPasteKey(event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else {
-            return false
+        let shortcutFlags = flags.intersection([.command, .control, .option, .shift])
+        guard shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
+        if case .browsing = viewModel.focusState {
+            viewModel.dispatch(.activateSearch(initialText: nil))
+            searchFieldBridge.focus(in: panel)
         }
-        if event.keyCode == UInt16(kVK_ANSI_F), !flags.contains(.shift) {
-            if case .browsing = viewModel.focusState {
-                viewModel.dispatch(.activateSearch(initialText: nil))
-                searchFieldBridge.focus(in: panel)
-            }
-            return true
-        }
-        return false
+        return true
     }
 
     private func handlePanelKeyDown(_ event: NSEvent) -> Bool {
@@ -451,7 +450,7 @@ public final class PastePanelController {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch viewModel.focusState {
         case .previewing:
-            if event.keyCode == UInt16(kVK_Escape) || event.keyCode == UInt16(kVK_Space) {
+            if [UInt16(kVK_Escape), UInt16(kVK_Space)].contains(event.keyCode) {
                 viewModel.dispatch(.closePreview)
                 return true
             }
@@ -543,15 +542,9 @@ final class PasteNonActivatingPanel: NSPanel {
     }
 
     private func handleHorizontalWheelScroll(_ event: NSEvent) -> Bool {
+        guard shouldRedirectWheel(event), let contentView else { return false }
         let verticalDelta = event.scrollingDeltaY
-        let horizontalDelta = event.scrollingDeltaX
-        guard abs(verticalDelta) > abs(horizontalDelta), let contentView else { return false }
-        // Let AppKit keep control of horizontal gestures and their momentum.
-        if horizontalDelta != 0, !event.phase.isEmpty || !event.momentumPhase.isEmpty { return false }
-        let windowPoint = event.window == nil ? convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
-        let hitPoint = contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint
-        let hitView = contentView.hitTest(hitPoint)
-        guard let scrollView = (hitView as? NSScrollView) ?? hitView?.enclosingScrollView,
+        guard let scrollView = scrollView(at: event, in: contentView),
               let documentView = scrollView.documentView else { return false }
         let clipView = scrollView.contentView
         guard documentView.bounds.width > clipView.bounds.width,
@@ -563,6 +556,20 @@ final class PasteNonActivatingPanel: NSPanel {
         clipView.scroll(to: clipView.constrainBoundsRect(proposedBounds).origin)
         scrollView.reflectScrolledClipView(clipView)
         return true
+    }
+
+    private func shouldRedirectWheel(_ event: NSEvent) -> Bool {
+        let horizontal = event.scrollingDeltaX
+        guard abs(event.scrollingDeltaY) > abs(horizontal) else { return false }
+        // Keep diagonal trackpad gestures and momentum on their native AppKit path.
+        return horizontal == 0 || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+    }
+
+    private func scrollView(at event: NSEvent, in contentView: NSView) -> NSScrollView? {
+        let windowPoint = event.window == nil ? convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
+        let hitPoint = contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint
+        let hitView = contentView.hitTest(hitPoint)
+        return (hitView as? NSScrollView) ?? hitView?.enclosingScrollView
     }
 
     var onCommandKey: ((NSEvent) -> Bool)?

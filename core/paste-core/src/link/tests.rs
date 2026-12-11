@@ -180,14 +180,17 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         ..Default::default()
     };
     engine.ingest(snapshot.clone()).unwrap();
-    events.recv().unwrap();
+    events.try_recv().expect("ingest must emit an item update");
     assert!(events.recv_timeout(Duration::from_millis(80)).is_err());
     assert!(requests.lock().unwrap().is_empty());
     enabled(true);
     let IngestResult::Bumped(card) = engine.ingest(snapshot).unwrap() else {
         panic!("expected bump")
     };
-    assert_eq!(events.recv().unwrap(), card);
+    assert_eq!(
+        events.try_recv().expect("ingest must emit an item update"),
+        card
+    );
     // A second engine/GC owns the SQLite writer slot while the network finishes.
     // Publishing the CAS file before acquiring that slot would expose it to sweep.
     let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -250,7 +253,7 @@ fn three_second_deadline_includes_icon_and_ingest_does_not_wait() {
             ..Default::default()
         })
         .unwrap();
-    events.recv().unwrap();
+    events.try_recv().expect("ingest must emit an item update");
     assert!(start.elapsed() < Duration::from_millis(500));
     assert!(events.recv_timeout(Duration::from_millis(3700)).is_err());
     assert_eq!(requests.lock().unwrap().len(), 2);

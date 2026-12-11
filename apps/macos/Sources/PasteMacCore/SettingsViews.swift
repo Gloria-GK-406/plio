@@ -35,7 +35,7 @@ struct SettingsView: View {
     let historyAction: HistoryClearAction
     let authorize: () throws -> Void
 
-    @State private var selectedSection: SettingsSection = .general
+    @State var selectedSection: SettingsSection = .general
     @State private var errorMessage: String?
     @State private var confirmClear = false
     @State private var isRecordingShortcut = false
@@ -46,7 +46,6 @@ struct SettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum ShortcutFeedback: Equatable {
-        case info(String)
         case success(String)
         case error(String)
     }
@@ -456,7 +455,6 @@ struct SettingsView: View {
     private var activeShortcutFeedback: (iconName: String, text: String, color: Color)? {
         if let shortcutFeedback {
             switch shortcutFeedback {
-            case let .info(text): return ("info.circle", text, .secondary)
             case let .success(text): return ("checkmark.circle.fill", text, .green)
             case let .error(text): return ("exclamationmark.circle.fill", text, .red)
             }
@@ -622,12 +620,19 @@ struct SettingsView: View {
         picker.directoryURL = URL(fileURLWithPath: "/Applications")
         picker.allowsMultipleSelection = true
         if picker.runModal() == .OK {
-            for url in picker.urls {
+            picker.urls.forEach { url in
                 attempt {
                     try model.addIgnoredApp(Bundle(url: url)?.bundleIdentifier ?? "")
                 }
             }
         }
+    }
+}
+
+extension View {
+    func selectableRowBackground(_ color: Color) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return background(color, in: shape).contentShape(shape)
     }
 }
 
@@ -641,6 +646,10 @@ private struct SidebarNavRow: View {
 
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
+
+    private var badgeSymbol: String {
+        section == .permissions && !trusted ? "exclamationmark.shield.fill" : section.symbolName
+    }
 
     private var badgeGradient: [Color] {
         switch section {
@@ -665,7 +674,7 @@ private struct SidebarNavRow: View {
                     )
                     .frame(width: 22, height: 22)
                     .overlay {
-                        Image(systemName: section == .permissions && !trusted ? "exclamationmark.shield.fill" : section.symbolName)
+                        Image(systemName: badgeSymbol)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
                     }
@@ -690,11 +699,7 @@ private struct SidebarNavRow: View {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
-            .background(
-                rowBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .selectableRowBackground(rowBackground)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -814,6 +819,8 @@ private struct ShortcutKeycapRecorder: View {
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
 
+    private var emphasized: Bool { isRecording || hasError }
+
     var body: some View {
         ZStack {
             HStack(spacing: 4) {
@@ -835,16 +842,14 @@ private struct ShortcutKeycapRecorder: View {
             .background(pillBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(pillBorderColor, lineWidth: isRecording || hasError ? 1.5 : 0.5)
+                    .strokeBorder(pillBorderColor, lineWidth: emphasized ? 1.5 : 0.5)
             )
-            .shadow(color: pillRingColor, radius: isRecording || hasError ? 3 : 0)
+            .shadow(color: pillRingColor, radius: emphasized ? 3 : 0)
 
             ShortcutRecorder(
                 isRecording: isRecording,
                 onRecordingChanged: { recording in
-                    if isRecording != recording {
-                        isRecording = recording
-                    }
+                    isRecording = recording
                 },
                 reject: onReject,
                 record: onRecord

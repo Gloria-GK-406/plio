@@ -130,6 +130,7 @@ public final class AppCoordinator {
         status = StatusBarController(coordinator: self)
         applySettings(settings)
         reflectPause(paused)
+        _ = preparePanel()
         do { try hotkeys.register(settings.shortcut) }
         catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
         do { try LaunchAtLoginManager.apply(enabled: settings.launchAtLogin) }
@@ -148,14 +149,17 @@ public final class AppCoordinator {
     }
 
     public func togglePanel() {
-        if panel == nil {
-            let controller = PastePanelController(viewModel: panelViewModel) { [weak self] card in
-                self?.onRequestPreview(card)
-            }
-            controller.applySettings(monitor.settings)
-            panel = controller
+        preparePanel().toggle()
+    }
+
+    private func preparePanel() -> PastePanelController {
+        if let panel { return panel }
+        let controller = PastePanelController(viewModel: panelViewModel) { [weak self] card in
+            self?.onRequestPreview(card)
         }
-        panel?.toggle()
+        controller.applySettings(monitor.settings)
+        panel = controller
+        return controller
     }
 
     private func applySettings(_ settings: Settings) {

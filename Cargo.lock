@@ -1291,6 +1291,7 @@ name = "paste-ffi"
 version = "0.1.0"
 dependencies = [
  "paste-core",
+ "tempfile",
  "uniffi",
 ]
 

@@ -68,11 +68,10 @@ public struct HotkeyShortcut: Equatable {
     static func displayTokens(for configuration: String?) -> [String] {
         let raw = configuration ?? "⇧⌘V"
         guard let parsed = try? parse(raw) else { return ["⇧", "⌘", "V"] }
-        var tokens: [String] = []
-        if parsed.modifiers & UInt32(controlKey) != 0 { tokens.append("⌃") }
-        if parsed.modifiers & UInt32(optionKey) != 0 { tokens.append("⌥") }
-        if parsed.modifiers & UInt32(shiftKey) != 0 { tokens.append("⇧") }
-        if parsed.modifiers & UInt32(cmdKey) != 0 { tokens.append("⌘") }
+        let modifiers = [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")]
+        var tokens = modifiers.compactMap { mask, label in
+            parsed.modifiers & UInt32(mask) != 0 ? label : nil
+        }
         if let keyName = keys.first(where: { UInt32($0.value) == parsed.keyCode })?.key {
             let label = switch keyName {
             case "space": "Space"
