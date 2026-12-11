@@ -98,7 +98,7 @@ public final class PastePanelController {
         self.waitForFade = waitForFade
         let initialSharingType: NSWindow.SharingType = viewModel.showDuringScreenSharing ? .readOnly : .none
         panel = Self.makeDeckPanel(
-            frame: NSRect(x: 0, y: 0, width: 1280, height: PanelLayoutGeometry.panelHeight),
+            frame: PanelLayoutGeometry.panelFrame(for: NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)),
             sharingType: initialSharingType,
             viewModel: viewModel,
             fieldBridge: searchFieldBridge
@@ -187,6 +187,8 @@ public final class PastePanelController {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         glassView.contentView = hosting
         panel.contentView = glassView
+        // Resolve the initial SwiftUI layout while the panel is still offscreen.
+        glassView.layoutSubtreeIfNeeded()
         return panel
     }
 
@@ -243,17 +245,14 @@ public final class PastePanelController {
         let targetFrame = PanelLayoutGeometry.panelFrame(for: screenFrame)
         restingPanelFrame = targetFrame
 
-        viewModel.openPanel(targetPID: frontmostPID())
-        latchHeldSummonModifiers(initialModifierFlags())
+        let targetPID = frontmostPID()
+        let heldModifiers = initialModifierFlags()
 
         if reduceMotion() {
             viewModel.completeRevealImmediately()
             panel.setFrame(targetFrame, display: true)
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
-            panel.makeKey()
-            installOutsideClickMonitor()
-            repositionLiveHUDIfNeeded(on: activeScreen, panelFrame: targetFrame)
+            presentPanel(on: activeScreen, frame: targetFrame, targetPID: targetPID, heldModifiers: heldModifiers)
             return
         }
 
@@ -272,10 +271,7 @@ public final class PastePanelController {
             panel.alphaValue = 0.85
         }
 
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        installOutsideClickMonitor()
-        repositionLiveHUDIfNeeded(on: activeScreen, panelFrame: targetFrame)
+        presentPanel(on: activeScreen, frame: targetFrame, targetPID: targetPID, heldModifiers: heldModifiers)
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.22
@@ -288,6 +284,19 @@ public final class PastePanelController {
         if !isInterruptingHide {
             scheduleCardReveal()
         }
+    }
+
+    private func presentPanel(
+        on screen: NSScreen?, frame: CGRect, targetPID: pid_t?, heldModifiers: NSEvent.ModifierFlags
+    ) {
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        // Present the panel chrome before laying out a new session’s card list.
+        CATransaction.flush()
+        viewModel.openPanel(targetPID: targetPID)
+        latchHeldSummonModifiers(heldModifiers)
+        installOutsideClickMonitor()
+        repositionLiveHUDIfNeeded(on: screen, panelFrame: frame)
     }
 
     private func repositionLiveHUDIfNeeded(on screen: NSScreen?, panelFrame: CGRect) {
