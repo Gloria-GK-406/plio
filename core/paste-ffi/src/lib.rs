@@ -95,6 +95,9 @@ impl PasteEngine {
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         self.0.list_source_apps()
     }
+    pub fn record_item_pasted(&self, id: String) -> Result<()> {
+        self.0.record_item_pasted(&id)
+    }
     pub fn load_item_detail(&self, id: String) -> Result<ItemDetail> {
         self.0.load_item_detail(&id)
     }

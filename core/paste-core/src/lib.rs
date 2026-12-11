@@ -139,6 +139,25 @@ impl PasteEngine {
         query::apps(&*self.db()?)
     }
 
+    /// Moves a pasted item to the front and refreshes its retention timestamp.
+    pub fn record_item_pasted(&self, id: &str) -> Result<()> {
+        let changed = {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let stamp = storage::newest_time(&tx, id, now()?)?;
+            let changed = tx.execute(
+                "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
+                params![stamp, id],
+            )?;
+            tx.commit()?;
+            changed
+        };
+        if changed > 0 {
+            self.notify_history();
+        }
+        Ok(())
+    }
+
     /// Returned paths are owned by the history and may be removed after deletion and GC.
     pub fn load_item_detail(&self, id: &str) -> Result<ItemDetail> {
         self.load_detail_with_probe(id, Path::try_exists)

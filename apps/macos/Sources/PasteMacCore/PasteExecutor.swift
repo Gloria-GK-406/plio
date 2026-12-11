@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import OSLog
 import PasteCoreBridge
 import UniformTypeIdentifiers
 
@@ -59,13 +60,13 @@ public final class PasteExecutor {
             if settings.soundEnabled { SoundFeedback.copy.play() }
             return .copied
         }
-        return try await sendIfTargetUnchanged(
-            version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
+        return try await pasteIfTargetUnchanged(
+            id: id, version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
         )
     }
 
-    private func sendIfTargetUnchanged(
-        version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
+    private func pasteIfTargetUnchanged(
+        id: String, version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
     ) async throws -> PasteOutcome {
         guard isTrusted() else { return .copiedNeedsAccessibilityPermission }
         try await Task.sleep(for: .milliseconds(30))
@@ -73,6 +74,8 @@ public final class PasteExecutor {
         guard isCurrent(), let target, frontmostPID() == target else { return .copiedTargetChanged }
         try sendPaste()
         if soundEnabled { SoundFeedback.paste.play() }
+        do { try await engine.recordItemPastedOffMain(id: id) }
+        catch { Logger.paste.error("Could not update pasted item recency: \(error.localizedDescription)") }
         return .pasted
     }
 
