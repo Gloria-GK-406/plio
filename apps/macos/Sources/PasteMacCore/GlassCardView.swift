@@ -12,6 +12,7 @@ struct GlassCardView: View {
     let isPlainTextMode: Bool
     let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
     let isSelected: Bool
+    let isDragging: Bool
     let dataSource: any PanelDataSource
     let appIcons: AppIconCache
     let imageCache: ImageMemoryCache
@@ -50,7 +51,10 @@ struct GlassCardView: View {
             .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                CardDragSource(card: card, source: dataSource, isPlainTextShortcut: isPlainTextShortcut,
+                CardDragSource(card: card, source: dataSource, dragCoordinator: model.dragCoordinator,
+                               canStartDrag: { !model.focusState.hasModalFocus },
+                               allowsInternalOnlyDrag: { !model.pinboards.isEmpty },
+                               isPlainTextShortcut: isPlainTextShortcut,
                                onSelect: onSelect, onDoubleClick: onPaste,
                                onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
             }
@@ -98,7 +102,9 @@ struct GlassCardView: View {
         .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
         .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
         .offset(y: isCardRevealed ? 0 : 24)
-        .opacity(isCardRevealed ? 1 : 0)
+        .scaleEffect(isDragging && !reduceMotion ? 0.94 : 1.0)
+        .opacity(isCardRevealed ? (isDragging ? 0.34 : 1) : 0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.10), value: isDragging)
         .animation(revealAnimation, value: isRevealed)
     }
 

@@ -138,6 +138,9 @@ public final class PastePanelController {
     var panelFrame: CGRect { panel.frame }
     var hudFrame: CGRect { hudController.frame }
     var searchField: FocusableSearchTextField { searchFieldBridge.field }
+    var dropContainerForTesting: DeckDropContainerView? {
+        (panel.contentView as? NSGlassEffectView)?.contentView as? DeckDropContainerView
+    }
 
     func applySettings(_ settings: PasteCoreBridge.Settings) {
         let sharingType: NSWindow.SharingType = settings.showDuringScreenSharing ? .readOnly : .none
@@ -179,13 +182,21 @@ public final class PastePanelController {
         let glassView = NSGlassEffectView()
         glassView.style = .regular
         glassView.cornerRadius = PanelLayoutGeometry.panelCornerRadius
+        let dropContainer = DeckDropContainerView(viewModel: viewModel, coordinator: viewModel.dragCoordinator)
         let hosting = NSHostingView(rootView: GlassDeckView(viewModel: viewModel, fieldBridge: fieldBridge))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         hosting.wantsLayer = true
         hosting.layer?.cornerRadius = PanelLayoutGeometry.panelCornerRadius
         hosting.layer?.masksToBounds = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        glassView.contentView = hosting
+        dropContainer.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: dropContainer.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: dropContainer.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: dropContainer.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: dropContainer.bottomAnchor)
+        ])
+        glassView.contentView = dropContainer
         panel.contentView = glassView
         // Resolve the initial SwiftUI layout while the panel is still offscreen.
         glassView.layoutSubtreeIfNeeded()
@@ -787,11 +798,22 @@ private struct HUDToastView: View {
     let notice: HUDNotice
     let onAction: () -> Void
 
+    private var hudIconName: String {
+        if notice.actionURL != nil { return "hand.raised.circle.fill" }
+        if notice == .alreadyInPinboard { return "pin.circle.fill" }
+        return "exclamationmark.triangle.fill"
+    }
+
+    private var hudIconColor: Color {
+        if notice.actionURL != nil || notice == .alreadyInPinboard { return Color.accentColor }
+        return .orange
+    }
+
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: notice.actionURL != nil ? "hand.raised.circle.fill" : "exclamationmark.triangle.fill")
+            Image(systemName: hudIconName)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(notice.actionURL != nil ? Color.accentColor : .orange)
+                .foregroundStyle(hudIconColor)
 
             Text(notice.message)
                 .font(.system(size: 12.5, weight: .medium))

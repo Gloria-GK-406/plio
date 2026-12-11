@@ -26,6 +26,7 @@ public struct HUDNotice: Equatable, Sendable {
 
     public static let missingFiles = HUDNotice(message: "文件已失效，无法粘贴")
     public static let noPlainText = HUDNotice(message: "当前项目不支持纯文本粘贴")
+    public static let alreadyInPinboard = HUDNotice(message: "已在此分组中")
 }
 
 public enum PanelEmptyState: Equatable, Sendable {
@@ -60,12 +61,14 @@ public final class PanelViewModel: EngineEventReceiver {
     public let dataSource: any PanelDataSource
     public let appIcons: AppIconCache
     public let imageCache: ImageMemoryCache
+    public let dragCoordinator = DeckDragCoordinator()
 
     public private(set) var focusState: PanelFocusState = .hidden
     public private(set) var activeDeck: DeckSelection = .history
     public private(set) var deckTransitionDirection = 0
     public private(set) var pinboards: [Pinboard] = []
     private var pinboardRefresh: Task<Void, Never>?
+    private var pinboardsGeneration: UInt64 = 0
     private var mutationTail: Task<Void, Never>?
     private var mutationSequence: UInt64 = 0
     public private(set) var cards: [CardSummary] = []
@@ -114,6 +117,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private var currentFilterVersion: UInt64 = 0
     private var loadedItemCount = 0
     private var loadedFilterVersion: UInt64 = 0
+    private var loadedScope: QueryScope = .history
     private var reloadSequence: UInt64 = 0
     private var loadedReloadSequence: UInt64 = 0
     private var pendingResetToFirst: Bool = false
@@ -148,6 +152,17 @@ public final class PanelViewModel: EngineEventReceiver {
         loadedFilterVersion == currentFilterVersion
     }
 
+    public var canReorderActivePinboard: Bool {
+        guard case let .pinboard(boardID) = activeDeck,
+              !focusState.hasModalFocus,
+              focusState.searchState?.hasActiveFilters != true,
+              isCurrentPageReady,
+              loadedScope == .pinboard(id: boardID) else {
+            return false
+        }
+        return true
+    }
+
     public var currentQueryFilter: QueryFilter {
         (focusState.searchState ?? SearchState()).queryFilter(activeDeck: activeDeck)
     }
@@ -155,6 +170,13 @@ public final class PanelViewModel: EngineEventReceiver {
     var showsPinboardDots: Bool {
         if case .pinboard = (focusState.searchState?.scope ?? .activeDeck).resolve(activeDeck) { return false }
         return true
+    }
+
+    var activeDeckScopeTitle: String {
+        switch activeDeck {
+        case .history: "剪贴板历史"
+        case let .pinboard(id): pinboards.first { $0.id == id }?.name ?? "当前分组"
+        }
     }
 
     public var currentSuggestions: [SearchSuggestion] {
@@ -173,6 +195,8 @@ public final class PanelViewModel: EngineEventReceiver {
     public func openPanel(targetPID: pid_t? = nil) {
         self.targetPID = targetPID
         sessionGeneration &+= 1
+        dragCoordinator.endCardDrag()
+        dragCoordinator.cancelDropPulse()
         if activeDeck != .history { cards = [] }
         activeDeck = .history
         deckTransitionDirection = 0
@@ -184,6 +208,8 @@ public final class PanelViewModel: EngineEventReceiver {
 
     public func closePanel() {
         sessionGeneration &+= 1
+        dragCoordinator.endCardDrag()
+        dragCoordinator.cancelDropPulse()
         queryTask?.cancel()
         loadMoreTask?.cancel()
         pendingResetToFirst = false
@@ -282,6 +308,7 @@ public final class PanelViewModel: EngineEventReceiver {
             nextCursor = nil
             pendingResetToFirst = true
             userOverrodeSelectionInCurrentGeneration = false
+            dragCoordinator.clearTarget()
         }
         let sequence = reloadSequence
         let targetFilterVersion = currentFilterVersion
@@ -289,6 +316,7 @@ public final class PanelViewModel: EngineEventReceiver {
         if reason == .preserveSelection && isCurrentPageReady {
             filter.limit = max(filter.limit, UInt32(clamping: loadedItemCount))
         }
+        let scope = filter.scope
         queryTask?.cancel()
         loadMoreTask?.cancel()
         loadMoreTask = nil
@@ -296,7 +324,7 @@ public final class PanelViewModel: EngineEventReceiver {
             guard let self else { return }
             do {
                 let page = try await self.dataSource.queryCards(filter: filter)
-                self.applyLoadedPage(page, sequence: sequence, filterVersion: targetFilterVersion)
+                self.applyLoadedPage(page, sequence: sequence, filterVersion: targetFilterVersion, scope: scope)
             } catch {
                 guard !Task.isCancelled, self.reloadSequence == sequence else { return }
                 if self.isCurrentPageReady { self.loadedReloadSequence = sequence }
@@ -306,12 +334,14 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
-    private func applyLoadedPage(_ page: CardPage, sequence: UInt64, filterVersion: UInt64) {
+    private func applyLoadedPage(_ page: CardPage, sequence: UInt64, filterVersion: UInt64, scope: QueryScope) {
         guard !Task.isCancelled, reloadSequence == sequence else { return }
         lastQueryError = nil
         loadedReloadSequence = sequence
         loadedFilterVersion = filterVersion
+        loadedScope = scope
         cards = page.items
+        dragCoordinator.pruneCardFrames(keeping: Set(cards.map(\.id)))
         loadedItemCount = cards.count
         nextCursor = page.nextCursor
         hasLoadedOnce = true
@@ -478,14 +508,14 @@ public final class PanelViewModel: EngineEventReceiver {
                 return
             }
         }
-        if focusState.isVisible {
+        if focusState.isVisible, mutationTail == nil {
             reloadCards(reason: .preserveSelection)
             refreshSourceApps()
         }
     }
 
     public func engineDidChangeHistory() {
-        if focusState.isVisible {
+        if focusState.isVisible, mutationTail == nil {
             refreshPinboards()
             reloadCards(reason: .preserveSelection)
             refreshSourceApps()
@@ -551,20 +581,26 @@ public final class PanelViewModel: EngineEventReceiver {
     private func switchDeck(_ deck: DeckSelection) {
         let choices = decks
         deckTransitionDirection = ((choices.firstIndex(of: deck) ?? 0) - (choices.firstIndex(of: activeDeck) ?? 0)).signum()
+        dragCoordinator.endCardDrag()
         activeDeck = deck
         cards = []
         reloadCards(reason: .resetToFirst)
     }
 
     private func refreshPinboards() {
+        pinboardsGeneration &+= 1
+        let generation = pinboardsGeneration
         pinboardRefresh?.cancel()
-        pinboardRefresh = Task {
+        pinboardRefresh = Task { [weak self] in
+            guard let self else { return }
             do {
-                let fresh = try await dataSource.listPinboards()
-                guard !Task.isCancelled, focusState.isVisible else { return }
-                applyPinboards(fresh)
+                let fresh = try await self.dataSource.listPinboards()
+                guard !Task.isCancelled, self.pinboardsGeneration == generation, self.focusState.isVisible else { return }
+                self.applyPinboards(fresh)
             } catch {
-                if !Task.isCancelled { presentHUD(.init(message: "读取分组失败：\(error.localizedDescription)")) }
+                if !Task.isCancelled, self.pinboardsGeneration == generation {
+                    self.presentHUD(.init(message: "读取分组失败：\(error.localizedDescription)"))
+                }
             }
         }
     }
@@ -572,6 +608,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private func applyPinboards(_ fresh: [Pinboard]) {
         let previous = pinboards
         pinboards = fresh
+        dragCoordinator.prunePinboardFrames(keeping: Set(fresh.map(\.id)))
         if case let .pinboard(id) = activeDeck, !fresh.contains(where: { $0.id == id }) {
             let oldIndex = previous.firstIndex { $0.id == id } ?? 0
             let neighbor = fresh.isEmpty ? nil : fresh[min(oldIndex, fresh.count - 1)]
@@ -646,13 +683,49 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     func reorderPinboards(ids: [String]) {
+        pinboardsGeneration &+= 1
+        pinboardRefresh?.cancel()
+        pinboardRefresh = nil
+        let order = ids.compactMap { id in pinboards.first { $0.id == id } }
+        if Set(order.map(\.id)).count == pinboards.count, order.count == pinboards.count {
+            pinboards = order
+        }
         mutate {
-            let order = ids.compactMap { id in self.pinboards.first { $0.id == id } }
-            if Set(order.map(\.id)).count == self.pinboards.count, order.count == self.pinboards.count {
-                self.pinboards = order
-            }
             try await self.dataSource.reorderPinboards(ids: ids)
         }
+    }
+
+    public func pinCardFromDrag(cardID: String, to boardID: String) {
+        let alreadyKnown = cards.first(where: { $0.id == cardID })?.pinboardIds.contains(boardID) == true
+        if !alreadyKnown {
+            if let index = cards.firstIndex(where: { $0.id == cardID }) {
+                cards[index].pinboardIds.append(boardID)
+            }
+            dragCoordinator.triggerDropPulse(pinboardID: boardID)
+        }
+        mutate {
+            do {
+                let added = try await self.dataSource.pinItem(pinboardId: boardID, itemId: cardID)
+                if !added {
+                    self.dragCoordinator.cancelDropPulse()
+                    self.presentHUD(.alreadyInPinboard)
+                } else if alreadyKnown {
+                    self.dragCoordinator.triggerDropPulse(pinboardID: boardID)
+                }
+            } catch {
+                self.dragCoordinator.cancelDropPulse()
+                throw error
+            }
+        }
+    }
+
+    public func moveCardInActivePinboard(cardID: String, to index: Int) {
+        guard canReorderActivePinboard,
+              case let .pinboard(boardID) = activeDeck,
+              let from = cards.firstIndex(where: { $0.id == cardID }) else { return }
+        let clamped = min(max(0, index), max(0, cards.count - 1))
+        guard clamped != from else { return }
+        movePinboardItem(boardID: boardID, cardID: cardID, toIndex: UInt32(clamped))
     }
 
     func setPinned(_ pinned: Bool, boardID: String, cardID: String) {
@@ -672,12 +745,18 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     func movePinboardItem(boardID: String, cardID: String, toIndex: UInt32) {
+        if currentQueryFilter.scope == .pinboard(id: boardID),
+           let from = cards.firstIndex(where: { $0.id == cardID }) {
+            let card = cards.remove(at: from)
+            cards.insert(card, at: min(Int(toIndex), cards.count))
+            reloadSequence &+= 1
+            queryTask?.cancel()
+            queryTask = nil
+            loadMoreTask?.cancel()
+            loadMoreTask = nil
+            nextCursor = nil
+        }
         mutate {
-            if self.currentQueryFilter.scope == .pinboard(id: boardID),
-               let from = self.cards.firstIndex(where: { $0.id == cardID }) {
-                let card = self.cards.remove(at: from)
-                self.cards.insert(card, at: min(Int(toIndex), self.cards.count))
-            }
             try await self.dataSource.movePinboardItem(pinboardId: boardID, itemId: cardID, toIndex: toIndex)
         }
     }
