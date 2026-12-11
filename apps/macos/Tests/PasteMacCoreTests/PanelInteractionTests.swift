@@ -878,6 +878,41 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     #expect(controller.hudFrame.minY >= controller.panelFrame.maxY)
 }
 
+@MainActor @Test(.serialized, arguments: [false, true])
+func externalOverlayClickKeepsPanelSession(showsInCapture: Bool) async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    let model = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    model.applySettings(try store.engine.updateSettings(patch: .init(showDuringScreenSharing: showsInCapture)))
+    let controller = PastePanelController(viewModel: model, frontmostPID: { nil }, reduceMotion: { true })
+    defer { controller.hide(animated: false) }
+    controller.show()
+    model.dispatch(.activateSearch(initialText: "sample"))
+    let openSession = model.focusState
+
+    let target = NSWindow(contentRect: .init(x: 100, y: 100, width: 220, height: 120),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+    target.level = .popUpMenu
+    target.orderFrontRegardless()
+    defer { target.orderOut(nil) }
+    func windowServerLevel() -> Int? {
+        let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(target.windowNumber)) as? [[String: Any]]
+        return info?.first?[kCGWindowLayer as String] as? Int
+    }
+
+    try await waitUntil { windowServerLevel() == NSWindow.Level.popUpMenu.rawValue }
+    controller.handleOutsideClick(windowNumber: target.windowNumber)
+    #expect(model.focusState == openSession)
+    #expect(controller.isVisible)
+
+    target.level = .normal
+    try await waitUntil { windowServerLevel() == NSWindow.Level.normal.rawValue }
+    controller.handleOutsideClick(windowNumber: target.windowNumber)
+    #expect(!controller.isVisible)
+}
+
 @MainActor
 private func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))

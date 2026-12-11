@@ -393,10 +393,10 @@ public final class PastePanelController {
 
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
-        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .otherMouseDown]
         // Global monitors only receive clicks delivered to other processes.
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hide() }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            MainActor.assumeIsolated { self?.handleOutsideClick(windowNumber: event.windowNumber) }
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             MainActor.assumeIsolated {
@@ -416,6 +416,15 @@ public final class PastePanelController {
             MainActor.assumeIsolated { self?.syncModifierFlags(event.modifierFlags) }
             return event
         }
+    }
+
+    func handleOutsideClick(windowNumber: Int) {
+        // Dismiss only when the click reaches the desktop or an application content window.
+        guard let id = CGWindowID(exactly: windowNumber), id != kCGNullWindowID,
+              let window = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
+              let level = window[kCGWindowLayer as String] as? Int,
+              level <= NSWindow.Level.modalPanel.rawValue else { return }
+        hide()
     }
 
     private func removeOutsideClickMonitor() {
