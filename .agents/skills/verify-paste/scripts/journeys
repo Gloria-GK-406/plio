@@ -1,0 +1,380 @@
+#!/bin/bash
+# Loaded by verify while it owns the isolated Paste, targets, and clipboard backup.
+case ${PASTE_VERIFY_IN_SESSION:-} in
+    1) ;;
+    *) echo '从 scripts/verify paste 运行。' >&2; exit 2 ;;
+esac
+
+show_for_target() {
+    local label="$1"
+    if "$helper" visible "$paste_pid" yes; then
+        "$helper" key 9 cmd shift
+        sleep 0.22
+        "$helper" visible "$paste_pid" no
+    fi
+    target B focus
+    "$helper" input-select "${2:-com.apple.keylayout.ABC}"
+    "$helper" show "$paste_pid" "$target_b" | tee "$evidence/$label-hotkey.log"
+    sleep 0.26
+    "$helper" frontmost | grep -F "pid=$target_b"
+}
+
+click_element() {
+    local pid="$1" role="$2" title="$3" behavior="${4:-}" xy x y
+    xy=$("$helper" point "$pid" "$role" "$title") || return
+    read -r x y <<< "$xy"
+    if [[ -n "$behavior" ]]; then
+        "$helper" click "$x" "$y" "$behavior"
+    else
+        "$helper" click "$x" "$y"
+    fi
+    sleep 0.24
+}
+
+snapshot_ax() {
+    "$helper" ax "$paste_pid" >"$evidence/$1.ax.txt"
+}
+
+snapshot_panel() {
+    local label="$1" wid
+    "$helper" windows "$paste_pid" >"$evidence/$label.windows.json"
+    "$helper" frontmost >"$evidence/$label.frontmost.log"
+    snapshot_ax "$label"
+    wid=$(/usr/bin/python3 - "$evidence/$label.windows.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+windows = json.loads(Path(sys.argv[1]).read_text())
+windows = [w for w in windows if w["kCGWindowBounds"]["Width"] >= 500 and w["kCGWindowBounds"]["Height"] >= 190]
+if windows:
+    print(windows[0]["kCGWindowNumber"])
+PY
+)
+    if [[ -n "$wid" ]]; then
+        /usr/sbin/screencapture -x -l "$wid" "$evidence/$label.png" 2>"$evidence/$label.screenshot.log" || true
+    fi
+}
+
+run_case() {
+    local name="$1" status
+    shift
+    if [[ -n "${PASTE_VERIFY_CASE:-}" && "$name" != "$PASTE_VERIFY_CASE" ]]; then return 0; fi
+    set +e
+    (set -e; "$@") >"$evidence/$name.log" 2>&1
+    status=$?
+    set -e
+    printf '%s\t%d\n' "$name" "$status" | tee -a "$evidence/journeys.tsv"
+}
+
+render_cards() {
+    show_for_target cards
+    snapshot_panel cards
+    for label in 文本 图片 文件 链接 颜色 PasteTarget CopySource; do
+        grep -Fq "AXStaticText | $label" "$evidence/cards.ax.txt"
+    done
+    [[ $(grep -c 'AXImage' "$evidence/cards.ax.txt") -ge 5 ]]
+}
+
+preview_delete() {
+    show_for_target preview
+    click_element "$paste_pid" AXStaticText 'paste verify alpha'
+    "$helper" visible "$paste_pid" yes
+    "$helper" frontmost >"$evidence/frontmost-before-preview.log"
+    "$helper" key 49
+    sleep 0.35
+    "$helper" frontmost >"$evidence/frontmost-after-preview.log"
+    snapshot_panel preview
+    /usr/bin/python3 - "$evidence/preview.windows.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+windows = json.loads(Path(sys.argv[1]).read_text())
+assert any(w["kCGWindowBounds"]["Height"] >= 430 for w in windows), windows
+PY
+    "$helper" key 53
+    sleep 0.25
+    snapshot_ax after-preview-escape
+    "$helper" windows "$paste_pid" >"$evidence/after-preview-escape.windows.json"
+    /usr/bin/python3 - "$evidence/after-preview-escape.windows.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+windows = json.loads(Path(sys.argv[1]).read_text())
+assert not any(w["kCGWindowBounds"]["Height"] >= 430 for w in windows), windows
+PY
+    "$helper" visible "$paste_pid" yes
+    "$helper" key 51
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify alpha' AND deleted_at IS NOT NULL" 1
+}
+
+no_results() {
+    show_for_target no-results
+    "$helper" key 17
+    "$helper" key 14
+    "$helper" key 7
+    "$helper" key 17
+    sleep 0.3
+    snapshot_panel type-suggestion
+    grep -Fq 'AXTextField | text' "$evidence/type-suggestion.ax.txt"
+    click_element "$paste_pid" AXButton 'Text, 文本'
+    snapshot_ax type-token
+    grep -Fq '移除' "$evidence/type-token.ax.txt"
+    for code in 35 0 1 17 14 17 0 15 5 14 17; do "$helper" key "$code"; done
+    sleep 0.28
+    snapshot_ax source-suggestion
+    click_element "$paste_pid" AXButton 'PasteTarget'
+    snapshot_ax source-token
+    "$helper" key 6
+    "$helper" key 6
+    "$helper" key 6
+    "$helper" key 6
+    sleep 0.3
+    snapshot_panel no-results
+    grep -Fq '没有找到匹配记录' "$evidence/no-results.ax.txt"
+    "$helper" key 53
+    sleep 0.25
+    snapshot_ax after-search-escape
+    grep -Fq 'AXButton | 搜索剪贴板历史' "$evidence/after-search-escape.ax.txt"
+    "$helper" visible "$paste_pid" yes
+    "$helper" key 53
+    sleep 0.25
+    "$helper" visible "$paste_pid" no
+}
+
+drag_card() {
+    local kind="$1" label source end x1 y1 x2 y2
+    case "$kind" in
+        text) target B copy 'paste verify external drop'; label='paste verify external drop' ;;
+        image) target B image "$scratch/paste-verify-fixture.png"; label='48 × 36' ;;
+        files) target B file "$scratch/paste-verify-fixture.txt"; label='paste-verify-fixture.txt' ;;
+    esac
+    expect_sql 'SELECT kind FROM items WHERE deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 1' "$kind"
+    show_for_target "drag-$kind"
+    source=$("$helper" point "$paste_pid" AXStaticText "$label")
+    end=$("$helper" point "$target_b" AXStaticText 'Text / Image / File drop target')
+    read -r x1 y1 <<<"$source"
+    read -r x2 y2 <<<"$end"
+    echo "drag $kind from $x1,$y1 to $x2,$y2"
+    "$helper" drag "$x1" "$y1" "$x2" "$y2"
+    sleep 0.45
+    "$helper" windows "$paste_pid" >"$evidence/drag-$kind.windows.json"
+    /usr/bin/python3 - "$evidence/target-B.jsonl" "$scratch" "$data" "$kind" <<'PY'
+import base64
+import json
+import sys
+from pathlib import Path
+
+log, scratch, data, kind = sys.argv[1:]
+entries = [json.loads(line) for line in Path(log).read_text().splitlines()]
+focus = max(i for i, entry in enumerate(entries) if entry["event"] == "focus")
+drops = [entry for entry in entries[focus + 1:] if entry["event"] == "drop"]
+assert len(drops) == 1 and len(drops[0]["items"]) == 1, (kind, drops)
+item = drops[0]["items"][0]
+if kind == "text":
+    assert item["text"] == "paste verify external drop"
+elif kind == "image":
+    expected = (Path(scratch) / "paste-verify-fixture.png").read_bytes()
+    assert base64.b64decode(item["pngBytes"]) == expected
+    path = Path(item["filePath"]).resolve()
+    assert path.suffix == ".png" and not path.is_relative_to(Path(data).resolve() / "blobs"), path
+    assert base64.b64decode(item["fileBytes"]) == expected
+else:
+    expected = Path(scratch) / "paste-verify-fixture.txt"
+    assert Path(item["filePath"]).resolve() == expected.resolve()
+    assert base64.b64decode(item["fileBytes"]) == expected.read_bytes()
+print(drops[0])
+PY
+    "$helper" visible "$paste_pid" no
+}
+
+menu_item() {
+    local title="$1"
+    "$helper" press "$paste_pid" AXMenuItem "$title"
+    sleep 0.35
+}
+
+pause_menu() {
+    if "$helper" visible "$paste_pid" yes; then
+        "$helper" key 9 cmd shift
+        sleep 0.2
+    fi
+    menu_item '直到手动恢复'
+    snapshot_ax paused-menu
+    grep -Fq 'Paste · 已暂停记录' "$evidence/paused-menu.ax.txt"
+    target B copy 'paste verify paused specimen'
+    sleep 0.35
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify paused specimen'" 0
+    show_for_target paused-panel
+    snapshot_panel paused-panel
+    grep -Fq '已暂停记录 · 点击恢复' "$evidence/paused-panel.ax.txt"
+    menu_item '恢复记录'
+    snapshot_ax resumed-panel
+    grep -Fq 'Paste · 正在记录' "$evidence/resumed-panel.ax.txt"
+    target B copy 'paste verify resumed specimen'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify resumed specimen'" 1
+}
+
+settings_clear() {
+    menu_item '打开设置…'
+    snapshot_ax settings-general
+    grep -Fq '提示音' "$evidence/settings-general.ax.txt"
+    "$helper" press "$paste_pid" AXCheckBox @1
+    expect_sql "SELECT json_extract(settings,'$.sound_enabled') FROM config" 1
+    click_element "$paste_pid" AXRadioButton '历史与隐私'
+    snapshot_ax settings-history
+    "$helper" press "$paste_pid" AXCheckBox @0
+    expect_sql "SELECT json_extract(settings,'$.link_previews') FROM config" 0
+    "$helper" close-window "$paste_pid" 'Paste 设置'
+    disabled_network
+    menu_item '打开设置…'
+    click_element "$paste_pid" AXRadioButton '历史与隐私'
+    click_element "$paste_pid" AXButton '清空全部历史…'
+    snapshot_ax clear-confirmation
+    grep -Fq '清空全部剪贴板历史？' "$evidence/clear-confirmation.ax.txt"
+    click_element "$paste_pid" AXButton '取消'
+    [[ $(sql 'SELECT count(*) FROM items') -gt 0 ]]
+    click_element "$paste_pid" AXButton '清空全部历史…'
+    click_element "$paste_pid" AXButton '清空全部历史'
+    expect_sql 'SELECT count(*) FROM items WHERE deleted_at IS NULL' 0
+    show_for_target empty
+    snapshot_panel empty
+    grep -Fq '复制任何内容，这里就会自动记录' "$evidence/empty.ax.txt"
+}
+
+
+loopback_link() {
+    local listener_pid port
+    /usr/bin/python3 -u - "$scratch/loopback-port" >"$evidence/loopback-http.log" 2>&1 <<'PY' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import subprocess
+import sys
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        print("request=" + self.path + " client=" + str(self.client_address), flush=True)
+        subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:" + str(self.server.server_port)], check=False)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"<html><head><title>Paste loopback fixture</title></head></html>")
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    Path(sys.argv[1]).write_text(str(server.server_port), encoding="utf-8")
+    server.serve_forever()
+PY
+    listener_pid=$!
+    printf '%s\n' "$listener_pid" >"$evidence/loopback-listener.pid"
+    trap 'stop '"$listener_pid" EXIT
+    for _ in {1..30}; do
+        [[ -s "$scratch/loopback-port" ]] && break
+        sleep 0.1
+    done
+    port=$(cat "$scratch/loopback-port")
+    /usr/bin/curl -fsS "http://127.0.0.1:$port/control" >"$evidence/loopback-positive-control.html"
+    target B plain "http://127.0.0.1:$port/paste"
+    expect_sql "SELECT count(*) FROM items WHERE kind='link' AND preview_text='http://127.0.0.1:$port/paste'" 1
+    sleep 3.5
+    expect_sql "SELECT count(*) FROM items WHERE preview_text='http://127.0.0.1:$port/paste' AND json_extract(meta_json,'$.title') IS NULL" 1
+    grep -Fq 'GET /control ' "$evidence/loopback-http.log"
+    if grep -Fq 'GET /paste ' "$evidence/loopback-http.log"; then
+        echo 'FAIL: 本轮 Paste 请求到达回环 HTTP 监听器'
+        return 1
+    fi
+}
+
+public_link() {
+    local url='https://www.python.org/'
+    target B plain "$url"
+    expect_sql "SELECT count(*) FROM items WHERE kind='link' AND preview_text='$url'" 1
+    /usr/bin/sqlite3 -readonly -json "$db" "SELECT id,meta_json FROM items WHERE preview_text='$url'" >"$evidence/public-link-first.json"
+    sleep 3.4
+    /usr/bin/sqlite3 -readonly -json "$db" "SELECT id,meta_json FROM items WHERE preview_text='$url'" >"$evidence/public-link-final.json"
+    expect_sql "SELECT count(*) FROM items WHERE preview_text='$url' AND json_extract(meta_json,'$.title') IS NOT NULL AND json_extract(meta_json,'$.favicon_blob_hash') IS NOT NULL" 1
+}
+
+ime_composition() {
+    show_for_target ime com.apple.inputmethod.SCIM.ITABC
+    "$helper" key 3 cmd
+    sleep 0.32
+    for code in 45 34 4 0 31; do "$helper" key "$code"; done
+    sleep 0.28
+    "$helper" input-sources >"$evidence/ime-input-source.log"
+    snapshot_panel ime-composition
+    grep -Fq 'current=com.apple.inputmethod.SCIM.ITABC' "$evidence/ime-input-source.log"
+    grep -qE 'AXTextField.*(nihao|你好|ni.hao|ni hao)' "$evidence/ime-composition.ax.txt"
+    "$helper" key 36
+    sleep 0.32
+    snapshot_panel ime-after-enter
+    "$helper" visible "$paste_pid" yes
+    if grep -Fq '"event":"paste"' "$evidence/target-B.jsonl"; then
+        echo '目标 App 在组字用例收到了粘贴'
+        return 1
+    fi
+}
+
+quick_slot() {
+    local slot="$1" code="$2" expected="paste verify slot $slot"
+    show_for_target "quick-slot-$slot"
+    snapshot_ax "quick-slot-$slot-before"
+    "$helper" key "$code" cmd
+    sleep 0.42
+    "$helper" windows "$paste_pid" >"$evidence/quick-slot-$slot-after.windows.json"
+    /usr/bin/python3 - "$evidence/target-B.jsonl" "$expected" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, expected = sys.argv[1:]
+entries = [json.loads(line) for line in Path(log).read_text().splitlines()]
+focus = max(i for i, e in enumerate(entries) if e["event"] == "focus")
+values = [e["text"] for e in entries[focus + 1:] if e["event"] == "paste"]
+assert values == [expected], (expected, values)
+print(values[0])
+PY
+    "$helper" visible "$paste_pid" no
+}
+
+double_click() {
+    target B copy 'paste verify double click'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify double click'" 1
+    show_for_target double-click
+    click_element "$paste_pid" AXStaticText 'paste verify double click' double
+    "$helper" visible "$paste_pid" no
+    /usr/bin/python3 - "$evidence/target-B.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+entries = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+focus = max(i for i, e in enumerate(entries) if e["event"] == "focus")
+values = [e["text"] for e in entries[focus + 1:] if e["event"] == "paste"]
+assert values == ["paste verify double click"], values
+print(values[0])
+PY
+}
+
+
+disabled_network() {
+    local observer url='https://example.org/?paste-e2e-network-disabled'
+    /usr/bin/nettop -n -P -d -p "$paste_pid" -L 7 -s 1 -J bytes_in,bytes_out >"$evidence/network-disabled.csv" 2>"$evidence/network-disabled.stderr" &
+    observer=$!
+    printf '%s\n' "$observer" >"$evidence/nettop.pid"
+    sleep 1.1
+    target B plain "$url"
+    local captured=0
+    expect_sql "SELECT count(*) FROM items WHERE kind='link' AND preview_text='$url' AND json_extract(meta_json,'$.title') IS NULL" 1 || captured=$?
+    wait "$observer"
+    [[ "$captured" == 0 ]]
+    awk -F, 'NF > 3 && $1 != "" && ($2+0 > 0 || $3+0 > 0) { traffic=1 } END { exit (NR < 7 || traffic) }' "$evidence/network-disabled.csv"
+}
+
+soft_delete() {
+    target B copy 'paste verify soft delete'
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify soft delete' AND deleted_at IS NULL" 1
+    show_for_target soft-delete
+    click_element "$paste_pid" AXStaticText 'paste verify soft delete'
+    "$helper" key 51
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify soft delete' AND deleted_at IS NOT NULL" 1
+    snapshot_ax soft-delete-after
+}
