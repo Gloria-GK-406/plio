@@ -30,7 +30,8 @@ public struct HotkeyShortcut: Equatable {
     ]
 
     static func configuration(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> String? {
-        guard let key = keys.first(where: { $0.value == Int(keyCode) })?.key else { return nil }
+        guard !flags.isDisjoint(with: [.command, .control, .option]),
+              let key = keys.first(where: { $0.value == Int(keyCode) })?.key else { return nil }
         let modifiers: [(NSEvent.ModifierFlags,String)] = [(.control,"ctrl"),(.option,"opt"),(.shift,"shift"),(.command,"cmd")]
         return (modifiers.compactMap { flags.contains($0.0) ? $0.1 : nil } + [key]).joined(separator: "+")
     }

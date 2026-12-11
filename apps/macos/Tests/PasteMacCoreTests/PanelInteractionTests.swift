@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import PasteCoreBridge
 @testable import PasteMacCore
+import class SwiftUI.NSHostingView
 import Synchronization
 import Testing
 
@@ -62,7 +63,7 @@ private let sampleApps: [SourceAppSummary] = [
     #expect(typeEffects == [.reloadCards(.resetToFirst)])
     guard case let .searching(search) = state else { Issue.record("Expected searching state"); return }
     #expect(search.query == "l")
-    #expect(search.highlightedSuggestionIndex == 0)
+    #expect(search.highlightedSuggestionID == SearchToken.kind(.link).id)
     #expect(search.selectedCardID == "c2")
 
     // Commit highlighted Link suggestion via Tab -> inline token, clears query
@@ -102,7 +103,7 @@ private let sampleApps: [SourceAppSummary] = [
 @Test func imeMarkedTextBlocksEnterTabBackspaceAndEscape() {
     let cards = [makeCard(id: "c1")]
     var state: PanelFocusState = .searching(
-        SearchState(tokens: [.kind(.link)], query: "图", highlightedSuggestionIndex: 0, selectedCardID: "c1")
+        SearchState(tokens: [.kind(.link)], query: "图", highlightedSuggestionID: SearchToken.kind(.image).id, selectedCardID: "c1")
     )
     let snapshot = state
 
@@ -188,10 +189,10 @@ func suggestionMatcherSupportsBilingualKinds(query: String, expectedKind: ItemKi
     let cards = [makeCard(id: "c1")]
     var state: PanelFocusState = .browsing(selectedCardID: "c1")
     _ = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "link"), cards: cards, sourceApps: sampleApps)
-    #expect(state.searchState?.highlightedSuggestionIndex == 0)
+    #expect(state.searchState?.highlightedSuggestionID == SearchToken.kind(.link).id)
 
     _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: -1), cards: cards, sourceApps: sampleApps)
-    #expect(state.searchState?.highlightedSuggestionIndex == nil)
+    #expect(state.searchState?.highlightedSuggestionID == nil)
 
     let effects = PanelFocusMachine.reduce(state: &state, input: .confirmPrimary(plainText: false, hasMarkedText: false), cards: cards, sourceApps: sampleApps)
     #expect(effects == [.paste(id: "c1", plainText: false)])
@@ -304,6 +305,8 @@ private final class PasteOutcomeBox {
     #expect(vm.focusState.selectedCardID == secondID)
     try await waitUntil { (try? store.engine.queryCards(filter: .init()).items.count) == 1 }
 
+    #expect(try store.engine.queryCards(filter: .init()).items.map(\.id) == [secondID])
+
     // Accessibility permission fallback HUD
     outcomeBox.outcome = .copiedNeedsAccessibilityPermission
     let fallbackOutcome = await vm.executePaste(id: secondID, plainText: false)
@@ -313,6 +316,8 @@ private final class PasteOutcomeBox {
     #expect(hudEvents.last?.actionURL?.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
 
     // Missing files HUD (does not dismiss)
+    vm.openPanel()
+    try await waitUntil { vm.isCurrentPageReady }
     outcomeBox.outcome = .missingFiles
     let missingOutcome = await vm.executePaste(id: secondID, plainText: false)
     #expect(missingOutcome == .missingFiles)
@@ -320,44 +325,21 @@ private final class PasteOutcomeBox {
     #expect(hudEvents.last == .missingFiles)
 }
 
-private final class DelayedFakeDataSource: PanelDataSource, @unchecked Sendable {
-    let slowStarted = Mutex(false)
-    let queryCount = Mutex(0)
-
-    func queryCards(filter: QueryFilter) async throws -> CardPage {
-        queryCount.withLock { $0 += 1 }
-        if filter.query == "slow" {
-            slowStarted.withLock { $0 = true }
-            try await Task.sleep(for: .milliseconds(180))
-            return CardPage(items: [makeCard(id: "stale-slow", preview: "slow")], nextCursor: nil)
-        }
-        try await Task.sleep(for: .milliseconds(15))
-        return CardPage(items: [makeCard(id: "fresh-fast", preview: "fast")], nextCursor: nil)
-    }
-
-    func listSourceApps() async throws -> [SourceAppSummary] { [] }
-    func deleteItem(id: String) async throws {}
-    func loadItemDetail(id: String) async throws -> ItemDetail { .text(text: "", rich: nil) }
-    func isCapturePaused() async throws -> Bool { false }
-    func getSettings() async throws -> Settings {
-        Settings(retentionPolicy: .days30, maxItemBytes: 50_000_000, ignoredApps: [], linkPreviews: true, soundEnabled: false, launchAtLogin: false, shortcut: nil)
-    }
-    func blobURL(for hash: String) -> URL? { nil }
-}
-
 @MainActor @Test func outOfOrderAsyncQueryResultsNeverOverwriteNewerQuery() async throws {
-    let fake = DelayedFakeDataSource()
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let vm = PanelViewModel(dataSource: fake, appIcons: AppIconCache(dataDirectory: dir)) { _, _, _ in .pasted }
-
-    vm.dispatch(.open(firstCardID: nil))
+    let source = GatedQueryDataSource()
+    let vm = PanelViewModel(dataSource: source, appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) { _, _, _ in .pasted }
+    vm.openPanel()
+    try await waitUntil { vm.isCurrentPageReady }
+    source.holdQueries.withLock { $0 = true }
     vm.dispatch(.activateSearch(initialText: "slow"))
-    try await Task.sleep(for: .milliseconds(30))
+    try await waitUntil { source.hasWaitingQuery }
+    let slow = try #require(vm.queryTask)
+    source.holdQueries.withLock { $0 = false }
+    source.enqueue(.init(items: [makeCard(id: "fresh-fast")], nextCursor: nil))
     vm.dispatch(.updateSearchQuery("fast"))
-
     try await waitUntil { vm.cards.map(\.id) == ["fresh-fast"] }
-    // Wait past the slow query duration to prove stale result is ignored
-    try await Task.sleep(for: .milliseconds(220))
+    source.releaseNext(with: .init(items: [makeCard(id: "stale-slow")], nextCursor: nil))
+    await slow.value
     #expect(vm.cards.map(\.id) == ["fresh-fast"])
 }
 
@@ -391,6 +373,10 @@ private final class TrackingReceiver: EngineEventReceiver {
         forwarder.attach(receiver)
         _ = try engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: "first"))
         try await waitUntil { receiver.updatedIDs.count == 1 }
+        #expect(try receiver.updatedIDs == engine.queryCards(filter: .init()).items.map(\.id))
+        try engine.clearHistory()
+        try await waitUntil { receiver.historyChanges == 1 }
+        #expect(try engine.queryCards(filter: .init()).items.isEmpty)
     }
     // Engine still strongly retains `forwarder`, yet `receiver` MUST deallocate immediately.
     #expect(weakReceiver == nil)
@@ -472,14 +458,30 @@ private final class TrackingReceiver: EngineEventReceiver {
     vm.engineDidUpdateItem(updated)
     #expect(vm.cards.first?.id == linkCard.id)
     #expect(vm.cards.first?.metadata == updated.metadata)
+    try #require(vm.cards.count == 46)
+    let deleted = vm.cards[42].id
+    let neighbor = vm.cards[43].id
+    vm.dispatch(.selectCard(id: deleted))
+    vm.dispatch(.deleteCard(cardID: nil))
+    try await waitUntil { (try? store.engine.queryCards(filter: .init(limit: 80)).items.count) == 45 }
+    // Insert a new first card so that observing it proves the async history reload completed.
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: "after deletion"))
+    vm.engineDidChangeHistory()
+    try await waitUntil { vm.cards.first?.previewText == "after deletion" }
+    #expect(vm.cards.count == 46)
+    #expect(vm.focusState.selectedCardID == neighbor)
+    #expect(vm.cards.contains { $0.id == neighbor })
+    #expect(!vm.cards.contains { $0.id == deleted })
 }
 
 @MainActor
-private func waitUntil(timeout: Duration = .seconds(3), _ condition: @MainActor () -> Bool) async throws {
+func waitUntil(timeout: Duration = .seconds(3), sourceLocation: SourceLocation = #_sourceLocation,
+                       _ condition: @MainActor () -> Bool) async throws {
     let deadline = ContinuousClock.now + timeout
     while !condition(), ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(15))
     }
+    try #require(condition(), "等待异步状态超时", sourceLocation: sourceLocation)
 }
 
 // MARK: - 8. P1 Regression Tests (P1-01 through P1-06)
@@ -549,6 +551,8 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     let failNextQuery = Mutex(false)
     let inFlightCount = Mutex(0)
     let detailInFlightCount = Mutex(0)
+
+    var hasWaitingQuery: Bool { state.withLock { !$0.waiting.isEmpty } }
 
     func enqueue(_ page: CardPage) {
         state.withLock { $0.pages.append(page) }
@@ -1247,4 +1251,83 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     pumpMainRunLoop(seconds: 0.25, window: window)
     try await waitUntil { !deck.isVisible }
     #expect(!deck.isVisible)
+}
+
+@MainActor @Test func hotkeyReopensDuringFadeAndRespondsToSpace() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: "hotkey"))
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                            appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(viewModel: vm)
+    deck.show()
+    defer { deck.hide(animated: false) }
+    deck.hide()
+    deck.toggle()
+    try await Task.sleep(for: .milliseconds(170))
+    try #require(deck.isVisible && vm.focusState.isVisible)
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 1 }
+    let window = try #require(deck.searchField.window)
+    let space = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                             windowNumber: window.windowNumber, context: nil, characters: " ",
+                             charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space)))
+    #expect(deck.handlePanelKeyDownForTesting(space))
+    #expect(deck.preview.isVisible)
+    let glass = try #require(window.contentView as? NSGlassEffectView)
+    let host = try #require(glass.contentView as? NSHostingView<GlassDeckView>)
+    #expect(!host.rootView.canActivateSearch)
+    host.rootView.activateSearch()
+    #expect(deck.searchField.currentEditor() == nil)
+    let previewWindow = try #require(window.childWindows?.first)
+    previewWindow.sendEvent(space)
+    #expect(!deck.preview.isVisible)
+    #expect(vm.focusState == .browsing(selectedCardID: vm.cards.first?.id))
+}
+
+
+@Test func highlightedSuggestionSurvivesSourceAppReordering() {
+    let apps = [SourceAppSummary(id: "one", name: "My Editor", count: 2),
+                SourceAppSummary(id: "two", name: "My Browser", count: 1)]
+    var state: PanelFocusState = .browsing(selectedCardID: nil)
+    _ = PanelFocusMachine.reduce(state: &state, input: .activateSearch(initialText: "My"), cards: [], sourceApps: apps)
+    _ = PanelFocusMachine.reduce(state: &state, input: .moveSuggestion(delta: 1), cards: [], sourceApps: apps)
+    var refreshed = apps
+    refreshed[1].count = 5
+    _ = PanelFocusMachine.reduce(state: &state, input: .confirmPrimary(plainText: false, hasMarkedText: false),
+                                 cards: [], sourceApps: refreshed)
+    #expect(state.searchState?.tokens == [.sourceApp(id: "two", name: "My Browser")])
+}
+
+@Test func removingTokenMakesItAvailableForKeyboardCommitAgain() {
+    var state: PanelFocusState = .searching(.init(tokens: [.kind(.link)], query: "li"))
+    let effects = PanelFocusMachine.reduce(state: &state, input: .removeToken(.kind(.link)), cards: [], sourceApps: [])
+    #expect(effects == [.reloadCards(.resetToFirst)])
+    #expect(state.searchState?.tokens == [])
+    #expect(state.searchState?.highlightedSuggestionID == SearchToken.kind(.link).id)
+    _ = PanelFocusMachine.reduce(state: &state, input: .commitHighlightedSuggestion(hasMarkedText: false), cards: [], sourceApps: [])
+    #expect(state.searchState?.tokens == [.kind(.link)])
+    #expect(state.searchState?.query == "")
+}
+
+@MainActor @Test func expiredFadeQueuedBeforeReopenCannotOrderOutPanel() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                               appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    var timer: CheckedContinuation<Void, Never>?
+    let deck = PastePanelController(viewModel: model, frontmostPID: { 1 }, reduceMotion: { false }, waitForFade: {
+        await withCheckedContinuation { timer = $0 }
+    })
+    defer { deck.hide(animated: false) }
+    deck.show()
+    deck.hide()
+    let completion = try #require(deck.finishHiding)
+    try await waitUntil { timer != nil }
+    // The deadline has fired, but its continuation cannot run until this main-actor turn yields.
+    timer?.resume()
+    deck.toggle()
+    await completion.value
+    #expect(model.focusState.isVisible && deck.isVisible)
 }

@@ -3,12 +3,26 @@ import AppKit
 @MainActor
 struct SourceApplication {
     let id: String
+    let pid: pid_t?
     let name: String
     let icon: () -> NSImage?
 
+    init(id: String, name: String, pid: pid_t? = nil, icon: @escaping () -> NSImage?) {
+        self.id = id
+        self.pid = pid
+        self.name = name
+        self.icon = icon
+    }
+
+    init(running app: NSRunningApplication) {
+        self.init(id: app.bundleIdentifier ?? "", name: app.localizedName ?? "", pid: app.processIdentifier, icon: { app.icon })
+    }
+
+    static func frontmostPID() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+
     static func frontmost() -> Self {
         let app = NSWorkspace.shared.frontmostApplication
-        return .init(id: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "", icon: { app?.icon })
+        return app.map(Self.init(running:)) ?? .init(id: "", name: "", icon: { nil })
     }
 }
 

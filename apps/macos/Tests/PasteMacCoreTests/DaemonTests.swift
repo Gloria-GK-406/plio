@@ -10,11 +10,12 @@ private final class Fixture {
     let board = NSPasteboard.withUniqueName()
     let store: TestStore
     let icons: AppIconCache
+    let initialSettings: Settings
     var sounds = 0
     var iconReads = 0
     var sourceId = "test.editor"
     lazy var monitor = ClipboardMonitor(
-        board: board, engine: store.engine, icons: icons,
+        board: board, engine: store.engine, icons: icons, settings: initialSettings,
         source: { [unowned self] in
             SourceApplication(id: self.sourceId, name: "Editor", icon: {
                 self.iconReads += 1
@@ -24,6 +25,7 @@ private final class Fixture {
     )
     init() throws {
         store = try TestStore()
+        initialSettings = try store.engine.getSettings()
         icons = AppIconCache(dataDirectory: store.dir)
         _ = monitor // establish starting version before the first external write
     }
@@ -80,7 +82,7 @@ private final class Fixture {
     var trusted = false
     var events: [String] = []
     let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
-                                 isTrusted: { trusted }, sendPaste: { events.append("paste") })
+                                 isTrusted: { trusted }, frontmostPID: { 101 }, sendPaste: { events.append("paste") })
     for plain in [false, true] {
         let outcome = try await executor.paste(id: card.id, asPlainText: plain) { events.append("hide") }
         #expect(outcome == .copiedNeedsAccessibilityPermission)
@@ -243,4 +245,181 @@ private final class Fixture {
     update(false, .enabled)
     update(false, .requiresApproval)
     #expect(operations == ["register", "unregister", "unregister"])
+}
+
+@MainActor @Test func timedPauseDiscardsLastWriteAtExpiry() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    try f.store.engine.setCapturePaused(untilEpochMs: Int64(Date.now.timeIntervalSince1970 * 1000) + 120)
+    _ = try await f.monitor.poll() // Observe pause even without a pasteboard change.
+    try f.write([(.string, Data("while paused".utf8))])
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(try !f.store.engine.isCapturePaused())
+    _ = try await f.monitor.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+    try f.write([(.string, Data("after expiry".utf8))])
+    _ = try await f.monitor.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.map(\.previewText) == ["after expiry"])
+}
+
+@MainActor @Test func damagedImageFallsBackToURL() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    f.sourceId = "com.apple.Preview"
+    try f.write([(.png, Data([3])), (.string, Data()), (.URL, Data("https://example.org".utf8))])
+    guard case let .inserted(card) = try await f.monitor.poll() else {
+        Issue.record("坏图应降级为链接")
+        return
+    }
+    #expect(card.kind == .link)
+}
+
+@MainActor @Test func activationBeforeNextPollDiscardsAmbiguousPrivateCopy() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let notifications = NotificationCenter()
+    _ = try f.store.engine.updateSettings(patch: .init(ignoredApps: ["com.example.Secrets"]))
+    let monitor = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons, settings: try f.store.engine.getSettings(), source: {
+        SourceApplication(id: f.sourceId, name: f.sourceId, icon: { nil })
+    }, activations: notifications)
+    monitor.start()
+    defer { monitor.stop() }
+    for id in ["com.example.secrets", "com.apple.Passwords"] {
+        f.sourceId = id
+        notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        try f.write([(.string, Data("private".utf8))])
+        f.sourceId = "public.editor"
+        notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        _ = try await monitor.poll()
+        #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+    }
+    try f.write([(.string, Data("public".utf8))])
+    _ = try await monitor.poll()
+    try await waitUntil { (try? f.store.engine.queryCards(filter: .init()).items.first?.previewText) == "public" }
+    #expect(try f.store.engine.queryCards(filter: .init()).items.map(\.previewText) == ["public"])
+}
+
+@MainActor @Test func pasteRechecksPanelTargetBeforeSendingCommandV() async throws {
+    _ = NSApplication.shared
+    let f = try Fixture()
+    defer { f.clean() }
+    _ = try f.store.engine.ingest(snapshot: .init(sourceAppId: "a", sourceAppName: "A", text: "target"))
+    var pid: pid_t = 101
+    var sent = 0
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+                                 isTrusted: { true }, frontmostPID: { pid }, sendPaste: { sent += 1 })
+    let backend = PasteEngineBackend(engine: f.store.engine, dataDirectory: f.store.dir)
+    let vm = PanelViewModel(dataSource: backend, appIcons: f.icons) { id, plain, target, isCurrent, dismiss in
+        try await executor.paste(id: id, asPlainText: plain, target: target, isCurrent: isCurrent, dismiss: dismiss)
+    }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: { pid })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    await vm.queryTask?.value
+    let id = try #require(vm.cards.first?.id)
+    vm.onDismissPanel = {
+        deck.hide(animated: false)
+        pid = 202
+    }
+    #expect(await vm.executePaste(id: id) == .copiedTargetChanged)
+    #expect(f.board.string(forType: .string) == "target")
+    #expect(sent == 0 && !deck.isVisible)
+    #expect(vm.lastHUDNotice == .init(message: "已复制，按 ⌘V 粘贴"))
+}
+
+@MainActor @Test func pastePreparationRejectsRepeatAndExpiredSession() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    var pending: CheckedContinuation<ItemDetail, Never>?
+    var session = 1
+    var dismissals = 0
+    var events = 0
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+        isTrusted: { true }, frontmostPID: { 101 }, readDetail: { _ in
+            await withCheckedContinuation { pending = $0 }
+        }, sendPaste: { events += 1 })
+    let original = f.board.changeCount
+    let first = Task {
+        try await executor.paste(id: "card", asPlainText: false, target: 101, isCurrent: { session == 1 }) { dismissals += 1 }
+    }
+    try await waitUntil { pending != nil }
+    await #expect(throws: CancellationError.self) {
+        try await executor.paste(id: "card", asPlainText: false) { dismissals += 1 }
+    }
+    session += 1
+    pending?.resume(returning: .text(text: "stale", rich: nil))
+    await #expect(throws: CancellationError.self) { try await first.value }
+    #expect(f.board.changeCount == original && events == 0 && dismissals == 0)
+}
+
+@MainActor @Test func restoredPauseIsRememberedBeforeFirstPoll() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    try f.store.engine.setCapturePaused(untilEpochMs: .max)
+    let restored = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons,
+                                    settings: f.initialSettings, paused: try f.store.engine.isCapturePaused(),
+                                    source: { .init(id: "test", name: "Test", icon: { nil }) })
+    try f.write([(.string, Data("previous session".utf8))])
+    try f.store.engine.setCapturePaused(untilEpochMs: nil)
+    _ = try await restored.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+    try f.write([(.string, Data("new session".utf8))])
+    _ = try await restored.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.map(\.previewText) == ["new session"])
+}
+
+@MainActor @Test func privateWriteBetweenFrontmostAndVersionSamplesIsDiscarded() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    var switchOnRead = true
+    let monitor = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons, settings: try f.store.engine.getSettings(), source: {
+        let sampled = f.sourceId
+        if switchOnRead {
+            switchOnRead = false
+            f.sourceId = "com.apple.Passwords"
+            f.board.clearContents()
+            f.board.setString("private", forType: .string)
+        }
+        return .init(id: sampled, name: sampled, icon: { nil })
+    })
+    try f.write([(.string, Data("public".utf8))])
+    _ = try await monitor.poll()
+    f.sourceId = "public.editor"
+    _ = try await monitor.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+}
+
+@MainActor @Test func changedForegroundWithStablePasteboardIsDiscarded() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    var samples = 0
+    let monitor = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons, settings: try f.store.engine.getSettings(), source: {
+        samples += 1
+        let id = samples == 1 ? "editor" : "com.apple.Passwords"
+        return .init(id: id, name: id, icon: { nil })
+    })
+    try f.write([(.string, Data("ambiguous".utf8))])
+    _ = try await monitor.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+}
+
+@MainActor @Test func savedIgnoreRuleAppliesToActivationBeforeNextPoll() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let notifications = NotificationCenter()
+    let monitor = ClipboardMonitor(board: f.board, engine: f.store.engine, icons: f.icons, settings: f.initialSettings,
+        source: { .init(id: f.sourceId, name: f.sourceId, icon: { nil }) }, activations: notifications)
+    let settings = SettingsViewModel(engine: f.store.engine, settings: f.initialSettings, register: { _ in }, login: { _ in })
+    settings.onSave = monitor.updateSettings
+    monitor.start()
+    defer { monitor.stop() }
+    try settings.addIgnoredApp("private.app")
+    f.sourceId = "private.app"
+    notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    try f.write([(.string, Data("private copy".utf8))])
+    f.sourceId = "public.editor"
+    notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    try settings.removeIgnoredApp("private.app")
+    _ = try await monitor.poll()
+    #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
 }

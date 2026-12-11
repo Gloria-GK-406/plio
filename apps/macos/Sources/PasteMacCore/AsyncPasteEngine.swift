@@ -41,14 +41,12 @@ public struct PasteEngineBackend: PanelDataSource {
         try await engine.readDetail(id: id)
     }
 
-    @concurrent
     public func isCapturePaused() async throws -> Bool {
-        try engine.isCapturePaused()
+        try await engine.readCapturePaused()
     }
 
-    @concurrent
     public func getSettings() async throws -> Settings {
-        try engine.getSettings()
+        try await engine.readSettings()
     }
 
     public func blobURL(for hash: String) -> URL? {
@@ -62,6 +60,18 @@ public struct PasteEngineBackend: PanelDataSource {
 }
 
 extension PasteEngine {
+    @concurrent func readCapturePaused() async throws -> Bool {
+        try isCapturePaused()
+    }
+
+    @concurrent func readSettings() async throws -> Settings {
+        try getSettings()
+    }
+
+    @concurrent func clearHistoryOffMain() async throws {
+        try clearHistory()
+    }
+
     @concurrent func readDetail(id: String) async throws -> ItemDetail {
         try loadItemDetail(id: id)
     }

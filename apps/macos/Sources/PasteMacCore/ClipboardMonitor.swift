@@ -16,21 +16,43 @@ public final class ClipboardMonitor {
     private let feedback: @MainActor () -> Void
     var onItemCaptured: (@MainActor (_ card: CardSummary, _ sourceAppID: String) -> Void)?
     private var lastChange: Int
+    private var wasPaused: Bool
+    private(set) var settings: Settings
+    private var policyGeneration: UInt64 = 0
+    private let activations: NotificationCenter
+    private var activationObserver: NSObjectProtocol?
+    private var activeApp: SourceApplication?
+    private var pendingSource: (version: Int, app: SourceApplication)?
     private var polling: Task<Void, Never>?
 
-    init(board: NSPasteboard, engine: PasteEngine, icons: AppIconCache,
+    init(board: NSPasteboard, engine: PasteEngine, icons: AppIconCache, settings: Settings, paused: Bool = false,
          source: @escaping @MainActor () -> SourceApplication = SourceApplication.frontmost,
+         activations: NotificationCenter = NSWorkspace.shared.notificationCenter,
          feedback: @escaping @MainActor () -> Void = SoundFeedback.play) {
         self.board = board
         self.engine = engine
         self.icons = icons
         self.source = source
         self.feedback = feedback
+        self.activations = activations
+        self.settings = settings
+        wasPaused = paused
         lastChange = board.changeCount
     }
 
     func start() {
         guard polling == nil else { return }
+        lastChange = board.changeCount
+        policyGeneration &+= 1
+        activeApp = source()
+        activationObserver = activations.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                      object: nil, queue: .main) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.recordActivation(app.map(SourceApplication.init(running:)) ?? self.source(), at: self.board.changeCount)
+            }
+        }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(200), tolerance: .milliseconds(20)) }
@@ -42,31 +64,107 @@ public final class ClipboardMonitor {
         }
     }
 
-    func stop() { polling?.cancel(); polling = nil }
+    func stop() {
+        policyGeneration &+= 1
+        polling?.cancel()
+        polling = nil
+        if let activationObserver { activations.removeObserver(activationObserver) }
+        activationObserver = nil
+        activeApp = nil
+        pendingSource = nil
+    }
+
+    isolated deinit { stop() }
+
+    private func recordActivation(_ next: SourceApplication, at version: Int) {
+        defer { activeApp = next }
+        guard let previous = activeApp, previous.id != next.id else { return }
+        guard version != lastChange else { return }
+        // A write already present at activation can belong to either application.
+        let ids: Set = [previous.id.lowercased(), next.id.lowercased()]
+        guard Self.privateApps.isDisjoint(with: ids),
+              !settings.ignoredApps.contains(where: { ids.contains($0.lowercased()) }) else {
+            lastChange = version
+            pendingSource = nil
+            return
+        }
+        if pendingSource?.version != version { pendingSource = (version, previous) }
+    }
+
+    // macOS bundle IDs from the core capture policy, used before a source is unambiguous.
+    private static let privateApps: Set<String> = [
+        "com.apple.passwords", "com.apple.keychainaccess", "com.1password.1password",
+        "com.agilebits.onepassword", "com.agilebits.onepassword7", "com.agilebits.onepassword4",
+        "com.agilebits.onepassword-osx", "com.bitwarden.desktop", "com.bitwarden.desktop.mas",
+        "org.keepassxc.keepassxc"
+    ]
+
     func recordInternalWrite(_ changeCount: Int) { lastChange = changeCount }
-    func discardCurrentChange() { lastChange = board.changeCount }
+    func updateSettings(_ settings: Settings) {
+        policyGeneration &+= 1
+        if self.settings.ignoredApps != settings.ignoredApps, let pending = pendingSource {
+            if pending.version == board.changeCount { lastChange = pending.version }
+            pendingSource = nil
+        }
+        self.settings = settings
+    }
+
+    func observePause(_ paused: Bool) {
+        policyGeneration &+= 1
+        if paused != wasPaused { lastChange = board.changeCount }
+        wasPaused = paused
+    }
 
     @discardableResult
     func poll() async throws -> IngestResult? {
+        policyGeneration &+= 1
+        let generation = policyGeneration
+        let paused = try await engine.readCapturePaused()
+        let latest = try await engine.readSettings()
+        guard !Task.isCancelled, generation == policyGeneration else { return nil }
+        updateSettings(latest)
+        observePause(paused)
+        return try await captureCurrentChange()
+    }
+
+    private func captureCurrentChange() async throws -> IngestResult? {
         let version = board.changeCount
         guard version != lastChange else { return nil }
-        lastChange = version
-        if try engine.isCapturePaused() { return .ignored(.paused) }
+        if wasPaused {
+            lastChange = version
+            return .ignored(.paused)
+        }
         let app = source()
-        guard let snapshot = snapshot(from: app), board.changeCount == version else { return nil }
+        if activeApp != nil { recordActivation(app, at: version) }
+        guard version != lastChange else { return nil }
+        lastChange = version
+        let owner = pendingSource.flatMap { $0.version == version ? $0.app : nil } ?? app
+        pendingSource = nil
+        guard let snapshot = stableSnapshot(from: owner, frontmost: app, version: version) else { return nil }
         let result = try await Self.ingest(snapshot, with: engine)
-        if case .ignored = result { return result }
-        if try engine.getSettings().soundEnabled { feedback() }
-        do { try icons.cache(app) }
-        catch { Logger.paste.error("Could not cache application icon: \(error.localizedDescription)") }
-        notifyCaptured(result, sourceAppID: app.id)
+        notifyCaptured(result, from: owner)
         return result
     }
 
-    private func notifyCaptured(_ result: IngestResult, sourceAppID: String) {
+    private func stableSnapshot(from owner: SourceApplication, frontmost: SourceApplication, version: Int) -> RawClipboardSnapshot? {
+        let value = board.changeCount == version ? snapshot(from: owner) : nil
+        let after = source()
+        let finalVersion = board.changeCount
+        guard finalVersion == version, after.id == frontmost.id, after.pid == frontmost.pid else {
+            // Consume the ambiguous version even if its activation notification arrives after this poll.
+            lastChange = finalVersion
+            return nil
+        }
+        return value
+    }
+
+    private func notifyCaptured(_ result: IngestResult, from app: SourceApplication) {
         switch result {
         case let .inserted(card), let .bumped(card):
-            onItemCaptured?(card, sourceAppID)
+            if settings.soundEnabled { feedback() }
+            do { try icons.cache(app) }
+            catch { Logger.paste.error("Could not cache application icon: \(error.localizedDescription)") }
+            onItemCaptured?(card, app.id)
         case .ignored:
             break
         }
@@ -112,6 +210,6 @@ public final class ClipboardMonitor {
         let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier),
                                                          .init(UTType.gif.identifier), .init(UTType.webP.identifier)]
         if let type = board.availableType(from: imageTypes) { value.image = board.data(forType: type) }
-        if value.image == nil { value.text = text ?? board.string(forType: .URL) }
+        value.text = text.flatMap { $0.isEmpty ? nil : $0 } ?? board.string(forType: .URL)
     }
 }

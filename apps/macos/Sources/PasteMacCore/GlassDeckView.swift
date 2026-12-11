@@ -11,6 +11,7 @@ struct GlassDeckView: View {
         self.fieldBridge = fieldBridge
     }
 
+    @State private var fieldLeft: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -22,20 +23,22 @@ struct GlassDeckView: View {
         .padding(.horizontal, 14)
         .padding(.top, 10)
         .padding(.bottom, 12)
-        .overlay(alignment: .top) {
-            if let search = viewModel.focusState.searchState {
-                let suggestions = viewModel.currentSuggestions
-                if !suggestions.isEmpty {
+        .coordinateSpace(name: "deck")
+        .overlay(alignment: .topLeading) {
+            if case let .searching(search) = viewModel.focusState, !viewModel.currentSuggestions.isEmpty {
+                GeometryReader { geometry in
+                    let width = min(268, max(0, geometry.size.width - 28))
+                    let left = min(max(14, fieldLeft + fieldBridge.caretOffset), geometry.size.width - width - 14)
                     SuggestionPopoverView(
-                        suggestions: suggestions,
-                        highlightedIndex: search.highlightedSuggestionIndex,
+                        suggestions: viewModel.currentSuggestions,
+                        highlightedID: search.highlightedSuggestionID,
                         appIcons: viewModel.appIcons,
                         imageCache: viewModel.imageCache,
                         iconRevision: viewModel.iconRevision,
                         onSelect: { viewModel.dispatch(.addToken($0.token)) }
                     )
-                    .padding(.top, 48)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                    .frame(width: width)
+                    .offset(x: left, y: 48)
                 }
             }
         }
@@ -62,7 +65,7 @@ struct GlassDeckView: View {
         let search = viewModel.focusState.searchState
         let isExpanded = search != nil
         let isSearching = if case .searching = viewModel.focusState { true } else { false }
-        let hasHighlighted = (search?.highlightedSuggestionIndex != nil) && !viewModel.currentSuggestions.isEmpty
+        let hasHighlighted = viewModel.currentSuggestions.contains { $0.id == search?.highlightedSuggestionID }
 
         ZStack {
             if !isExpanded {
@@ -78,12 +81,7 @@ struct GlassDeckView: View {
     }
 
     private var magnifierButton: some View {
-        Button {
-            viewModel.dispatch(.activateSearch(initialText: nil))
-            if let window = fieldBridge.field.window {
-                fieldBridge.focus(in: window)
-            }
-        } label: {
+        Button(action: activateSearch) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.82))
@@ -91,8 +89,21 @@ struct GlassDeckView: View {
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
+        .disabled(!canActivateSearch)
         .help("搜索剪贴板历史 (⌘F 或直接打字)")
         .accessibilityLabel("搜索剪贴板历史")
+    }
+
+    var canActivateSearch: Bool {
+        if case .browsing = viewModel.focusState { return true }
+        return false
+    }
+
+    func activateSearch() {
+        viewModel.dispatch(.activateSearch(initialText: nil))
+        if case .searching = viewModel.focusState, let window = fieldBridge.field.window {
+            fieldBridge.focus(in: window)
+        }
     }
 
     private func persistentSearchFieldRow(
@@ -160,6 +171,7 @@ struct GlassDeckView: View {
             onEscape: handleSearchEscape
         )
         .frame(minWidth: minW, maxWidth: maxW, minHeight: fieldH, maxHeight: fieldH)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { fieldLeft = $0 }
     }
 
     private func searchPlaceholder(for search: SearchState?) -> String {
@@ -385,27 +397,38 @@ private struct SearchTokenPill: View {
 
 private struct SuggestionPopoverView: View {
     let suggestions: [SearchSuggestion]
-    let highlightedIndex: Int?
+    let highlightedID: String?
     let appIcons: AppIconCache
     let imageCache: ImageMemoryCache
     let iconRevision: UInt64
     let onSelect: (SearchSuggestion) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, item in
-                SuggestionRowView(
-                    suggestion: item,
-                    isHighlighted: highlightedIndex == index,
-                    appIcons: appIcons,
-                    imageCache: imageCache,
-                    iconRevision: iconRevision,
-                    onSelect: { onSelect(item) }
-                )
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(suggestions) { item in
+                        SuggestionRowView(
+                            suggestion: item,
+                            isHighlighted: highlightedID == item.id,
+                            appIcons: appIcons,
+                            imageCache: imageCache,
+                            iconRevision: iconRevision,
+                            onSelect: { onSelect(item) }
+                        )
+                        .id(item.id)
+                    }
+                }
+                .padding(6)
+            }
+            .onChange(of: highlightedID, initial: true) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+            .onChange(of: suggestions.map(\.id)) {
+                if let highlightedID { proxy.scrollTo(highlightedID) }
             }
         }
-        .padding(6)
-        .frame(width: 268)
+        .frame(height: min(206, CGFloat(suggestions.count * 34 + 10)))
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)

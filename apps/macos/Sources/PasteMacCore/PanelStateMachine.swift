@@ -39,18 +39,18 @@ public struct SearchSuggestion: Hashable, Identifiable, Sendable {
 public struct SearchState: Equatable, Sendable {
     public var tokens: [SearchToken]
     public var query: String
-    public var highlightedSuggestionIndex: Int?
+    public var highlightedSuggestionID: String?
     public var selectedCardID: String?
 
     public init(
         tokens: [SearchToken] = [],
         query: String = "",
-        highlightedSuggestionIndex: Int? = nil,
+        highlightedSuggestionID: String? = nil,
         selectedCardID: String? = nil
     ) {
         self.tokens = tokens
         self.query = query
-        self.highlightedSuggestionIndex = highlightedSuggestionIndex
+        self.highlightedSuggestionID = highlightedSuggestionID
         self.selectedCardID = selectedCardID
     }
 
@@ -397,7 +397,7 @@ public enum PanelFocusMachine {
         let search = SearchState(
             tokens: [],
             query: query,
-            highlightedSuggestionIndex: hits.isEmpty ? nil : 0,
+            highlightedSuggestionID: hits.first?.id,
             selectedCardID: selected
         )
         state = .searching(search)
@@ -412,7 +412,7 @@ public enum PanelFocusMachine {
         guard case var .searching(search) = state, search.query != query else { return [] }
         search.query = query
         let hits = SuggestionMatcher.match(query: query, excluding: search.tokens, sourceApps: sourceApps)
-        search.highlightedSuggestionIndex = hits.isEmpty ? nil : 0
+        search.highlightedSuggestionID = hits.first?.id
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }
@@ -425,15 +425,16 @@ public enum PanelFocusMachine {
         guard case var .searching(search) = state else { return [] }
         let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
         guard !hits.isEmpty else {
-            search.highlightedSuggestionIndex = nil
+            search.highlightedSuggestionID = nil
             state = .searching(search)
             return []
         }
+        let current = hits.firstIndex { $0.id == search.highlightedSuggestionID }
         if delta > 0 {
-            let current = search.highlightedSuggestionIndex
-            search.highlightedSuggestionIndex = current.map { min($0 + delta, hits.count - 1) } ?? 0
-        } else if delta < 0, let current = search.highlightedSuggestionIndex {
-            search.highlightedSuggestionIndex = current == 0 ? nil : max(0, current + delta)
+            let next = current.map { min($0 + delta, hits.count - 1) } ?? 0
+            search.highlightedSuggestionID = hits[next].id
+        } else if delta < 0, let current {
+            search.highlightedSuggestionID = current == 0 ? nil : hits[max(0, current + delta)].id
         }
         state = .searching(search)
         return []
@@ -444,10 +445,8 @@ public enum PanelFocusMachine {
         hasMarkedText: Bool,
         sourceApps: [SourceAppSummary]
     ) -> [PanelEffect] {
-        guard !hasMarkedText, case let .searching(search) = state else { return [] }
-        let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
-        guard let index = search.highlightedSuggestionIndex, hits.indices.contains(index) else { return [] }
-        return addToken(state: &state, token: hits[index].token)
+        guard !hasMarkedText else { return [] }
+        return commitHighlightedIfActive(state: &state, sourceApps: sourceApps) ?? []
     }
 
     private static func addToken(state: inout PanelFocusState, token: SearchToken) -> [PanelEffect] {
@@ -455,11 +454,11 @@ public enum PanelFocusMachine {
         case var .searching(search):
             if !search.tokens.contains(token) { search.tokens.append(token) }
             search.query = ""
-            search.highlightedSuggestionIndex = nil
+            search.highlightedSuggestionID = nil
             state = .searching(search)
             return [.reloadCards(.resetToFirst)]
         case let .browsing(selected):
-            state = .searching(SearchState(tokens: [token], query: "", highlightedSuggestionIndex: nil, selectedCardID: selected))
+            state = .searching(SearchState(tokens: [token], query: "", highlightedSuggestionID: nil, selectedCardID: selected))
             return [.reloadCards(.resetToFirst)]
         case .hidden, .previewing:
             return []
@@ -474,7 +473,7 @@ public enum PanelFocusMachine {
         guard case var .searching(search) = state else { return [] }
         search.tokens.removeAll { $0 == token }
         let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
-        search.highlightedSuggestionIndex = hits.isEmpty ? nil : 0
+        search.highlightedSuggestionID = hits.first?.id
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }
@@ -483,7 +482,7 @@ public enum PanelFocusMachine {
         guard !hasMarkedText, case var .searching(search) = state,
               search.query.isEmpty, !search.tokens.isEmpty else { return [] }
         search.tokens.removeLast()
-        search.highlightedSuggestionIndex = nil
+        search.highlightedSuggestionID = nil
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }
@@ -492,7 +491,7 @@ public enum PanelFocusMachine {
         guard case var .searching(search) = state, search.hasActiveFilters else { return [] }
         search.tokens = []
         search.query = ""
-        search.highlightedSuggestionIndex = nil
+        search.highlightedSuggestionID = nil
         state = .searching(search)
         return [.reloadCards(.resetToFirst)]
     }
@@ -520,10 +519,10 @@ public enum PanelFocusMachine {
         sourceApps: [SourceAppSummary]
     ) -> [PanelEffect]? {
         guard case let .searching(search) = state,
-              let index = search.highlightedSuggestionIndex else { return nil }
+              let id = search.highlightedSuggestionID else { return nil }
         let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
-        guard hits.indices.contains(index) else { return nil }
-        return addToken(state: &state, token: hits[index].token)
+        guard let hit = hits.first(where: { $0.id == id }) else { return nil }
+        return addToken(state: &state, token: hit.token)
     }
 
     private static func pasteFromSearchIfPresent(

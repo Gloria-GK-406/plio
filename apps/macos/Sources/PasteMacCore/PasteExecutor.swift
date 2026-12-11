@@ -5,7 +5,7 @@ import PasteCoreBridge
 import UniformTypeIdentifiers
 
 public enum PasteOutcome: Equatable, Sendable {
-    case pasted, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
+    case pasted, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
 @MainActor
@@ -14,32 +14,53 @@ public final class PasteExecutor {
     private let engine: PasteEngine
     private let board: NSPasteboard
     private let monitor: ClipboardMonitor
+    private let readDetail: (String) async throws -> ItemDetail
+    private let frontmostPID: @MainActor () -> pid_t?
+    private var isPasting = false
     private let isTrusted: () -> Bool
     private let sendPaste: @MainActor () throws -> Void
 
     init(engine: PasteEngine, board: NSPasteboard, monitor: ClipboardMonitor,
          isTrusted: @escaping () -> Bool = AXIsProcessTrusted,
+         frontmostPID: @escaping @MainActor () -> pid_t? = SourceApplication.frontmostPID,
+         readDetail: ((String) async throws -> ItemDetail)? = nil,
          sendPaste: @escaping @MainActor () throws -> Void = PasteExecutor.sendCommandV) {
         self.engine = engine
         self.board = board
         self.monitor = monitor
+        self.frontmostPID = frontmostPID
+        self.readDetail = readDetail ?? engine.readDetail
         self.isTrusted = isTrusted
         self.sendPaste = sendPaste
     }
 
     public func paste(id: String, asPlainText: Bool = false, dismiss: () -> Void) async throws -> PasteOutcome {
-        let detail = try await engine.readDetail(id: id)
+        try await paste(id: id, asPlainText: asPlainText, target: frontmostPID(), isCurrent: { true }, dismiss: dismiss)
+    }
+
+    func paste(id: String, asPlainText: Bool, target: pid_t?, isCurrent: () -> Bool,
+               dismiss: () -> Void) async throws -> PasteOutcome {
+        guard !isPasting else { throw CancellationError() }
+        isPasting = true
+        defer { isPasting = false }
+        let detail = try await readDetail(id)
         let items = try await Self.representations(of: detail, plain: asPlainText)
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
         guard !items.isEmpty else {
             if case .files = detail { return .missingFiles }
             return .noPlainText
         }
         let version = try write(items)
-        let authorized = isTrusted()
         dismiss()
-        guard authorized else { return .copiedNeedsAccessibilityPermission }
+        return try await sendIfTargetUnchanged(version: version, target: target, isCurrent: isCurrent)
+    }
+
+    private func sendIfTargetUnchanged(version: Int, target: pid_t?, isCurrent: () -> Bool) async throws -> PasteOutcome {
+        guard isTrusted() else { return .copiedNeedsAccessibilityPermission }
         try await Task.sleep(for: .milliseconds(30))
         guard board.changeCount == version else { throw Failure.clipboardChanged }
+        guard isCurrent(), let target, frontmostPID() == target else { return .copiedTargetChanged }
         try sendPaste()
         if try engine.getSettings().soundEnabled { SoundFeedback.play() }
         return .pasted
@@ -97,7 +118,7 @@ public final class PasteExecutor {
 
     @concurrent
     private static func imageData(at url: URL, exportExtension: String?) async throws -> (Data, URL?) {
-        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+        let bytes = try Data(contentsOf: url)
         let export = try exportExtension.map { try DragImageExports.shared.write(bytes, fileExtension: $0) }
         return (bytes, export)
     }

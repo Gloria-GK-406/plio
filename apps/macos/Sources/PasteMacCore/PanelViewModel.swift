@@ -89,9 +89,13 @@ public final class PanelViewModel: EngineEventReceiver {
         let cursor: CardCursor
     }
 
-    private let pasteHandler: PasteHandler
+    typealias SessionPasteHandler = @MainActor (String, Bool, pid_t?, @escaping () -> Bool, @escaping () -> Void) async throws -> PasteOutcome
+    private let pasteHandler: SessionPasteHandler
+    private var targetPID: pid_t?
+    private var pasting = false
     private var sessionGeneration: UInt64 = 0
     private var currentFilterVersion: UInt64 = 0
+    private var loadedItemCount = 0
     private var loadedFilterVersion: UInt64 = 0
     private var reloadSequence: UInt64 = 0
     private var loadedReloadSequence: UInt64 = 0
@@ -99,17 +103,24 @@ public final class PanelViewModel: EngineEventReceiver {
     private var userOverrodeSelectionInCurrentGeneration: Bool = false
     private var sourceAppsGeneration: UInt64 = 0
     private var scrollNonce: UInt64 = 0
-    private var queryTask: Task<Void, Never>?
+    private(set) var queryTask: Task<Void, Never>?
     private var loadMoreTask: Task<Void, Never>?
     private var sourceAppsTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
 
-    public init(
+    public convenience init(
         dataSource: any PanelDataSource,
         appIcons: AppIconCache,
         imageCache: ImageMemoryCache = ImageMemoryCache(),
         pasteHandler: @escaping PasteHandler
     ) {
+        self.init(dataSource: dataSource, appIcons: appIcons, imageCache: imageCache) { id, plain, _, _, dismiss in
+            try await pasteHandler(id, plain, dismiss)
+        }
+    }
+
+    init(dataSource: any PanelDataSource, appIcons: AppIconCache, imageCache: ImageMemoryCache = ImageMemoryCache(),
+         pasteHandler: @escaping SessionPasteHandler) {
         self.dataSource = dataSource
         self.appIcons = appIcons
         self.imageCache = imageCache
@@ -137,7 +148,8 @@ public final class PanelViewModel: EngineEventReceiver {
         return .noHistory
     }
 
-    public func openPanel() {
+    public func openPanel(targetPID: pid_t? = nil) {
+        self.targetPID = targetPID
         sessionGeneration &+= 1
         dispatch(.open(firstCardID: nil))
         refreshSourceApps()
@@ -211,7 +223,10 @@ public final class PanelViewModel: EngineEventReceiver {
         }
         let sequence = reloadSequence
         let targetFilterVersion = currentFilterVersion
-        let filter = currentQueryFilter
+        var filter = currentQueryFilter
+        if reason == .preserveSelection && isCurrentPageReady {
+            filter.limit = max(filter.limit, UInt32(clamping: loadedItemCount))
+        }
         queryTask?.cancel()
         loadMoreTask?.cancel()
         loadMoreTask = nil
@@ -235,6 +250,7 @@ public final class PanelViewModel: EngineEventReceiver {
         loadedReloadSequence = sequence
         loadedFilterVersion = filterVersion
         cards = page.items
+        loadedItemCount = cards.count
         nextCursor = page.nextCursor
         hasLoadedOnce = true
         let shouldReset = pendingResetToFirst && !userOverrodeSelectionInCurrentGeneration
@@ -279,6 +295,7 @@ public final class PanelViewModel: EngineEventReceiver {
               nextCursor == token.cursor else { return }
         let existing = Set(cards.map(\.id))
         cards.append(contentsOf: page.items.filter { !existing.contains($0.id) })
+        loadedItemCount = cards.count
         nextCursor = page.nextCursor
     }
 
@@ -301,21 +318,33 @@ public final class PanelViewModel: EngineEventReceiver {
 
     public func pasteCard(id: String, plainText: Bool = false) {
         guard canAct(on: id) else { return }
+        let generation = sessionGeneration
+        let filter = currentFilterVersion
         Task { [weak self] in
-            _ = await self?.executePaste(id: id, plainText: plainText)
+            guard let self, isContextActionStillValid(cardID: id, session: generation, filterVersion: filter) else { return }
+            _ = await executePaste(id: id, plainText: plainText)
         }
     }
 
     @discardableResult
     public func executePaste(id: String, plainText: Bool = false) async -> PasteOutcome? {
-        guard canAct(on: id) else { return nil }
+        guard !pasting, focusState.isVisible, canAct(on: id) else { return nil }
+        pasting = true
+        defer { pasting = false }
+        var generation = sessionGeneration
+        let filter = currentFilterVersion
         do {
-            let outcome = try await pasteHandler(id, plainText) { [weak self] in
-                self?.focusState = .hidden
-                self?.onDismissPanel()
-            }
+            let outcome = try await pasteHandler(id, plainText, targetPID, {
+                self.sessionGeneration == generation && self.currentFilterVersion == filter
+            }, {
+                self.focusState = .hidden
+                self.onDismissPanel()
+                generation = self.sessionGeneration
+            })
             handlePasteOutcome(outcome)
             return outcome
+        } catch is CancellationError {
+            return nil
         } catch {
             Logger.paste.error("Paste failed: \(error.localizedDescription)")
             return nil
@@ -461,6 +490,8 @@ public final class PanelViewModel: EngineEventReceiver {
         switch outcome {
         case .pasted:
             break
+        case .copiedTargetChanged:
+            presentHUD(.init(message: "已复制，按 ⌘V 粘贴"))
         case .copiedNeedsAccessibilityPermission:
             presentHUD(.accessibilityFallback)
         case .missingFiles:

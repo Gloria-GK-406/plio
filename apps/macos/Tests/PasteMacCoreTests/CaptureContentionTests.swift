@@ -1,0 +1,106 @@
+import AppKit
+import PasteCoreBridge
+import Synchronization
+import Testing
+@testable import PasteMacCore
+
+// Model the synchronous FFI calls sharing the Rust database mutex during a clear.
+private final class LockedEngine: PasteEngine, @unchecked Sendable {
+    let database = NSLock()
+    let holding = Mutex(false)
+    let release = DispatchSemaphore(value: 0)
+    let blockedReads = Mutex(0)
+    let mainThreadReads = Mutex(0)
+    let paused = Mutex(false)
+    let saved = Mutex<Settings?>(nil)
+    let captured = Mutex<[String]>([])
+
+    override func clearHistory() {
+        database.withLock {
+            holding.withLock { $0 = true }
+            _ = release.wait(timeout: .now() + 3)
+            holding.withLock { $0 = false }
+        }
+    }
+
+    private func read<T>(_ value: T) -> T {
+        if holding.withLock({ $0 }) {
+            blockedReads.withLock { $0 += 1 }
+            if Thread.isMainThread { mainThreadReads.withLock { $0 += 1 } }
+        }
+        return database.withLock { value }
+    }
+
+    override func isCapturePaused() -> Bool { read(paused.withLock { $0 }) }
+    override func getSettings() -> Settings { read(saved.withLock { $0! }) }
+    override func ingest(snapshot: RawClipboardSnapshot) -> IngestResult {
+        if let text = snapshot.text { captured.withLock { $0.append(text) } }
+        return .ignored(.sensitive)
+    }
+}
+
+@MainActor @Test func clearLockLeavesPollingMenuAndSettingsResponsive() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let engine = LockedEngine(noPointer: .init())
+    let settings = try store.engine.getSettings()
+    engine.saved.withLock { $0 = settings }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let notifications = NotificationCenter()
+    let source = Mutex("old")
+    let monitor = ClipboardMonitor(board: board, engine: engine, icons: AppIconCache(dataDirectory: store.dir), settings: settings,
+        source: { source.withLock { .init(id: $0, name: $0, icon: { nil }) } }, activations: notifications)
+    monitor.start()
+    defer { monitor.stop() }
+    let model = SettingsViewModel(engine: engine, settings: settings, register: { _ in }, login: { _ in })
+    let clear = HistoryClearAction(clear: { try await engine.clearHistoryOffMain() }, onError: { _ in Issue.record("清空失败") })
+    let window = SettingsWindowController(model: model, history: clear)
+    defer { window.close() }
+    clear.run()
+    defer { engine.release.signal() }
+    try await waitUntil { engine.holding.withLock { $0 } }
+    board.clearContents()
+    board.setString("before switch", forType: .string)
+    source.withLock { $0 = "new" }
+    notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    engine.saved.withLock { $0?.shortcut = "opt+j" }
+    window.show()
+    #expect(model.shortcutDraft == "⇧⌘V")
+    let poll = Task { try await monitor.poll() }
+    try await waitUntil { engine.blockedReads.withLock { $0 >= 2 } }
+    #expect(engine.holding.withLock { $0 })
+    #expect(engine.mainThreadReads.withLock { $0 } == 0)
+    #expect(NSApp.windows.contains { $0.title == "Paste 设置" && $0.isVisible })
+    engine.release.signal()
+    _ = try await poll.value
+    try await waitUntil { !clear.isRunning && model.shortcutDraft == "opt+j" }
+}
+
+@MainActor @Test func stalePausedReadCannotConsumeCopyAfterResume() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let engine = LockedEngine(noPointer: .init())
+    let settings = try store.engine.getSettings()
+    engine.saved.withLock { $0 = settings }
+    engine.paused.withLock { $0 = true }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let monitor = ClipboardMonitor(board: board, engine: engine, icons: AppIconCache(dataDirectory: store.dir), settings: settings, paused: true,
+                                   source: { .init(id: "editor", name: "Editor", icon: { nil }) })
+    let clear = Task { try await engine.clearHistoryOffMain() }
+    defer { engine.release.signal() }
+    try await waitUntil { engine.holding.withLock { $0 } }
+    let stale = Task { try await monitor.poll() }
+    try await waitUntil { engine.blockedReads.withLock { $0 > 0 } }
+    engine.paused.withLock { $0 = false }
+    monitor.observePause(false)
+    board.clearContents()
+    board.setString("after resume", forType: .string)
+    engine.release.signal()
+    try await clear.value
+    _ = try await stale.value
+    _ = try await monitor.poll()
+    #expect(engine.captured.withLock { $0 } == ["after resume"])
+}

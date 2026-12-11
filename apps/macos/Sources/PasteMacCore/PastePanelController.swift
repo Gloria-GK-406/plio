@@ -52,15 +52,29 @@ public final class PastePanelController {
         previewController = controller
         return controller
     }
+    private let frontmostPID: () -> pid_t?
     private let panel: PasteNonActivatingPanel
     private let searchFieldBridge = SearchFieldBridge()
     private let hudController = PasteHUDController()
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
-    private var finishHiding: Task<Void, Never>?
+    private var hideGeneration: UInt64 = 0
+    private let reduceMotion: @MainActor () -> Bool
+    private let waitForFade: @MainActor () async throws -> Void
+    private(set) var finishHiding: Task<Void, Never>?
 
-    public init(viewModel: PanelViewModel, previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
+    public convenience init(viewModel: PanelViewModel, previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
+        self.init(viewModel: viewModel, frontmostPID: SourceApplication.frontmostPID, previewOpened: previewOpened)
+    }
+
+    init(viewModel: PanelViewModel, frontmostPID: @escaping () -> pid_t?,
+         reduceMotion: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+         waitForFade: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .milliseconds(120)) },
+         previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
         self.viewModel = viewModel
+        self.frontmostPID = frontmostPID
+        self.reduceMotion = reduceMotion
+        self.waitForFade = waitForFade
         panel = PasteNonActivatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: PanelLayoutGeometry.panelHeight)
         )
@@ -107,25 +121,30 @@ public final class PastePanelController {
     var searchField: FocusableSearchTextField { searchFieldBridge.field }
 
     public func toggle() {
-        if isVisible {
+        if viewModel.focusState.isVisible {
             viewModel.dispatch(.close)
         } else {
             show()
         }
     }
 
-    public func show() {
+    private func invalidatePendingHide() {
+        hideGeneration &+= 1
         finishHiding?.cancel()
+        finishHiding = nil
+    }
+
+    public func show() {
+        invalidatePendingHide()
         let activeScreen = PanelLayoutGeometry.screen(containing: NSEvent.mouseLocation, screens: NSScreen.screens)
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let targetFrame = PanelLayoutGeometry.panelFrame(for: activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800))
 
-        viewModel.openPanel()
+        viewModel.openPanel(targetPID: frontmostPID())
         installOutsideClickMonitor()
 
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if reduceMotion {
+        if reduceMotion() {
             panel.setFrame(targetFrame, display: true)
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.alphaValue = 1
@@ -157,15 +176,14 @@ public final class PastePanelController {
     }
 
     public func hide(animated: Bool = true) {
+        invalidatePendingHide()
         removeOutsideClickMonitor()
         previewController?.hide()
         searchFieldBridge.resignFocus(in: panel)
         viewModel.closePanel()
         guard panel.isVisible else { return }
 
-        finishHiding?.cancel()
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard animated, !reduceMotion else {
+        guard animated, !reduceMotion() else {
             panel.orderOut(nil)
             panel.alphaValue = 1
             return
@@ -179,10 +197,14 @@ public final class PastePanelController {
             panel.animator().alphaValue = 0
         }
         // Native drag tracking can interrupt the AppKit animation completion handler.
-        finishHiding = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            self?.panel.orderOut(nil)
-            self?.panel.alphaValue = 1
+        let generation = hideGeneration
+        finishHiding = Task { [weak self, waitForFade] in
+            do { try await waitForFade() } catch { return }
+            guard let self, !Task.isCancelled, self.hideGeneration == generation,
+                  !self.viewModel.focusState.isVisible else { return }
+            self.panel.orderOut(nil)
+            self.panel.alphaValue = 1
+            self.finishHiding = nil
         }
     }
 

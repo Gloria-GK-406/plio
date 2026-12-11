@@ -5,7 +5,8 @@ import SwiftUI
 /// keystroke in browsing mode can synchronously enable, focus, and forward the raw
 /// `NSEvent` through `NSTextInputContext` (preserving Chinese IME pinyin composition).
 @MainActor
-final class SearchFieldBridge {
+@Observable final class SearchFieldBridge {
+    var caretOffset: CGFloat = 0
     let field: FocusableSearchTextField
 
     init() {
@@ -164,9 +165,12 @@ struct SearchTokenField: NSViewRepresentable {
             }
         }
         nsView.syncFocusIfNeeded()
+        context.coordinator.observeEditor(nsView.currentEditor())
+        context.coordinator.scheduleCaretUpdate()
     }
 
     static func dismantleNSView(_ nsView: FocusableSearchTextField, coordinator: Coordinator) {
+        coordinator.observeEditor(nil)
         if nsView.delegate === coordinator {
             nsView.delegate = nil
         }
@@ -180,7 +184,42 @@ struct SearchTokenField: NSViewRepresentable {
             self.parent = parent
         }
 
+        private weak var observedEditor: NSText?
+
+        func observeEditor(_ editor: NSText?) {
+            guard editor !== observedEditor else { return }
+            NotificationCenter.default.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: observedEditor)
+            observedEditor = editor
+            if let editor {
+                NotificationCenter.default.addObserver(self, selector: #selector(scheduleCaretUpdate),
+                    name: NSTextView.didChangeSelectionNotification, object: editor)
+            }
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            observeEditor(parent.bridge.field.currentEditor())
+            scheduleCaretUpdate()
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            observeEditor(nil)
+        }
+
+        @objc func scheduleCaretUpdate() {
+            // Wait for AppKit to position/scroll the field editor after the input or layout change.
+            Task { @MainActor [weak self] in
+                guard let bridge = self?.parent.bridge, let window = bridge.field.window,
+                      let editor = bridge.field.currentEditor() as? NSTextView else { return }
+                let range = NSRange(location: editor.selectedRange().location, length: 0)
+                let screenRect = editor.firstRect(forCharacterRange: range, actualRange: nil)
+                let rect = bridge.field.convert(window.convertFromScreen(screenRect), from: nil)
+                let x = min(max(0, rect.minX), bridge.field.bounds.width)
+                if bridge.caretOffset != x { bridge.caretOffset = x }
+            }
+        }
+
         func controlTextDidChange(_ obj: Notification) {
+            scheduleCaretUpdate()
             guard let field = obj.object as? NSTextField else { return }
             if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
                 return

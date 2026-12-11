@@ -270,6 +270,7 @@ struct GlassCardView: View {
     }
 
     private func filesBody(count: UInt64, firstName: String) -> some View {
+        let missing = fileStatus?.hasMissingFiles == true
         let displayName = firstName.isEmpty ? card.previewText : firstName
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
@@ -290,8 +291,10 @@ struct GlassCardView: View {
                     }
                 }
             }
+            .saturation(missing ? 0 : 1)
+            .opacity(missing ? 0.55 : 1)
             Spacer(minLength: 0)
-            Text(fileStatus?.hasMissingFiles == true ? "文件已失效" : (count > 1 ? "共 \(count) 个项目" : "本地文件引用"))
+            Text(missing ? "文件已失效" : (count > 1 ? "共 \(count) 个项目" : "本地文件引用"))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
         }

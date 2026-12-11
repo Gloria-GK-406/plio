@@ -7,38 +7,71 @@ import UniformTypeIdentifiers
 @MainActor @Observable
 final class SettingsViewModel {
     private let engine: PasteEngine
+    private var revision: UInt64 = 0
+    var onSave: (PasteCoreBridge.Settings) -> Void = { _ in }
     private let register: (String?) throws -> Void
     private let login: (Bool) throws -> Void
     private(set) var settings: PasteCoreBridge.Settings
+    private let persist: (SettingsPatch) throws -> PasteCoreBridge.Settings
+    private var effectiveShortcut: String?
+    var shortcutDraft: String
     var trusted = AXIsProcessTrusted()
 
     init(
-        engine: PasteEngine, register: @escaping (String?) throws -> Void,
-        login: @escaping (Bool) throws -> Void
-    ) throws {
+        engine: PasteEngine, settings saved: PasteCoreBridge.Settings, register: @escaping (String?) throws -> Void,
+        login: @escaping (Bool) throws -> Void,
+        persist: ((SettingsPatch) throws -> PasteCoreBridge.Settings)? = nil
+    ) {
         self.engine = engine
         self.register = register
         self.login = login
-        settings = try engine.getSettings()
+        self.persist = persist ?? engine.updateSettings
+        settings = saved
+        effectiveShortcut = saved.shortcut
+        shortcutDraft = saved.shortcut ?? "⇧⌘V"
     }
 
-    func save(_ patch: SettingsPatch) throws { settings = try engine.updateSettings(patch: patch) }
+    func save(_ patch: SettingsPatch) throws {
+        settings = try persist(patch)
+        revision &+= 1
+        onSave(settings)
+    }
 
     func setShortcut(_ value: String?) throws {
+        let previous = effectiveShortcut
+        defer { resetShortcutDraft() }
         _ = try HotkeyShortcut.parse(value ?? "⇧⌘V")
         try register(value)
-        do { try save(.init(shortcut: value.map { .custom(value: $0) } ?? .platformDefault)) } catch {
-            try register(settings.shortcut)
-            throw error
+        effectiveShortcut = value
+        try save(.init(shortcut: value.map { .custom(value: $0) } ?? .platformDefault)) {
+            try register(previous)
+            effectiveShortcut = previous
         }
     }
 
     func setLogin(_ enabled: Bool) throws {
         try login(enabled)
-        do { try save(.init(launchAtLogin: enabled)) } catch {
-            try login(settings.launchAtLogin)
-            throw error
+        try save(.init(launchAtLogin: enabled)) { try login(settings.launchAtLogin) }
+    }
+
+    private func save(_ patch: SettingsPatch, rollback: () throws -> Void) throws {
+        do { try save(patch) }
+        catch let original {
+            do { try rollback() }
+            catch { throw SettingsFailure.rollback(original, error) }
+            throw original
         }
+    }
+
+    func resetShortcutDraft() { shortcutDraft = effectiveShortcut ?? "⇧⌘V" }
+
+    func refresh(draftOnShow: String) async throws {
+        revision &+= 1
+        let request = revision
+        let latest = try await engine.readSettings()
+        guard !Task.isCancelled, request == revision else { return }
+        settings = latest
+        if shortcutDraft == draftOnShow { shortcutDraft = latest.shortcut ?? "⇧⌘V" }
     }
 
     func addIgnoredApp(_ input: String) throws {
@@ -59,13 +92,17 @@ final class SettingsViewModel {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
     }
-
-    func clearHistory() throws { try engine.clearHistory() }
 }
 
 private enum SettingsFailure: LocalizedError {
     case invalidBundleID
-    var errorDescription: String? { "请输入有效的 App Bundle ID，例如 com.example.Editor。" }
+    case rollback(any Error, any Error)
+    var errorDescription: String? {
+        switch self {
+        case .invalidBundleID: "请输入有效的 App Bundle ID，例如 com.example.Editor。"
+        case let .rollback(save, restore): "保存失败（\(save.localizedDescription)）。恢复原设置也失败（\(restore.localizedDescription)）。"
+        }
+    }
 }
 extension UInt8 {
     fileprivate var isBundleIDCharacter: Bool {
@@ -78,24 +115,41 @@ extension UInt8 {
 
 @MainActor final class SettingsWindowController {
     private let window: NSWindow
-    init(model: SettingsViewModel) {
+    private var refreshTask: Task<Void, Never>?
+    private let model: SettingsViewModel
+    init(model: SettingsViewModel, history: HistoryClearAction) {
+        self.model = model
         window = NSWindow(
-            contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            contentViewController: NSHostingController(rootView: SettingsView(model: model, historyAction: history)))
         window.title = "Paste 设置"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.center()
     }
     func show() {
+        refreshTask?.cancel()
+        let draft = model.settings.shortcut ?? "⇧⌘V"
+        model.shortcutDraft = draft
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        refreshTask = Task { [model, window] in
+            do { try await model.refresh(draftOnShow: draft) }
+            catch {
+                guard !Task.isCancelled, window.isVisible else { return }
+                AppCoordinator.presentError(error)
+            }
+        }
     }
-    func close() { window.close() }
+
+    func close() {
+        refreshTask?.cancel()
+        window.close()
+    }
 }
 
 private struct SettingsView: View {
-    let model: SettingsViewModel
-    @State private var shortcut = ""
+    @Bindable var model: SettingsViewModel
+    let historyAction: HistoryClearAction
     @State private var bundleID = ""
     @State private var errorMessage: String?
     @State private var confirmClear = false
@@ -107,7 +161,6 @@ private struct SettingsView: View {
             permissions.tabItem { Label("权限", systemImage: "hand.raised") }
         }
         .padding(14).frame(width: 560, height: 510)
-        .onAppear { shortcut = model.settings.shortcut ?? "⇧⌘V" }
         .alert(
             "无法应用设置",
             isPresented: .init(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
@@ -129,17 +182,16 @@ private struct SettingsView: View {
                 Toggle("提示音", isOn: binding(\.soundEnabled) { try model.save(.init(soundEnabled: $0)) })
             }
             Section("全局呼出快捷键") {
-                TextField("快捷键", text: $shortcut).onSubmit { applyShortcut() }
+                TextField("快捷键", text: $model.shortcutDraft).onSubmit { applyShortcut() }
                 HStack {
-                    ShortcutRecorder {
-                        shortcut = $0
+                    ShortcutRecorder(reject: model.resetShortcutDraft) {
+                        model.shortcutDraft = $0
                         applyShortcut()
                     }
                     Spacer()
                     Button("恢复默认") {
                         attempt {
                             try model.setShortcut(nil)
-                            shortcut = "⇧⌘V"
                         }
                     }
                     Button("保存") { applyShortcut() }
@@ -182,9 +234,10 @@ private struct SettingsView: View {
                 }
             }
             Button("清空全部历史…", role: .destructive) { confirmClear = true }
+                .disabled(historyAction.isRunning)
                 .alert("清空全部剪贴板历史？", isPresented: $confirmClear) {
                     Button("取消", role: .cancel) {}
-                    Button("清空全部历史", role: .destructive) { attempt { try model.clearHistory() } }
+                    Button("清空全部历史", role: .destructive) { historyAction.run() }
                 } message: {
                     Text("此操作会删除所有历史记录，无法撤销。")
                 }
@@ -211,7 +264,7 @@ private struct SettingsView: View {
         Binding(get: { model.settings[keyPath: key] }, set: { value in attempt { try set(value) } })
     }
 
-    private func applyShortcut() { attempt { try model.setShortcut(shortcut) } }
+    private func applyShortcut() { attempt { try model.setShortcut(model.shortcutDraft) } }
     private func addBundleID() {
         attempt {
             try model.addIgnoredApp(bundleID)
@@ -231,6 +284,7 @@ private struct SettingsView: View {
 }
 
 struct ShortcutRecorder: NSViewRepresentable {
+    let reject: () -> Void
     let record: (String) -> Void
     func makeNSView(context: Context) -> RecorderButton {
         RecorderButton(title: "录制快捷键", target: nil, action: nil)
@@ -239,9 +293,11 @@ struct ShortcutRecorder: NSViewRepresentable {
         button.target = button
         button.action = #selector(RecorderButton.begin)
         button.record = record
+        button.reject = reject
     }
     final class RecorderButton: NSButton {
         var record: ((String) -> Void)?
+        var reject: (() -> Void)?
         private var recording = false
         override var acceptsFirstResponder: Bool { true }
         @objc func begin() {
@@ -276,6 +332,8 @@ struct ShortcutRecorder: NSViewRepresentable {
             guard
                 let value = HotkeyShortcut.configuration(keyCode: event.keyCode, flags: event.modifierFlags)
             else {
+                reject?()
+                title = "组合无效，请重新录制"
                 NSSound.beep()
                 return
             }

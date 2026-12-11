@@ -6,11 +6,13 @@ cd "$(dirname "$0")/.."
 swift build --package-path apps/macos -c release --product PasteApp
 products=$(swift build --package-path apps/macos -c release --show-bin-path)
 
-bundle=dist/Paste.app/Contents
+mkdir -p dist
+tmp=$(mktemp -d dist/.paste-build.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+staged="$tmp/Paste.app"
+bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$products/PasteApp" "$bundle/MacOS/PasteApp"
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 iconset="$tmp/Paste.iconset"
 mkdir "$iconset"
 sips -s format png -z 1024 1024 assets/icon.svg --out "$tmp/master.png" >/dev/null
@@ -36,5 +38,18 @@ cat > "$bundle/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Info.plist"
-codesign --force --sign - dist/Paste.app
-codesign --verify --strict --verbose dist/Paste.app
+codesign --force --sign - "$staged"
+codesign --verify --strict --verbose "$staged"
+
+# Both directories are on the same volume. A failed swap leaves the installed bundle intact.
+swift - "$staged" dist/Paste.app <<'SWIFT'
+import Darwin
+
+let staged = CommandLine.arguments[1], destination = CommandLine.arguments[2]
+if renamex_np(staged, destination, UInt32(RENAME_EXCL)) != 0 {
+    guard errno == EEXIST, renamex_np(staged, destination, UInt32(RENAME_SWAP)) == 0 else {
+        perror("publish Paste.app")
+        exit(1)
+    }
+}
+SWIFT

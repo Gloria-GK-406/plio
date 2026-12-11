@@ -2,6 +2,28 @@ import AppKit
 import OSLog
 import PasteCoreBridge
 
+@MainActor @Observable
+final class HistoryClearAction {
+    private(set) var isRunning = false
+    private let clear: @Sendable () async throws -> Void
+    private let onError: @MainActor (any Error) -> Void
+
+    init(clear: @escaping @Sendable () async throws -> Void, onError: @escaping @MainActor (any Error) -> Void) {
+        self.clear = clear
+        self.onError = onError
+    }
+
+    func run() {
+        guard !isRunning else { return }
+        isRunning = true
+        Task {
+            defer { isRunning = false }
+            do { try await clear() }
+            catch { onError(error) }
+        }
+    }
+}
+
 @MainActor
 public final class AppCoordinator {
     public let engine: PasteEngine
@@ -9,6 +31,9 @@ public final class AppCoordinator {
     public let executor: PasteExecutor
     public let panelViewModel: PanelViewModel
     public private(set) var panel: PastePanelController?
+    lazy var clearHistory = HistoryClearAction(clear: { [engine] in
+        try await engine.clearHistoryOffMain()
+    }, onError: Self.presentError)
     private let monitor: ClipboardMonitor
     private let eventForwarder: EngineEventForwarder
     public var onShowPanel: () -> Void = {}
@@ -32,12 +57,13 @@ public final class AppCoordinator {
         engine = try PasteEngine.open(dataDir: dataDirectory.path, deviceId: DataDirectory.deviceID(in: dataDirectory),
                                       eventListener: forwarder)
         icons = AppIconCache(dataDirectory: dataDirectory)
-        monitor = ClipboardMonitor(board: board, engine: engine, icons: icons)
+        monitor = try ClipboardMonitor(board: board, engine: engine, icons: icons,
+                                       settings: engine.getSettings(), paused: engine.isCapturePaused())
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
         let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
         let pasteExecutor = executor
-        panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) { id, plainText, dismiss in
-            try await pasteExecutor.paste(id: id, asPlainText: plainText, dismiss: dismiss)
+        panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) { id, plainText, target, isCurrent, dismiss in
+            try await pasteExecutor.paste(id: id, asPlainText: plainText, target: target, isCurrent: isCurrent, dismiss: dismiss)
         }
         forwarder.attach(panelViewModel)
         onShowSettings = { [weak self] in self?.showSettings() }
@@ -59,6 +85,7 @@ public final class AppCoordinator {
         let paused = try engine.isCapturePaused()
         NSApp.setActivationPolicy(.accessory)
         status = StatusBarController(coordinator: self)
+        monitor.updateSettings(settings)
         reflectPause(paused)
         do { try hotkeys.register(settings.shortcut) }
         catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
@@ -86,29 +113,29 @@ public final class AppCoordinator {
 
     private func showSettings() {
         panel?.hide(animated: false)
-        do {
-            if settingsWindow == nil {
-                let model = try SettingsViewModel(engine: engine, register: hotkeys.register, login: LaunchAtLoginManager.apply)
-                settingsWindow = SettingsWindowController(model: model)
-            }
-            settingsWindow?.show()
-        } catch { NSApp.presentError(error) }
+        if settingsWindow == nil {
+            let model = SettingsViewModel(engine: engine, settings: monitor.settings,
+                                          register: hotkeys.register, login: LaunchAtLoginManager.apply)
+            model.onSave = monitor.updateSettings
+            settingsWindow = SettingsWindowController(model: model, history: clearHistory)
+        }
+        settingsWindow?.show()
     }
 
-    func clearHistory() {
-        do { try engine.clearHistory() }
-        catch { NSApp.presentError(error) }
+    static func presentError(_ error: any Error) {
+        NSApp.activate()
+        NSApp.presentError(error)
     }
 
     public func setPaused(until: Int64?) {
         do {
-            monitor.discardCurrentChange()
             try engine.setCapturePaused(untilEpochMs: until)
             reflectPause(try engine.isCapturePaused())
-        } catch { NSApp.presentError(error) }
+        } catch { Self.presentError(error) }
     }
 
     private func reflectPause(_ paused: Bool) {
+        monitor.observePause(paused)
         status?.update(paused: paused)
         panelViewModel.setPaused(paused)
         onPauseChanged(paused)
@@ -119,7 +146,9 @@ public final class AppCoordinator {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200)) } catch { return }
                 guard let self else { return }
-                if (try? engine.isCapturePaused()) == false { reflectPause(false); return }
+                let paused = try? await engine.readCapturePaused()
+                guard !Task.isCancelled else { return }
+                if paused == false { reflectPause(false); return }
             }
         }
     }

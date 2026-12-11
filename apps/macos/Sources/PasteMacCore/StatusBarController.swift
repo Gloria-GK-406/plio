@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class StatusBarController: NSObject {
+final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private unowned let coordinator: AppCoordinator
 
@@ -16,6 +16,7 @@ final class StatusBarController: NSObject {
                                      accessibilityDescription: description)
         item.button?.toolTip = description
         let menu = NSMenu()
+        menu.delegate = self
         add("呼出面板", #selector(showPanel), to: menu)
         if paused {
             add("恢复记录", #selector(resume), to: menu)
@@ -43,6 +44,14 @@ final class StatusBarController: NSObject {
         return entry
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if let panel = coordinator.panel, panel.isVisible { panel.hide(animated: false) }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action != #selector(confirmClear) || !coordinator.clearHistory.isRunning
+    }
+
     func remove() { NSStatusBar.system.removeStatusItem(item) }
     @objc private func showPanel() { coordinator.onShowPanel() }
     @objc private func showSettings() { coordinator.onShowSettings() }
@@ -60,7 +69,8 @@ final class StatusBarController: NSObject {
         alert.informativeText = "此操作会删除所有历史记录，无法撤销。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清空全部历史").hasDestructiveAction = true
+        NSApp.activate()
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        coordinator.clearHistory()
+        coordinator.clearHistory.run()
     }
 }

@@ -31,8 +31,8 @@ import Testing
     let store = try TestStore()
     defer { try? store.remove() }
     var registered: [String?] = []
-    let model = try SettingsViewModel(
-        engine: store.engine, register: { registered.append($0) }, login: { _ in })
+    let model = SettingsViewModel(
+        engine: store.engine, settings: try store.engine.getSettings(), register: { registered.append($0) }, login: { _ in })
     try model.setShortcut("cmd+opt+k")
     #expect(throws: HotkeyShortcut.Failure.self) { try model.setShortcut("shift+k") }
     #expect(registered == ["cmd+opt+k"])
@@ -106,6 +106,8 @@ import Testing
     let recorded = try #require(
         HotkeyShortcut.configuration(keyCode: UInt16(key.keyCode), flags: [.option, .command]))
     #expect(try HotkeyShortcut.parse(recorded) == key)
+    #expect(HotkeyShortcut.configuration(keyCode: UInt16(key.keyCode), flags: []) == nil)
+    #expect(HotkeyShortcut.configuration(keyCode: UInt16(key.keyCode), flags: [.shift]) == nil)
     #expect(HotkeyShortcut.configuration(keyCode: .max, flags: [.command]) == nil)
     #expect(throws: HotkeyShortcut.Failure.self) { try HotkeyShortcut.parse("shift+v") }
     #expect(HotkeyShortcut.Failure.invalidShortcut.localizedDescription.contains("⌘"))
@@ -117,14 +119,20 @@ import Testing
     var values: [String] = []
     recorder.record = { values.append($0) }
     let key = try HotkeyShortcut.parse("cmd+k")
-    func event(code: UInt16) throws -> NSEvent {
+    func event(code: UInt16, flags: NSEvent.ModifierFlags = [.command]) throws -> NSEvent {
         try #require(
             NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                 windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
                 isARepeat: false, keyCode: code))
     }
+    var rejected = 0
+    recorder.reject = { rejected += 1 }
     recorder.begin()
+    for flags: NSEvent.ModifierFlags in [[], [.shift]] {
+        #expect(recorder.performKeyEquivalent(with: try event(code: UInt16(key.keyCode), flags: flags)))
+    }
+    #expect(values.isEmpty && rejected == 2)
     #expect(recorder.performKeyEquivalent(with: try event(code: UInt16(key.keyCode))))
     #expect(values == ["cmd+k"])
     recorder.begin()
@@ -136,8 +144,8 @@ import Testing
     let store = try TestStore()
     defer { try? store.remove() }
     var loginValues: [Bool] = []
-    let model = try SettingsViewModel(
-        engine: store.engine, register: { _ in }, login: { loginValues.append($0) })
+    let model = SettingsViewModel(
+        engine: store.engine, settings: try store.engine.getSettings(), register: { _ in }, login: { loginValues.append($0) })
     try model.setLogin(true)
     #expect(loginValues == [true])
     #expect(try store.engine.getSettings().launchAtLogin)
@@ -212,4 +220,76 @@ import Testing
     #expect(FileManager.default.fileExists(atPath: fresh.path))
     exports.removeExpired(now: start.addingTimeInterval(8 * 86400))
     #expect(!FileManager.default.fileExists(atPath: fresh.path))
+}
+
+@MainActor @Test func settingsSaveFailureRestoresEffectiveShortcutAndLogin() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let original = NSError(domain: "persist", code: 1)
+    let rollback = NSError(domain: "restore", code: 2)
+    var rejectRollback = false
+    var shortcuts: [String?] = []
+    var loginStates: [Bool] = []
+    let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(), register: { value in
+        shortcuts.append(value)
+        if value == nil && rejectRollback { throw rollback }
+    }, login: { value in
+        loginStates.append(value)
+        if !value && rejectRollback { throw rollback }
+    }, persist: { _ in throw original })
+    model.shortcutDraft = "cmd+k"
+    #expect(throws: original) { try model.setShortcut(model.shortcutDraft) }
+    #expect(shortcuts == ["cmd+k", nil] && model.shortcutDraft == "⇧⌘V")
+    #expect(throws: original) { try model.setLogin(true) }
+    #expect(loginStates == [true, false])
+    rejectRollback = true
+    for change in [{ try model.setShortcut("cmd+b") }, { try model.setLogin(true) }] {
+        do {
+            try change()
+            Issue.record("应报告保存及回滚错误")
+        } catch {
+            #expect(error.localizedDescription.contains(original.localizedDescription))
+            #expect(error.localizedDescription.contains(rollback.localizedDescription))
+        }
+    }
+    #expect(model.shortcutDraft == "cmd+b")
+    _ = try store.engine.updateSettings(patch: .init(shortcut: .custom(value: "opt+k")))
+    try await model.refresh(draftOnShow: model.shortcutDraft)
+    #expect(model.shortcutDraft == "opt+k")
+}
+
+@MainActor @Test func clearActionRejectsDuplicateAndAllowsRetryAfterFailure() async throws {
+    var failures = 0
+    let action = HistoryClearAction(clear: { throw CocoaError(.fileWriteNoPermission) }, onError: { _ in failures += 1 })
+    action.run()
+    action.run()
+    #expect(action.isRunning)
+    try await waitUntil { !action.isRunning }
+    #expect(failures == 1)
+    action.run()
+    try await waitUntil { !action.isRunning }
+    #expect(failures == 2)
+}
+
+@MainActor @Test func statusMenuDismissesDeckAndClearUpdatesVisibleHistory() async throws {
+    _ = NSApplication.shared
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let board = NSPasteboard.withUniqueName()
+    defer { try? FileManager.default.removeItem(at: dir); board.releaseGlobally() }
+    let coordinator = try AppCoordinator(dataDirectory: dir, board: board)
+    defer { coordinator.stop() }
+    _ = try coordinator.engine.ingest(snapshot: .init(sourceAppId: "a", sourceAppName: "A", text: "clear"))
+    coordinator.togglePanel()
+    try await waitUntil { coordinator.panelViewModel.isCurrentPageReady && coordinator.panelViewModel.cards.count == 1 }
+    #expect(coordinator.panelViewModel.cards.count == 1)
+    let menuBar = StatusBarController(coordinator: coordinator)
+    defer { menuBar.remove() }
+    menuBar.menuWillOpen(NSMenu())
+    #expect(coordinator.panel?.isVisible == false)
+    coordinator.togglePanel()
+    try await waitUntil { coordinator.panelViewModel.isCurrentPageReady && coordinator.panelViewModel.cards.count == 1 }
+    coordinator.clearHistory.run()
+    coordinator.clearHistory.run()
+    try await waitUntil { !coordinator.clearHistory.isRunning && coordinator.panelViewModel.emptyState == .noHistory }
+    #expect(try coordinator.engine.queryCards(filter: .init()).items.isEmpty)
 }
