@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import PasteCoreBridge
 import Testing
 @testable import PasteMacCore
@@ -21,6 +22,13 @@ import Testing
 // An actual WindowServer drag owns the desktop pointer. Run this test alone on a GUI session.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PASTE_NATIVE_DROP_TEST"] == "1"))
 @MainActor func nativeReceiverAcceptsTextImageAndFiles() async throws {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    if (session?["CGSSessionScreenIsLocked"] as? Int) == 1
+        || (session?["CGSSessionScreenIsLocked"] as? Bool) == true
+    {
+        Issue.record("Desktop session is locked (CGSSessionScreenIsLocked=1); unlock macOS screen before running PASTE_NATIVE_DROP_TEST=1")
+        return
+    }
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     NSApp.finishLaunching()

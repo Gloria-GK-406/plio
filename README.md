@@ -23,13 +23,22 @@ swift run --package-path apps/macos PasteApp --data-dir "$(mktemp -d)"
 
 ## 测试
 
+一键运行全链路静态检查、Rust/Swift 自动化测试与 `.app` 严格签名校验：
+
 ```sh
+./scripts/check.sh
+```
+
+如需在已解锁桌面附加真实指针拖拽测试，执行 `./scripts/check.sh --native-drop`。也可按模块单独运行：
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/build-macos-ffi.sh
 (cd apps/macos && swift build && swift test)
-codesign --verify --verbose dist/Paste.app  # 打包后执行
+codesign --verify --strict --verbose dist/Paste.app  # 打包后执行
 ```
 
 Created in [T3 Code](https://t3.codes).
