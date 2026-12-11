@@ -33,6 +33,7 @@ swift run --package-path apps/macos PasteApp --data-dir "$(mktemp -d)"
 ./scripts/check.sh
 ```
 
+Rust 测试阶段默认最多运行 300 秒，可通过 `PASTE_RUST_TEST_TIMEOUT_SECONDS` 调整。
 如需在已解锁桌面附加真实指针拖拽测试，执行 `./scripts/check.sh --native-drop`。也可按模块单独运行：
 
 ```sh
