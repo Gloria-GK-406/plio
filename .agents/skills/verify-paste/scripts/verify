@@ -1,0 +1,446 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+scripts=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$scripts/../../../.." && pwd)
+mode=${1:-}
+case "$mode" in
+    doctor|capture|paste|fallback|manual) ;;
+    *) echo "Usage: $0 {doctor|capture|paste|fallback|manual}" >&2; exit 2 ;;
+esac
+
+app="$repo/dist/Paste.app"
+evidence=$(mktemp -d /tmp/verify-paste.XXXXXXXX)
+scratch=$(mktemp -d /tmp/verify-paste-private.XXXXXXXX)
+helper="$scratch/Desktop"
+backup="$scratch/clipboard.plist"
+data=
+paste_pid=
+target_a=
+target_b=
+blank_pid=
+owns_board=0
+original_input=
+printf 'evidence=%s\n' "$evidence"
+
+stop() {
+    local pid="$1" i
+    [[ -n "$pid" ]] || return 0
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for ((i = 0; i < 50; i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.04
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+    if kill -0 "$pid" 2>/dev/null; then
+        printf 'pid=%s still_running\n' "$pid"
+        return 1
+    fi
+    printf 'pid=%s stopped\n' "$pid"
+}
+
+cleanup() {
+    local status=$? failed=0
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    {
+        if [[ -z "$target_a" && -s "$scratch/A/pid" ]]; then target_a=$(cat "$scratch/A/pid"); fi
+        if [[ -z "$target_b" && -s "$scratch/B/pid" ]]; then target_b=$(cat "$scratch/B/pid"); fi
+        stop "$paste_pid" || failed=1
+        stop "$target_a" || failed=1
+        stop "$target_b" || failed=1
+        stop "$blank_pid" || failed=1
+        if [[ -n "$original_input" ]]; then
+            if "$helper" input-select "$original_input" &&
+                "$helper" input-sources | grep -Fqx "current=$original_input"; then
+                printf 'input_source_restored=%s\n' "$original_input"
+            else
+                failed=1
+            fi
+        fi
+        if [[ "$owns_board" == 1 ]]; then
+            "$helper" restore "$backup" || failed=1
+        fi
+        if [[ -s "$evidence/target-B.jsonl" && -f "$scratch/paste-verify-fixture.png" ]]; then
+            cleanup_exports || failed=1
+        fi
+        if [[ "$failed" == 0 ]]; then
+            [[ -z "$data" ]] || rm -rf -- "$data" || failed=1
+            [[ "$failed" != 0 ]] || rm -rf -- "$scratch" || failed=1
+        fi
+        if [[ "$failed" != 0 ]]; then
+            printf '清理未完成，私有恢复材料保留于 %s\n' "$scratch"
+            status=1
+        fi
+        printf 'cleanup_failed=%s run_status=%s\n' "$failed" "$status"
+    } > "$evidence/cleanup.log" 2>&1
+    cat "$evidence/cleanup.log"
+    printf 'evidence_retained=%s\n' "$evidence"
+    exit "$status"
+}
+
+cleanup_exports() {
+    /usr/bin/python3 - "$evidence/target-B.jsonl" "$scratch/paste-verify-fixture.png" <<'PY'
+import json
+import sys
+import uuid
+from pathlib import Path
+
+log, fixture = map(Path, sys.argv[1:])
+png = fixture.read_bytes()
+for line in log.read_text().splitlines():
+    event = json.loads(line)
+    if event["event"] != "drop":
+        continue
+    for item in event["items"]:
+        if "pngBytes" not in item or "filePath" not in item:
+            continue
+        path = Path(item["filePath"])
+        if path.parent.name != "com.paste.app.drag-exports" or path.suffix != ".png":
+            continue
+        uuid.UUID(path.stem)
+        if path.is_file() and not path.is_symlink() and path.read_bytes() == png:
+            path.unlink()
+            print("removed_verified_image_export=" + str(path))
+PY
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir "$scratch/modules" "$scratch/tmp"
+export TMPDIR="$scratch/tmp/"
+/usr/bin/swiftc -swift-version 5 -module-cache-path "$scratch/modules" "$scripts/Desktop.swift" -o "$helper"
+/usr/bin/codesign --verify --strict --verbose "$app" >"$evidence/signature.log" 2>&1
+{
+    /usr/bin/git -C "$repo" rev-parse HEAD
+    /usr/bin/shasum -a 256 "$app/Contents/MacOS/PasteApp"
+    /usr/bin/sw_vers
+} >"$evidence/build.log"
+"$helper" doctor | tee "$evidence/preflight.log"
+if [[ "$mode" == doctor ]]; then exit 0; fi
+if [[ "$mode" == paste || "$mode" == fallback ]] && ! grep -q 'CGPreflightPostEventAccess=true' "$evidence/preflight.log"; then
+    echo '真实 HID 事件投递未授权，未启动粘贴用例' >&2
+    exit 1
+fi
+if [[ "$mode" == manual && ! -t 0 ]]; then
+    echo 'manual 需要有交互终端，Ctrl-C 或输入 exit 会触发清理' >&2
+    exit 2
+fi
+
+# Allocate both directories before launch. The clipboard backup never enters the evidence directory.
+data=$(mktemp -d)
+"$helper" backup "$backup" | tee "$evidence/clipboard-backup.log"
+owns_board=1
+if [[ "$mode" == fallback ]]; then
+    # Launch Services uses the same executable, argv and TMPDIR with Paste's own TCC identity.
+    paste_pid=$("$helper" launch-paste "$app" "$data")
+    /bin/ps -ww -o command= -p "$paste_pid" >"$evidence/paste-command.log"
+else
+    "$app/Contents/MacOS/PasteApp" --data-dir "$data" >"$evidence/paste.log" 2>&1 &
+    paste_pid=$!
+fi
+printf '%s\n' "$paste_pid" >"$evidence/paste.pid"
+db="$data/paste.sqlite3"
+
+sql() {
+    /usr/bin/sqlite3 -readonly -cmd '.timeout 1000' -noheader "$db" "$1"
+}
+
+expect_sql() {
+    local query="$1" expected="$2" actual i
+    for ((i = 0; i < 40; i++)); do
+        actual=$(sql "$query" 2>/dev/null) || actual=
+        if [[ "$actual" == "$expected" ]]; then
+            printf 'PASS %s => %s\n' "$query" "$actual" | tee -a "$evidence/history.log"
+            return 0
+        fi
+        kill -0 "$paste_pid" 2>/dev/null || break
+        sleep 0.15
+    done
+    printf 'FAIL %s => %s (expected %s)\n' "$query" "$actual" "$expected" | tee -a "$evidence/history.log"
+    return 1
+}
+
+expect_sql 'SELECT COUNT(*) FROM config' 1
+expect_sql 'SELECT COUNT(*) FROM items' 0
+"$helper" doctor "$paste_pid" | tee "$evidence/doctor.log"
+"$helper" input-sources >"$evidence/input-sources.log"
+if [[ "$mode" == paste || "$mode" == fallback ]]; then
+    original_input=$(sed -n 's/^current=//p' "$evidence/input-sources.log")
+    [[ -n "$original_input" && "$original_input" != unknown ]]
+fi
+
+"$helper" blank >"$evidence/blank-appkit.log" 2>&1 &
+blank_pid=$!
+sleep 2
+{
+    printf 'process\tpid\tphys_footprint_bytes\tRSS_KiB\n'
+    for role in Paste AppKit; do
+        pid="$paste_pid"
+        [[ "$role" == Paste ]] || pid="$blank_pid"
+        bytes=$("$helper" memory "$pid")
+        rss=$(/bin/ps -o rss= -p "$pid" | tr -d '[:space:]')
+        [[ -n "$rss" ]]
+        printf '%s\t%s\t%s\t%s\n' "$role" "$pid" "$bytes" "$rss"
+    done
+} >"$evidence/memory.tsv"
+cat "$evidence/memory.tsv"
+
+for pair in 'A:CopySource' 'B:PasteTarget'; do
+    role=${pair%%:*}
+    name=${pair#*:}
+    bundle="$scratch/$name.app/Contents"
+    mkdir -p "$bundle/MacOS" "$scratch/$role"
+    cp "$helper" "$bundle/MacOS/Desktop"
+    cat > "$bundle/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.verify-paste.$role</string>
+<key>CFBundleExecutable</key><string>Desktop</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundleDisplayName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+    target_pid=$("$helper" launch-target "$scratch/$name.app" "$scratch/$role" "$name")
+    if [[ "$role" == A ]]; then target_a="$target_pid"; else target_b="$target_pid"; fi
+    # Wait until the target starts polling for commands.
+    for ((i = 0; i < 40; i++)); do
+        [[ -s "$scratch/$role/events.jsonl" ]] && break
+        sleep 0.1
+    done
+    [[ -s "$scratch/$role/events.jsonl" ]]
+done
+# Stream paths into evidence only after creating the synthetic target logs.
+for role in A B; do
+    mv "$scratch/$role/events.jsonl" "$evidence/target-$role.jsonl"
+    ln -s "$evidence/target-$role.jsonl" "$scratch/$role/events.jsonl"
+done
+
+sequence=0
+target() {
+    local role="$1" action="$2" value="${3:-}" i
+    local name=PasteTarget pid="$target_b"
+    if [[ "$role" == A ]]; then name=CopySource; pid="$target_a"; fi
+    [[ $("$helper" launch-target "$scratch/$name.app" "$scratch/$role" "$name") == "$pid" ]]
+    sequence=$(/usr/bin/uuidgen)
+    /usr/bin/python3 - "$scratch/$role" "$action" "$sequence" "$value" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+directory, action, command_id, value = sys.argv[1:]
+path = Path(directory)
+request = path / "command.new"
+request.write_text(json.dumps(dict(action=action, id=command_id, value=value)), encoding="utf-8")
+request.replace(path / "command.json")
+PY
+    for ((i = 0; i < 50; i++)); do
+        if grep -Fq "\"id\":\"$sequence\"" "$evidence/target-$role.jsonl"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    cat "$evidence/target-$role.jsonl" >&2
+    return 1
+}
+
+capture() {
+    local file="$scratch/paste-verify-fixture.txt" image="$scratch/paste-verify-fixture.png" row
+    target A copy 'paste verify alpha'
+    expect_sql "SELECT kind || '|' || source_app_name FROM items WHERE inline_text='paste verify alpha'" 'text|CopySource'
+    row=$(sql "SELECT id FROM items WHERE inline_text='paste verify alpha'")
+    target A copy 'paste verify beta'
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify beta'" 1
+    target B copy 'paste verify alpha'
+    expect_sql "SELECT id || '|' || source_app_name FROM items ORDER BY updated_at DESC,id DESC LIMIT 1" "$row|PasteTarget"
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify alpha'" 1
+    target B copy '#2794D1'
+    expect_sql "SELECT count(*) FROM items WHERE kind='color'" 1
+    target B copy 'https://example.org/'
+    expect_sql "SELECT count(*) FROM items WHERE kind='link'" 1
+    printf 'independent Paste E2E file\n' >"$file"
+    target B file "$file"
+    expect_sql "SELECT count(*) FROM items WHERE kind='files'" 1
+    /usr/bin/python3 - "$image" <<'PY'
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+def chunk(kind, data):
+    tag = kind + data
+    return struct.pack(">I", len(data)) + tag + struct.pack(">I", zlib.crc32(tag))
+
+pixel = bytes([39, 148, 209])
+rows = (b"\x00" + pixel * 48) * 36
+header = struct.pack(">IIBBBBB", 48, 36, 8, 2, 0, 0, 0)
+Path(sys.argv[1]).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+PY
+    target B image "$image"
+    expect_sql "SELECT count(*) FROM items WHERE kind='image'" 1
+    /usr/bin/sqlite3 -readonly -json "$db" 'SELECT id,kind,preview_text,meta_json,source_app_id,source_app_name,created_at,updated_at,deleted_at FROM items ORDER BY updated_at DESC,id DESC' >"$evidence/cards.json"
+    /usr/bin/sqlite3 -readonly -json "$db" "SELECT id,meta_json FROM items WHERE kind='link'" >"$evidence/link-observation.json"
+}
+
+if [[ "$mode" != paste || "${PASTE_VERIFY_CASE:-}" != E2E-04-delete ]]; then
+    capture
+fi
+if [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
+    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    run_case E2E-01-render render_cards
+    run_case E2E-04-preview-delete preview_delete
+    run_case E2E-04-delete soft_delete
+    run_case E2E-07-search no_results
+    run_case E2E-06-ime ime_composition
+    run_case E2E-04-drag-text drag_card text
+    run_case E2E-04-drag-image drag_card image
+    run_case E2E-04-drag-files drag_card files
+    run_case E2E-08-pause pause_menu
+    run_case E2E-05-public-link public_link
+    run_case E2E-05-loopback loopback_link
+    run_case E2E-11-settings-clear settings_clear
+    expected_cases=12
+    [[ -z "${PASTE_VERIFY_CASE:-}" ]] || expected_cases=1
+    awk -v expected="$expected_cases" '$2 != 0 { fail=1 } END { exit (NR != expected || fail) }' "$evidence/journeys.tsv"
+elif [[ "$mode" == paste ]]; then
+    target B copy 'paste verify rich entry'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify rich entry' AND rich_payload_blob_hash IS NOT NULL" 1
+    paste_route() {
+        local route="$1" baseline
+        if "$helper" visible "$paste_pid" yes; then
+            "$helper" key 9 cmd shift
+            sleep 0.25
+            "$helper" visible "$paste_pid" no
+        fi
+        target B focus
+        "$helper" input-select com.apple.keylayout.ABC
+        "$helper" show "$paste_pid" "$target_b" | tee -a "$evidence/hotkey.log"
+        sleep 0.35
+        "$helper" frontmost >"$evidence/frontmost-before-$route.log"
+        "$helper" board-types >"$evidence/board-before-$route.log"
+        baseline=$(sql 'SELECT id,updated_at,source_app_id FROM items ORDER BY id')
+        printf '%s\n' "$baseline" >"$evidence/history-before-$route.log"
+        case "$route" in
+            enter) "$helper" watch-key 36 >"$evidence/clipboard-watch-$route.log" ;;
+            plain) "$helper" watch-key 36 shift >"$evidence/clipboard-watch-$route.log" ;;
+            quick) "$helper" watch-key 18 cmd >"$evidence/clipboard-watch-$route.log" ;;
+        esac
+        sleep 0.65
+        "$helper" frontmost >"$evidence/frontmost-after-$route.log"
+        "$helper" ax "$paste_pid" >"$evidence/ax-after-$route.log"
+        "$helper" windows "$paste_pid" >"$evidence/windows-after-$route.json"
+        "$helper" board-types >"$evidence/board-after-$route.log"
+        "$helper" visible "$paste_pid" no
+        sql 'SELECT id,updated_at,source_app_id FROM items ORDER BY id' >"$evidence/history-after-$route.log"
+        /usr/bin/python3 - "$evidence/target-B.jsonl" "$route" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, route = sys.argv[1:]
+entries = [json.loads(line) for line in Path(log).read_text().splitlines()]
+focus = max(i for i, entry in enumerate(entries) if entry["event"] == "focus")
+pastes = [entry for entry in entries[focus + 1:] if entry["event"] == "paste"]
+assert len(pastes) == 1, (route, "真实 NSTextView paste 回调次数应为 1", pastes)
+e = pastes[0]
+assert e["text"] == "paste verify rich entry", (route, e)
+assert e["bold"] == (route != "plain"), (route, e)
+assert ("public.rtf" in e["types"]) == (route != "plain"), (route, e)
+print(route, e)
+PY
+        diff -u "$evidence/history-before-$route.log" "$evidence/history-after-$route.log"
+        if ! grep -Fq 'com.paste.app.self-origin' "$evidence/clipboard-watch-$route.log" "$evidence/board-after-$route.log"; then
+            echo 'FAIL: 从独立进程读取的通用剪贴板未暴露 self-origin 标记'
+            return 1
+        fi
+    }
+    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    for route in enter plain quick; do
+        run_case "E2E-03-$route" paste_route "$route"
+    done
+    for slot in 9 8 7 6 5 4 3 2 1; do
+        target B copy "paste verify slot $slot"
+        expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify slot $slot'" 1
+    done
+    codes=(18 19 20 21 23 22 26 28 25)
+    for slot in 1 2 3 4 5 6 7 8 9; do
+        run_case "E2E-03-slot-$slot" quick_slot "$slot" "${codes[$((slot - 1))]}"
+    done
+    run_case E2E-04-double-click double_click
+    awk '$2 != 0 { fail=1 } END { exit (NR != 13 || fail) }' "$evidence/journeys.tsv"
+    awk -F '[ =]' 'NR && $2 >= 50 { fail=1 } END { exit (NR != 3 || fail) }' "$evidence/hotkey.log"
+elif [[ "$mode" == fallback ]]; then
+    for attempt in 1 2 3 4 5; do
+        "$helper" ax "$paste_pid" >"$evidence/fallback-settings-menu.log"
+        if "$helper" press "$paste_pid" AXMenuItem '打开设置…' 2>>"$evidence/fallback-settings-menu-errors.log"; then
+            break
+        fi
+        "$helper" press "$paste_pid" AXMenuBarItem 'Paste · 正在记录' 2>>"$evidence/fallback-settings-menu-errors.log" || true
+        sleep 0.2
+    done
+    sleep 0.3
+    "$helper" press "$paste_pid" AXRadioButton '权限'
+    sleep 0.26
+    "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"
+    grep -Fq '未授权' "$evidence/fallback-permission-status.log"
+    "$helper" close-window "$paste_pid" 'Paste 设置'
+    target B copy 'paste verify permission fallback'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify permission fallback'" 1
+    target B focus
+    "$helper" input-select com.apple.keylayout.ABC
+    baseline=$(sql 'SELECT count(*) FROM items')
+    "$helper" show "$paste_pid" "$target_b" | tee "$evidence/hotkey.log"
+    sleep 0.35
+    "$helper" ax "$paste_pid" >"$evidence/ax-before-enter.log"
+    card_point=$("$helper" point "$paste_pid" AXStaticText 'paste verify permission fallback')
+    printf '%s\n' "$card_point" >"$evidence/selected-card-point.log"
+    read -r card_x card_y <<< "$card_point"
+    "$helper" click "$card_x" "$card_y"
+    sleep 0.16
+    "$helper" watch-key 36 >"$evidence/clipboard-watch-fallback.log"
+    sleep 0.15
+    "$helper" ax "$target_b" >"$evidence/ax-target-after-enter.log"
+    "$helper" windows "$paste_pid" >"$evidence/windows-fallback.json"
+    "$helper" ax "$paste_pid" >"$evidence/ax-fallback.log"
+    "$helper" board-types >"$evidence/board-fallback.log"
+    if "$helper" visible "$paste_pid" yes; then
+        "$helper" point "$paste_pid" AXStaticText 'paste verify permission fallback' > "$evidence/selected-card-point.log"
+        read -r card_x card_y < "$evidence/selected-card-point.log"
+        "$helper" click "$card_x" "$card_y"
+        sleep 0.2
+        "$helper" key 36
+        sleep 0.3
+        "$helper" windows "$paste_pid" >"$evidence/windows-after-click-enter.json"
+        "$helper" board-types >"$evidence/board-after-click-enter.log"
+        "$helper" ax "$paste_pid" >"$evidence/ax-after-click-enter.log"
+    fi
+    grep -Fq 'com.paste.app.self-origin' "$evidence/clipboard-watch-fallback.log" "$evidence/board-fallback.log"
+    "$helper" visible "$paste_pid" no
+    expect_sql 'SELECT count(*) FROM items' "$baseline"
+    if grep -q '"event":"paste"' "$evidence/target-B.jsonl"; then
+        echo '收到自动粘贴，Paste 未处于未授权降级分支' >&2
+        exit 1
+    fi
+    grep -Fq '开启自动粘贴' "$evidence/ax-fallback.log"
+    "$helper" press "$paste_pid" AXButton '开启自动粘贴'
+    sleep 0.5
+    "$helper" frontmost | tee "$evidence/fallback-settings-frontmost.log" | grep -Fq 'com.apple.systempreferences'
+elif [[ "$mode" == manual ]]; then
+    export PASTE_VERIFY_DESKTOP="$helper" PASTE_VERIFY_PID="$paste_pid" PASTE_VERIFY_TARGET="$target_b"
+    export PASTE_VERIFY_DB="$db" PASTE_VERIFY_EVIDENCE="$evidence"
+    echo '已装载五类卡片。退出此 shell 会触发清理。只在本次 Paste、CopySource、PasteTarget 内操作。'
+    /bin/bash --noprofile --norc -i
+fi
+awk 'NR == 2 { exit ($3 >= 35000000) }' "$evidence/memory.tsv"

@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+scripts=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$scripts/../../../.." && pwd)
+app="$repo/dist/PasteVerifyDriver.app"
+command=${1:-}
+case "$command" in
+    prepare|request|doctor|gate|capture|paste|fallback|journeys) ;;
+    *) echo "Usage: $0 {prepare|request|doctor|gate|capture|paste|fallback|journeys}" >&2; exit 2 ;;
+esac
+if [[ "$command" == prepare ]]; then
+    mkdir -p "$repo/dist"
+    work=$(mktemp -d "$repo/dist/.verify-driver.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    staged="$work/PasteVerifyDriver.app"
+    mkdir -p "$staged/Contents/MacOS" "$work/modules"
+    /usr/bin/swiftc -swift-version 5 -module-cache-path "$work/modules" "$scripts/Desktop.swift"         -o "$staged/Contents/MacOS/Desktop"
+    cat >"$staged/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.verify-paste.driver</string>
+<key>CFBundleExecutable</key><string>Desktop</string>
+<key>CFBundleName</key><string>Paste Verify Driver</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+    /usr/bin/codesign --force --sign - "$staged"
+    if [[ -e "$app" ]]; then
+        echo "已有授权 App 时保留原构建。需要更新时先移走旧驱动包并检查系统授权状态。" >&2
+        exit 1
+    fi
+    mv "$staged" "$app"
+    printf '%s\n' "$app"
+    exit 0
+fi
+/usr/bin/codesign --verify --strict "$app"
+out=$(mktemp -d /tmp/verify-paste-driver.XXXXXXXX)
+printf 'driver_evidence=%s\n' "$out"
+environment=()
+if [[ "$command" == journeys ]]; then
+    environment=(--env PASTE_VERIFY_JOURNEYS=1)
+    if [[ -n "${2:-}" ]]; then environment+=(--env "PASTE_VERIFY_CASE=$2"); fi
+    command=paste
+fi
+/usr/bin/open -g -n -W ${environment[@]+"${environment[@]}"} --stdout "$out/driver.log" --stderr "$out/driver.stderr" -a "$app" --args gui-run "$command" "$out/status"
+cat "$out/driver.log"
+if [[ -s "$out/driver.stderr" ]]; then cat "$out/driver.stderr" >&2; fi
+[[ -s "$out/status" ]]
+exit "$(cat "$out/status")"
