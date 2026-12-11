@@ -196,6 +196,7 @@ enum RetentionPolicy {
     Days30,
     Forever,
     Days365,
+    CustomDays { days: u16 },
 }
 
 #[uniffi::remote(Enum)]

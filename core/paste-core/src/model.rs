@@ -223,9 +223,30 @@ pub enum RetentionPolicy {
     Days30,
     Forever,
     Days365,
+    CustomDays {
+        days: u16,
+    },
 }
 
 impl RetentionPolicy {
+    pub(crate) fn for_storage(self) -> Result<Self> {
+        let Self::CustomDays { days } = self else {
+            return Ok(self);
+        };
+        Ok(match days {
+            1 => Self::Hours24,
+            7 => Self::Days7,
+            30 => Self::Days30,
+            365 => Self::Days365,
+            2..=364 => self,
+            _ => {
+                return Err(PasteError::InvalidInput(
+                    "retention must be 1 to 365 days".into(),
+                ));
+            }
+        })
+    }
+
     pub(crate) fn millis(self) -> Option<i64> {
         let days = match self {
             Self::Hours24 => 1,
@@ -233,6 +254,7 @@ impl RetentionPolicy {
             Self::Days30 => 30,
             Self::Days365 => 365,
             Self::Forever => return None,
+            Self::CustomDays { days } => i64::from(days),
         };
         Some(days * 86_400_000)
     }
