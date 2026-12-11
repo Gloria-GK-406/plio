@@ -101,21 +101,13 @@ struct SettingsView: View {
             Color.clear.frame(height: 36)
 
             HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.11, green: 0.31, blue: 0.85)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
+                    .resizable()
+                    .scaledToFit()
+                    // The system icon includes transparent padding.
+                    .frame(width: 36, height: 36)
                     .frame(width: 30, height: 30)
-                    .overlay {
-                        Image(systemName: "doc.on.clipboard.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .shadow(color: Color.accentColor.opacity(0.28), radius: 4, y: 2)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Paste")
