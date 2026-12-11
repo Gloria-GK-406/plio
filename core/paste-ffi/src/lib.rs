@@ -1,7 +1,7 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, IngestResult, ItemDetail, PasteMode, QueryFilter, QuickPasteModifier,
-    RawClipboardSnapshot, Result, RetentionPolicy, Settings, SourceAppSummary,
+    CardPage, CardSummary, IngestResult, ItemDetail, PasteMode, PlainTextModifier, QueryFilter,
+    QuickPasteModifier, RawClipboardSnapshot, Result, RetentionPolicy, Settings, SourceAppSummary,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -59,6 +59,8 @@ pub struct SettingsPatch {
     pub always_paste_plain_text: Option<bool>,
     #[uniffi(default = None)]
     pub quick_paste_modifier: Option<QuickPasteModifier>,
+    #[uniffi(default = None)]
+    pub plain_text_key: Option<PlainTextModifier>,
     #[uniffi(default = None)]
     pub ignore_concealed: Option<bool>,
     #[uniffi(default = None)]
@@ -125,6 +127,7 @@ impl PasteEngine {
             paste_mode: patch.paste_mode,
             always_paste_plain_text: patch.always_paste_plain_text,
             quick_paste_modifier: patch.quick_paste_modifier,
+            plain_text_key: patch.plain_text_key,
             ignore_concealed: patch.ignore_concealed,
             ignore_transient: patch.ignore_transient,
             show_during_screen_sharing: patch.show_during_screen_sharing,

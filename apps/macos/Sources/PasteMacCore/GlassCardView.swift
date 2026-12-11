@@ -9,6 +9,7 @@ struct GlassCardView: View {
     let shortcutNumber: Int?
     let showShortcutNumber: Bool
     let isPlainTextMode: Bool
+    let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
     let isSelected: Bool
     let dataSource: any PanelDataSource
     let appIcons: AppIconCache
@@ -48,7 +49,8 @@ struct GlassCardView: View {
             .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                CardDragSource(card: card, source: dataSource, onSelect: onSelect, onDoubleClick: { onPaste($0) },
+                CardDragSource(card: card, source: dataSource, isPlainTextShortcut: isPlainTextShortcut,
+                               onSelect: onSelect, onDoubleClick: onPaste,
                                onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
             }
             .task(id: visible && card.kind == .files ? card.id : nil) {

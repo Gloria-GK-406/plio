@@ -1,8 +1,9 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
     CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, FileReference, IgnoreReason,
-    IngestResult, ItemDetail, ItemKind, PasteError, PasteMode, QueryFilter, QuickPasteModifier,
-    RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary,
+    IngestResult, ItemDetail, ItemKind, PasteError, PasteMode, PlainTextModifier, QueryFilter,
+    QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings,
+    SourceAppSummary,
 };
 use std::path::PathBuf;
 
@@ -212,6 +213,14 @@ enum QuickPasteModifier {
     Option,
 }
 
+#[uniffi::remote(Enum)]
+enum PlainTextModifier {
+    Shift,
+    Command,
+    Control,
+    Option,
+}
+
 #[uniffi::remote(Record)]
 struct Settings {
     retention_policy: RetentionPolicy,
@@ -225,6 +234,7 @@ struct Settings {
     paste_mode: PasteMode,
     always_paste_plain_text: bool,
     quick_paste_modifier: QuickPasteModifier,
+    plain_text_key: PlainTextModifier,
     ignore_concealed: bool,
     ignore_transient: bool,
     show_during_screen_sharing: bool,

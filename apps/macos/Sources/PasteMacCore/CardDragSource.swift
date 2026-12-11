@@ -11,6 +11,7 @@ extension PanelDataSource {
 struct CardDragSource: NSViewRepresentable {
     let card: CardSummary
     let source: any PanelDataSource
+    let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
     let onSelect: () -> Void
     let onDoubleClick: (_ plainText: Bool) -> Void
     let onMissing: () -> Void
@@ -27,7 +28,12 @@ struct CardDragSource: NSViewRepresentable {
         private var preparing: Task<Void, Never>?
         private var leftDeck = false
 
-        override func menu(for event: NSEvent) -> NSMenu? { card?.menu() }
+        override func menu(for event: NSEvent) -> NSMenu? {
+            guard let card else { return nil }
+            // AppKit asks for a context menu before delivering a Control-click.
+            if event.type == .leftMouseDown, card.isPlainTextShortcut(event.modifierFlags) { return nil }
+            return card.menu()
+        }
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -40,8 +46,8 @@ struct CardDragSource: NSViewRepresentable {
             preparing?.cancel()
             preparing = nil
             down = nil
-            if event.clickCount == 2 {
-                card?.onDoubleClick(event.modifierFlags.contains(.shift))
+            if event.clickCount == 2, let card {
+                card.onDoubleClick(card.isPlainTextShortcut(event.modifierFlags))
             }
         }
         override func mouseDragged(with event: NSEvent) {
@@ -49,7 +55,7 @@ struct CardDragSource: NSViewRepresentable {
             let a = start.locationInWindow
             let b = event.locationInWindow
             guard hypot(a.x - b.x, a.y - b.y) >= 4 else { return }
-            let plain = start.modifierFlags.contains(.shift) || event.modifierFlags.contains(.shift)
+            let plain = card.isPlainTextShortcut(start.modifierFlags) || card.isPlainTextShortcut(event.modifierFlags)
             down = nil
             preparing = Task { [weak self] in
                 let items = try? await card.source.dragItems(id: card.card.id, plain: plain)

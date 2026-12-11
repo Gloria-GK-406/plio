@@ -427,10 +427,16 @@ struct SettingsView: View {
 
                 SettingsRow(
                     title: "纯文本模式",
-                    subtitle: "按住 Shift，回车或双击卡片即可以纯文本粘贴"
+                    subtitle: "按住所选修饰键，再按回车或双击卡片以纯文本粘贴"
                 ) {
-                    KeycapChip(label: "⇧ Shift")
-                        .accessibilityLabel("Shift")
+                    Picker("纯文本模式控制键",
+                           selection: binding(\.plainTextKey) { try model.save(.init(plainTextKey: $0)) }) {
+                        ForEach(PlainTextModifier.allOptions, id: \.self) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 116)
                 }
             }
         }
@@ -449,7 +455,7 @@ struct SettingsView: View {
             }
         }
         if isRecordingShortcut {
-            return ("keyboard", "按下新组合键（须包含 ⌘、⌃ 或 ⌥），按 Esc 取消", .secondary)
+            return ("keyboard", "须包含 ⌘、⌃ 或 ⌥，按 Esc 取消", .secondary)
         }
         return nil
     }
@@ -806,67 +812,55 @@ private struct ShortcutKeycapRecorder: View {
     let onRecord: (String) -> Void
 
     @State private var isHovered = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var emphasized: Bool { isRecording || hasError }
+    @State private var isFocused = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        ZStack {
+        HStack(spacing: 8) {
             HStack(spacing: 4) {
-                if isRecording {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6, height: 6)
-                    Text("按下组合键…")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                } else {
-                    ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
-                        KeycapChip(label: token)
-                    }
+                ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+                    KeycapChip(label: token)
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(minWidth: 102, minHeight: 30, maxHeight: 30)
-            .background(pillBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(pillBorderColor, lineWidth: emphasized ? 1.5 : 0.5)
-            )
-            .shadow(color: pillRingColor, radius: emphasized ? 3 : 0)
-
+            Image(systemName: "pencil")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .opacity(isRecording ? 0 : 1)
+        .padding(.horizontal, 9)
+        .frame(minWidth: 116, minHeight: 30, maxHeight: 30)
+        .background(Color.primary.opacity(isRecording ? 0.10 : isHovered ? 0.07 : 0.035),
+                    in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(borderColor, lineWidth: isFocused || isRecording || hasError ? 1 : 0.5)
+        }
+        .overlay {
+            if isRecording {
+                Label("按下组合键…", systemImage: "keyboard")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+            }
+        }
+        .accessibilityHidden(true)
+        .overlay {
             ShortcutRecorder(
                 isRecording: isRecording,
-                onRecordingChanged: { recording in
-                    isRecording = recording
-                },
+                shortcutLabel: tokens.joined(),
+                onRecordingChanged: { isRecording = $0 },
+                onFocusChanged: { isFocused = $0 },
                 reject: onReject,
                 record: onRecord
             )
-            .frame(minWidth: 102, minHeight: 30, maxHeight: 30)
-            .accessibilityLabel("录制全局呼出快捷键")
-            .accessibilityValue(isRecording ? "正在录制" : tokens.joined())
         }
         .fixedSize()
         .onHover { isHovered = $0 }
     }
 
-    private var pillBackground: Color {
-        if isRecording { return Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10) }
-        return colorScheme == .dark ? Color.white.opacity(0.08) : Color.white
-    }
-
-    private var pillBorderColor: Color {
-        if hasError { return Color.red }
-        if isRecording { return Color.accentColor }
-        if isHovered { return Color.accentColor.opacity(0.45) }
-        return colorScheme == .dark ? Color.white.opacity(0.15) : Color.black.opacity(0.14)
-    }
-
-    private var pillRingColor: Color {
-        if hasError { return Color.red.opacity(0.28) }
-        if isRecording { return Color.accentColor.opacity(0.32) }
-        return .clear
+    private var borderColor: Color {
+        if hasError { return .red.opacity(0.75) }
+        if isRecording || isFocused { return .primary.opacity(contrast == .increased ? 0.85 : 0.42) }
+        return .primary.opacity(isHovered ? 0.24 : 0.13)
     }
 }
 

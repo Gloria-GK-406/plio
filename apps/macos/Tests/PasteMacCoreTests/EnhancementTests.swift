@@ -302,7 +302,7 @@ import Testing
     #expect(coordinator.panelViewModel.cards.count == 1)
     let menuBar = StatusBarController(coordinator: coordinator)
     defer { menuBar.remove() }
-    menuBar.menuDidBeginTracking(Notification(name: NSMenu.didBeginTrackingNotification))
+    menuBar.menuWillOpen(NSMenu())
     #expect(coordinator.panel?.isVisible == false)
     coordinator.togglePanel()
     try await waitUntil { coordinator.panelViewModel.isCurrentPageReady && coordinator.panelViewModel.cards.count == 1 }
@@ -424,7 +424,7 @@ import Testing
     #expect(controller.hudSharingType == .none)
 
     let updated = try store.engine.updateSettings(
-        patch: .init(quickPasteModifier: .option, showDuringScreenSharing: true)
+        patch: .init(quickPasteModifier: .option, plainTextKey: .control, showDuringScreenSharing: true)
     )
     vm.applySettings(updated)
     #expect(controller.panelSharingType == .readOnly)
@@ -433,21 +433,64 @@ import Testing
     controller.show()
     await vm.queryTask?.value
     controller.handleFlagsChangedForTesting([.option])
-    #expect(vm.isCommandPressed && !vm.isShiftPressed)
-    controller.handleFlagsChangedForTesting([.option, .shift])
-    #expect(vm.isCommandPressed && vm.isShiftPressed)
+    #expect(vm.isCommandPressed && !vm.isPlainTextModifierPressed)
+    controller.handleFlagsChangedForTesting([.shift])
+    #expect(!vm.isPlainTextModifierPressed)
+    controller.handleFlagsChangedForTesting([.option, .control])
+    #expect(vm.isCommandPressed && vm.isPlainTextModifierPressed)
 
-    let optionShiftOne = try #require(
-        NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.option, .shift], timestamp: 0,
-            windowNumber: 0, context: nil, characters: "⁄", charactersIgnoringModifiers: "1",
-            isARepeat: false, keyCode: 18
+    func oneKey(_ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+        try #require(
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                             windowNumber: 0, context: nil, characters: "1", charactersIgnoringModifiers: "1",
+                             isARepeat: false, keyCode: 18)
         )
-    )
-    #expect(controller.handlePanelKeyDownForTesting(optionShiftOne))
+    }
+    #expect(controller.handlePanelKeyDownForTesting(try oneKey([.option, .control])))
     try await waitUntil { pasted.count == 1 }
     #expect(pasted.first?.1 == true)
+
+    vm.applySettings(try store.engine.updateSettings(patch: .init(plainTextKey: .option)))
+    controller.show()
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 1 }
+    #expect(controller.handlePanelKeyDownForTesting(try oneKey(.option)))
+    try await waitUntil { pasted.map { $0.1 } == [true, false] }
     #expect(HotkeyShortcut.displayTokens(for: "cmd+opt+k") == ["⌥", "⌘", "K"])
+}
+
+@MainActor @Test func configuredPlainTextShortcutReachesBrowsingAndSearch() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    _ = try store.engine.ingest(snapshot: .init(sourceAppId: "a", sourceAppName: "A", text: "sample"))
+    let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
+    var pasted: [Bool] = []
+    let model = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, plain, dismiss in
+        pasted.append(plain)
+        dismiss()
+        return .copied
+    }
+    model.applySettings(try store.engine.updateSettings(patch: .init(plainTextKey: .control)))
+    let panel = PastePanelController(viewModel: model, frontmostPID: { 101 }, reduceMotion: { true })
+    defer { panel.hide(animated: false) }
+
+    func returnEvent(_ flags: NSEvent.ModifierFlags, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                     characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+    }
+
+    panel.show()
+    try await waitUntil { model.isCurrentPageReady && model.cards.count == 1 }
+    let window = try #require(panel.searchField.window)
+    #expect(panel.handlePanelKeyDownForTesting(try returnEvent([.control, .shift], in: window)))
+    try await waitUntil { pasted == [false] }
+
+    panel.show()
+    model.dispatch(.activateSearch(initialText: "sample"))
+    try await waitUntil { model.isCurrentPageReady && model.cards.count == 1 }
+    window.sendEvent(try returnEvent(.control, in: window))
+    try await waitUntil { pasted == [false, true] }
 }
 
 @MainActor @Test func shortcutPreferencesRecordAndPersistFromTheRenderedPane() throws {
@@ -468,6 +511,7 @@ import Testing
     }
     let button = try #require(recorder(in: host))
     #expect(model.isDefaultShortcut)
+    #expect(button.focusRingType == .none && button.cell?.focusRingType == .some(.none))
     button.performClick(nil)
     #expect(button.isRecording)
     let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],

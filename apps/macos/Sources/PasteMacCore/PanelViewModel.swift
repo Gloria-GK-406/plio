@@ -68,6 +68,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public private(set) var isPaused: Bool = false
     public private(set) var shortcutDisplay: String = "⇧⌘V"
     public private(set) var quickPasteModifier: QuickPasteModifier = .command
+    private(set) var plainTextKey: PlainTextModifier = .shift
     public private(set) var showDuringScreenSharing: Bool = false
     public private(set) var hasLoadedOnce: Bool = false
     public private(set) var scrollTarget: ScrollTarget?
@@ -77,7 +78,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public private(set) var isDeckRevealed: Bool = true
     public private(set) var revealGeneration: UInt64 = 0
     public private(set) var isCommandPressed: Bool = false
-    public private(set) var isShiftPressed: Bool = false
+    public private(set) var isPlainTextModifierPressed = false
 
     public var onDismissPanel: () -> Void = {}
     var onDragOutside: () -> Void = {}
@@ -173,13 +174,17 @@ public final class PanelViewModel: EngineEventReceiver {
         pendingResetToFirst = false
         userOverrodeSelectionInCurrentGeneration = false
         isCommandPressed = false
-        isShiftPressed = false
+        isPlainTextModifierPressed = false
         focusState = .hidden
     }
 
-    public func updateModifiers(command: Bool, shift: Bool) {
+    func updateModifiers(command: Bool, plainText: Bool) {
         if isCommandPressed != command { isCommandPressed = command }
-        if isShiftPressed != shift { isShiftPressed = shift }
+        if isPlainTextModifierPressed != plainText { isPlainTextModifierPressed = plainText }
+    }
+
+    func isPlainTextShortcut(_ rawFlags: NSEvent.ModifierFlags) -> Bool {
+        rawFlags.shortcutFlags == plainTextKey.eventFlag
     }
 
     public func setPaused(_ paused: Bool) {
@@ -189,6 +194,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public func applySettings(_ settings: Settings) {
         shortcutDisplay = HotkeyShortcut.displayString(for: settings.shortcut)
         quickPasteModifier = settings.quickPasteModifier
+        plainTextKey = settings.plainTextKey
         showDuringScreenSharing = settings.showDuringScreenSharing
         onSettingsUpdated(settings)
     }

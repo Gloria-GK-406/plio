@@ -11,14 +11,6 @@ extension QuickPasteModifier {
         }
     }
 
-    var excludedModifierFlags: NSEvent.ModifierFlags {
-        switch self {
-        case .command: [.control, .option]
-        case .control: [.command, .option]
-        case .option: [.command, .control]
-        }
-    }
-
     var displayName: String {
         switch self {
         case .command: "⌘ Command"
@@ -28,6 +20,32 @@ extension QuickPasteModifier {
     }
 
     static let allOptions: [QuickPasteModifier] = [.command, .control, .option]
+}
+
+extension PlainTextModifier {
+    var eventFlag: NSEvent.ModifierFlags {
+        switch self {
+        case .shift: .shift
+        case .command: QuickPasteModifier.command.eventFlag
+        case .control: QuickPasteModifier.control.eventFlag
+        case .option: QuickPasteModifier.option.eventFlag
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .shift: "⇧ Shift"
+        case .command: QuickPasteModifier.command.displayName
+        case .control: QuickPasteModifier.control.displayName
+        case .option: QuickPasteModifier.option.displayName
+        }
+    }
+
+    static let allOptions: [Self] = [.shift, .command, .control, .option]
+}
+
+extension NSEvent.ModifierFlags {
+    var shortcutFlags: Self { intersection([.command, .control, .option, .shift]) }
 }
 
 public struct HotkeyShortcut: Equatable {

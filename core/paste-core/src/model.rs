@@ -277,6 +277,16 @@ pub enum QuickPasteModifier {
     Option,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlainTextModifier {
+    #[default]
+    Shift,
+    Command,
+    Control,
+    Option,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -291,6 +301,7 @@ pub struct Settings {
     pub paste_mode: PasteMode,
     pub always_paste_plain_text: bool,
     pub quick_paste_modifier: QuickPasteModifier,
+    pub plain_text_key: PlainTextModifier,
     pub ignore_concealed: bool,
     pub ignore_transient: bool,
     pub show_during_screen_sharing: bool,
@@ -309,6 +320,7 @@ impl Default for Settings {
             paste_mode: PasteMode::PasteToActiveApp,
             always_paste_plain_text: false,
             quick_paste_modifier: QuickPasteModifier::Command,
+            plain_text_key: PlainTextModifier::Shift,
             ignore_concealed: true,
             ignore_transient: true,
             show_during_screen_sharing: false,
@@ -329,6 +341,7 @@ pub struct SettingsPatch {
     pub paste_mode: Option<PasteMode>,
     pub always_paste_plain_text: Option<bool>,
     pub quick_paste_modifier: Option<QuickPasteModifier>,
+    pub plain_text_key: Option<PlainTextModifier>,
     pub ignore_concealed: Option<bool>,
     pub ignore_transient: Option<bool>,
     pub show_during_screen_sharing: Option<bool>,
@@ -351,6 +364,7 @@ impl SettingsPatch {
             quick_paste_modifier: self
                 .quick_paste_modifier
                 .unwrap_or(old.quick_paste_modifier),
+            plain_text_key: self.plain_text_key.unwrap_or(old.plain_text_key),
             ignore_concealed: self.ignore_concealed.unwrap_or(old.ignore_concealed),
             ignore_transient: self.ignore_transient.unwrap_or(old.ignore_transient),
             show_during_screen_sharing: self

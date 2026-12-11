@@ -315,6 +315,7 @@ fn privacy_limits_and_pause_are_enforced_and_persisted() {
     assert_eq!(initial.paste_mode, PasteMode::PasteToActiveApp);
     assert!(!initial.always_paste_plain_text);
     assert_eq!(initial.quick_paste_modifier, QuickPasteModifier::Command);
+    assert_eq!(initial.plain_text_key, PlainTextModifier::Shift);
     assert!(initial.ignore_concealed);
     assert!(initial.ignore_transient);
     assert!(!initial.show_during_screen_sharing);
@@ -328,6 +329,7 @@ fn privacy_limits_and_pause_are_enforced_and_persisted() {
         paste_mode: Some(PasteMode::CopyToClipboard),
         always_paste_plain_text: Some(true),
         quick_paste_modifier: Some(QuickPasteModifier::Option),
+        plain_text_key: Some(PlainTextModifier::Option),
         show_during_screen_sharing: Some(true),
         ignored_apps_initialized: Some(true),
         ..Default::default()
@@ -341,6 +343,7 @@ fn privacy_limits_and_pause_are_enforced_and_persisted() {
     assert_eq!(settings.paste_mode, PasteMode::CopyToClipboard);
     assert!(settings.always_paste_plain_text);
     assert_eq!(settings.quick_paste_modifier, QuickPasteModifier::Option);
+    assert_eq!(settings.plain_text_key, PlainTextModifier::Option);
     assert!(settings.show_during_screen_sharing);
     assert!(settings.ignored_apps_initialized);
     for app in ["Blocked", "com.apple.passwords"] {

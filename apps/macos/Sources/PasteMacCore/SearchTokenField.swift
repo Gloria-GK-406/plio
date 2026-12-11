@@ -131,7 +131,7 @@ struct SearchTokenField: NSViewRepresentable {
     let onMoveSuggestion: (Int) -> Void
     let onMoveSelection: (Int) -> Void
     let onCommitSuggestion: (Bool) -> Void
-    let onConfirmPrimary: (_ plainText: Bool, _ hasMarkedText: Bool) -> Void
+    let onConfirmPrimary: (_ modifiers: NSEvent.ModifierFlags, _ hasMarkedText: Bool) -> Void
     let onBackspaceWhenEmpty: (Bool) -> Void
     let onEscape: (Bool) -> Void
 
@@ -245,9 +245,12 @@ struct SearchTokenField: NSViewRepresentable {
             case #selector(NSResponder.insertNewline(_:)),
                  #selector(NSResponder.insertLineBreak(_:)),
                  #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
-                let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
-                    || selector == #selector(NSResponder.insertLineBreak(_:))
-                parent.onConfirmPrimary(shift, false)
+                let modifiers: NSEvent.ModifierFlags = if let event = NSApp.currentEvent, event.type == .keyDown {
+                    event.modifierFlags
+                } else {
+                    selector == #selector(NSResponder.insertLineBreak(_:)) ? .shift : []
+                }
+                parent.onConfirmPrimary(modifiers, false)
                 return true
             case #selector(NSResponder.insertTab(_:)):
                 parent.onCommitSuggestion(false)
