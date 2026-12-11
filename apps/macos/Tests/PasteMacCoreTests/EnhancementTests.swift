@@ -99,7 +99,18 @@ import Testing
     let first = try #require(NSApp.windows.first { $0.title == "Paste 设置" && !existingWindows.contains($0) })
     try await waitUntil { first.isVisible }
     first.contentView?.layoutSubtreeIfNeeded()
-    first.close()
+    func pressW(_ modifiers: NSEvent.ModifierFlags, characters: String) throws -> Bool {
+        let event = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: first.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 13))
+        return first.performKeyEquivalent(with: event)
+    }
+    _ = try pressW([.command, .shift], characters: "W")
+    try #require(first.isVisible)
+    let handled = try pressW(.command, characters: "w")
+    #expect(handled)
+    try #require(!first.isVisible)
     coordinator.onShowSettings()
     try await waitUntil { first.isVisible }
     first.miniaturize(nil)
