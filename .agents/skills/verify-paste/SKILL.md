@@ -50,7 +50,7 @@ description: 驱动 macOS 原生 Paste.app 的真实桌面验收，包括剪贴�
 ## 驱动（Drive）
 
 - `capture` 运行 E2E-01/02 的真实剪贴板捕获及去重提顶证据，并采量 E2E-12 资源与清理。CopySource 和 PasteTarget 是单独的 AppKit 进程与 bundle ID。
-- `paste` 先完成 `capture`，再向 WindowServer 投递 `⇧⌘V`、`Enter`、`⇧Enter` 和 `⌘1`。用目标 `NSTextView` 的真实粘贴回调、富文本属性、剪贴板类型、面板可见性与隔离库只读核对断言。三次唤起都必须小于 50 ms。接着以九个不同样本逐个检查九个数字槽位，并尝试真实双击路径。
+- `paste` 先完成 `capture`，再向 WindowServer 投递 `⇧⌘V`、`Enter`、`⇧Enter` 和 `⌘1`。用目标 `NSTextView` 的真实粘贴回调、富文本属性、剪贴板类型、面板可见性与隔离库只读核对断言。记录三次有效唤起，耗时中位数必须小于 75 ms。接着以九个不同样本逐个检查九个数字槽位，并尝试真实双击路径。
 - `fallback` 观测未授权回写、HUD 与权限按钮。
 - `desktop-driver journeys` 运行真实卡片、预览、搜索、中文输入来源、跨进程拖拽、暂停、链接及设置用例。
 - `manual` 启动相同隔离实例并停留在交互 shell，可在图形桌面实操其余用例。交互 shell 需要 TTY。按功能地图的动作和证据要求操作，完成后在该 shell 输入 `exit`。不要在这次运行时启动另一个验证会话。

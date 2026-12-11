@@ -170,8 +170,8 @@ fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
         .optional()?)
 }
 
-/// Re-copying an older UUID in the same millisecond must outrank newer UUIDs.
-fn newest_time(db: &Connection, id: &str, now: i64) -> Result<i64> {
+/// Reusing an older UUID in the same millisecond must outrank newer UUIDs.
+pub(crate) fn newest_time(db: &Connection, id: &str, now: i64) -> Result<i64> {
     let sql = "SELECT updated_at, id FROM items WHERE deleted_at IS NULL
                ORDER BY updated_at DESC, id DESC LIMIT 1";
     let top: Option<(i64, String)> = db.query_row(sql, [], |row| row.try_into()).optional()?;

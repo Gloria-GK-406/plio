@@ -606,7 +606,9 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
     );
     e.update_link_metadata(&card.id, Some("更新".into()), None)
         .unwrap();
+    e.record_item_pasted(&card.id).unwrap();
     e.delete_item(&card.id).unwrap();
+    e.record_item_pasted(&card.id).unwrap();
     assert!(matches!(
         e.update_link_metadata(&card.id, None, None),
         Err(PasteError::NotFound)
@@ -617,7 +619,7 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
         observer.updates.lock().unwrap().as_slice(),
         [card.id.as_str(), card.id.as_str()]
     );
-    assert_eq!(*observer.history_sizes.lock().unwrap(), [0, 0, 0]);
+    assert_eq!(*observer.history_sizes.lock().unwrap(), [1, 0, 0, 0]);
 }
 
 #[test]
@@ -719,6 +721,34 @@ fn retention_policies_use_last_copy_and_preserve_referenced_favicons() {
     e.run_maintenance_gc().unwrap();
     assert!(!path.exists());
     assert!(search(&e, "example").is_empty());
+}
+
+#[test]
+fn pasting_refreshes_retention_for_live_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let pasted = inserted(engine.ingest(snapshot("pasted item", "Mail")).unwrap());
+    let expired = inserted(engine.ingest(snapshot("expired item", "Notes")).unwrap());
+    let deleted = inserted(engine.ingest(snapshot("deleted item", "Notes")).unwrap());
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute("UPDATE items SET updated_at=0", []).unwrap();
+    engine.delete_item(&deleted.id).unwrap();
+
+    engine.record_item_pasted(&pasted.id).unwrap();
+    engine.record_item_pasted(&deleted.id).unwrap();
+    engine.run_maintenance_gc().unwrap();
+
+    let cards = engine.query_cards(QueryFilter::default()).unwrap().items;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, pasted.id);
+    assert_eq!(cards[0].created_at, pasted.created_at);
+    assert_eq!(cards[0].source_app_id, pasted.source_app_id);
+    for id in [expired.id, deleted.id] {
+        assert!(matches!(
+            engine.load_item_detail(&id),
+            Err(PasteError::NotFound)
+        ));
+    }
 }
 
 #[test]

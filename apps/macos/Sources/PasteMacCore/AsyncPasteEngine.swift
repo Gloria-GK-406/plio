@@ -75,4 +75,8 @@ extension PasteEngine {
     @concurrent func readDetail(id: String) async throws -> ItemDetail {
         try loadItemDetail(id: id)
     }
+
+    @concurrent func recordItemPastedOffMain(id: String) async throws {
+        try recordItemPasted(id: id)
+    }
 }
