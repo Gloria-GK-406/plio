@@ -41,6 +41,7 @@ struct SettingsView: View {
     @State private var isRecordingShortcut = false
     @State private var shortcutFeedback: ShortcutFeedback?
     @State private var feedbackResetTask: Task<Void, Never>?
+    @State private var storageRefreshTask: Task<Void, Never>?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -73,15 +74,34 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
             Button("清空全部历史", role: .destructive) { historyAction.run() }
         } message: {
-            Text("此操作会永久删除本地保存的所有历史记录，且无法撤销。")
+            Text(model.clearHistoryAlertMessage)
+        }
+        .task {
+            await model.refreshStorageStats()
         }
         .onChange(of: selectedSection) {
             isRecordingShortcut = false
             shortcutFeedback = nil
+            if selectedSection == .general {
+                scheduleStorageRefresh()
+            }
+        }
+        .onChange(of: historyAction.isRunning) { wasRunning, isRunning in
+            if wasRunning && !isRunning {
+                scheduleStorageRefresh()
+            }
         }
         .onDisappear {
             feedbackResetTask?.cancel()
+            storageRefreshTask?.cancel()
             isRecordingShortcut = false
+        }
+    }
+
+    private func scheduleStorageRefresh() {
+        storageRefreshTask?.cancel()
+        storageRefreshTask = Task {
+            await model.refreshStorageStats()
         }
     }
 
@@ -298,26 +318,37 @@ struct SettingsView: View {
 
                 SettingsRowDivider()
 
+                let clearDisabled = historyAction.isRunning || model.isHistoryEmpty
                 SettingsRow(
                     title: "清空历史记录",
-                    subtitle: "永久删除本地保存的全部剪贴板条目"
+                    subtitle: model.clearHistorySubtitle
                 ) {
                     Button(role: .destructive) {
                         confirmClear = true
                     } label: {
                         Text("清空全部历史…")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(clearDisabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.red))
                             .padding(.horizontal, 11)
                             .padding(.vertical, 5)
-                            .background(Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(
+                                clearDisabled
+                                    ? Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.05)
+                                    : Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(Color.red.opacity(0.24), lineWidth: 0.5)
+                                    .strokeBorder(
+                                        clearDisabled
+                                            ? Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
+                                            : Color.red.opacity(0.24),
+                                        lineWidth: 0.5
+                                    )
                             )
                     }
                     .buttonStyle(.plain)
-                    .disabled(historyAction.isRunning)
+                    .disabled(clearDisabled)
                 }
             }
         }

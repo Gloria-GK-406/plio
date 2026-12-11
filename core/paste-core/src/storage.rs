@@ -360,6 +360,35 @@ pub(crate) fn with_durable_deletes(
     )
 }
 
+pub(crate) fn item_count(db: &Connection) -> Result<u64> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+pub(crate) fn database_bytes(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for name in ["paste.sqlite3", "paste.sqlite3-wal", "paste.sqlite3-shm"] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(metadata) if metadata.is_file() => {
+                total = total.saturating_add(metadata.len());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn compact(db: &Connection) -> Result<()> {
+    db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
 /// Take the SQLite writer lock *after* committing deletions, so rollbacks cannot
 /// restore references to removed files and other handles cannot race the sweep.
 pub(crate) fn sweep(db: &mut Connection, blobs: &Blobs) -> Result<()> {

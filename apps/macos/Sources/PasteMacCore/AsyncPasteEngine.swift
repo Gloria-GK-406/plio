@@ -68,6 +68,10 @@ extension PasteEngine {
         try getSettings()
     }
 
+    @concurrent func readStorageStats() async throws -> StorageStats {
+        try getStorageStats()
+    }
+
     @concurrent func clearHistoryOffMain() async throws {
         try clearHistory()
     }

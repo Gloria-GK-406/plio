@@ -2,6 +2,7 @@ mod schema;
 use core::{
     CardPage, CardSummary, IngestResult, ItemDetail, PasteMode, PlainTextModifier, QueryFilter,
     QuickPasteModifier, RawClipboardSnapshot, Result, RetentionPolicy, Settings, SourceAppSummary,
+    StorageStats,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -96,6 +97,9 @@ impl PasteEngine {
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         self.0.list_source_apps()
+    }
+    pub fn get_storage_stats(&self) -> Result<StorageStats> {
+        self.0.get_storage_stats()
     }
     pub fn record_item_pasted(&self, id: String) -> Result<()> {
         self.0.record_item_pasted(&id)
