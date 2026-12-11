@@ -179,6 +179,10 @@ extension UInt8 {
         window.delegate = self
         window.title = "Paste 设置"
         window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        if let closeButton = window.standardWindowButton(.closeButton) {
+            closeButton.keyEquivalent = "w"
+            closeButton.keyEquivalentModifierMask = .command
+        }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
