@@ -301,18 +301,24 @@ extension UInt8 {
 
 struct ShortcutRecorder: NSViewRepresentable {
     let isRecording: Bool
+    let shortcutLabel: String
     let onRecordingChanged: (Bool) -> Void
+    let onFocusChanged: (Bool) -> Void
     let reject: () -> Void
     let record: (String) -> Void
 
     init(
         isRecording: Bool = false,
+        shortcutLabel: String,
         onRecordingChanged: @escaping (Bool) -> Void = { _ in },
+        onFocusChanged: @escaping (Bool) -> Void = { _ in },
         reject: @escaping () -> Void,
         record: @escaping (String) -> Void
     ) {
         self.isRecording = isRecording
+        self.shortcutLabel = shortcutLabel
         self.onRecordingChanged = onRecordingChanged
+        self.onFocusChanged = onFocusChanged
         self.reject = reject
         self.record = record
     }
@@ -321,6 +327,9 @@ struct ShortcutRecorder: NSViewRepresentable {
         let button = RecorderButton(title: "", target: nil, action: nil)
         button.isBordered = false
         button.isTransparent = true
+        button.focusRingType = .none
+        button.cell?.focusRingType = .none
+        button.setAccessibilityLabel("录制全局呼出快捷键")
         return button
     }
 
@@ -330,6 +339,8 @@ struct ShortcutRecorder: NSViewRepresentable {
         button.record = record
         button.reject = reject
         button.onRecordingChanged = onRecordingChanged
+        button.onFocusChanged = onFocusChanged
+        button.setAccessibilityValue(isRecording ? "正在录制" : shortcutLabel)
         if isRecording != button.isRecording {
             button.toggleRecording()
         }
@@ -339,6 +350,7 @@ struct ShortcutRecorder: NSViewRepresentable {
         var record: ((String) -> Void)?
         var reject: (() -> Void)?
         var onRecordingChanged: ((Bool) -> Void)?
+        var onFocusChanged: ((Bool) -> Void)?
         private(set) var isRecording = false
 
         override var acceptsFirstResponder: Bool { true }
@@ -352,29 +364,28 @@ struct ShortcutRecorder: NSViewRepresentable {
         }
 
         @objc func begin() {
-            window?.makeFirstResponder(self)
-            guard !isRecording else { return }
+            guard !isRecording, window?.makeFirstResponder(self) != false else { return }
             isRecording = true
-            title = "请按快捷键…"
             onRecordingChanged?(true)
         }
 
         func cancelRecording() {
-            finish()
+            guard isRecording else { return }
+            isRecording = false
+            onRecordingChanged?(false)
+        }
+
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            onFocusChanged?(true)
+            return true
         }
 
         override func resignFirstResponder() -> Bool {
-            finish()
-            return super.resignFirstResponder()
-        }
-
-        private func finish() {
-            let wasRecording = isRecording
-            isRecording = false
-            title = "录制快捷键"
-            if wasRecording {
-                onRecordingChanged?(false)
-            }
+            guard super.resignFirstResponder() else { return false }
+            cancelRecording()
+            onFocusChanged?(false)
+            return true
         }
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -391,18 +402,17 @@ struct ShortcutRecorder: NSViewRepresentable {
                 return
             }
             if event.keyCode == 53 {
-                finish()
+                cancelRecording()
                 return
             }
             guard
                 let value = HotkeyShortcut.configuration(keyCode: event.keyCode, flags: event.modifierFlags)
             else {
                 reject?()
-                title = "组合无效，请重新录制"
                 NSSound.beep()
                 return
             }
-            finish()
+            cancelRecording()
             record?(value)
         }
     }

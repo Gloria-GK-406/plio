@@ -74,8 +74,8 @@ public final class PastePanelController {
     private var localFlagsMonitor: Any?
     private var hideGeneration: UInt64 = 0
     private var restingPanelFrame: CGRect?
-    private var suppressedCommandUntilRelease = false
-    private var suppressedShiftUntilRelease = false
+    private var suppressedQuickPasteUntilRelease = false
+    private var suppressedPlainTextUntilRelease = false
     private let reduceMotion: @MainActor () -> Bool
     private let initialModifierFlags: @MainActor () -> NSEvent.ModifierFlags
     private let waitForFade: @MainActor () async throws -> Void
@@ -194,7 +194,8 @@ public final class PastePanelController {
 
     private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
         target.interceptKey = { [weak self] event in
-            self?.handleQuickPasteKey(event) ?? false
+            guard let self else { return false }
+            return self.handleQuickPasteKey(event) || self.handlePlainTextSearchReturn(event)
         }
         target.onCommandKey = { [weak self] event in
             self?.handleCommandKey(event) ?? false
@@ -306,8 +307,8 @@ public final class PastePanelController {
 
     public func hide(animated: Bool = true) {
         invalidatePendingHide()
-        suppressedCommandUntilRelease = false
-        suppressedShiftUntilRelease = false
+        suppressedQuickPasteUntilRelease = false
+        suppressedPlainTextUntilRelease = false
         removeOutsideClickMonitor()
         previewController?.hide(animated: false)
         searchFieldBridge.resignFocus(in: panel)
@@ -372,23 +373,22 @@ public final class PastePanelController {
     }
 
     private func latchHeldSummonModifiers(_ rawFlags: NSEvent.ModifierFlags) {
-        let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
-        let modifier = viewModel.quickPasteModifier
-        suppressedCommandUntilRelease = flags.contains(modifier.eventFlag)
-        suppressedShiftUntilRelease = flags.contains(.shift)
-        viewModel.updateModifiers(command: false, shift: false)
+        let flags = rawFlags.shortcutFlags
+        suppressedQuickPasteUntilRelease = flags.contains(viewModel.quickPasteModifier.eventFlag)
+        suppressedPlainTextUntilRelease = flags.contains(viewModel.plainTextKey.eventFlag)
+        viewModel.updateModifiers(command: false, plainText: false)
     }
 
     private func syncModifierFlags(_ rawFlags: NSEvent.ModifierFlags) {
-        let flags = rawFlags.intersection(.deviceIndependentFlagsMask)
-        let modifier = viewModel.quickPasteModifier
-        let rawQuickPaste = flags.contains(modifier.eventFlag) && flags.isDisjoint(with: modifier.excludedModifierFlags)
-        let rawShift = flags.contains(.shift) && flags.isDisjoint(with: modifier.excludedModifierFlags)
-        if !rawQuickPaste { suppressedCommandUntilRelease = false }
-        if !rawShift { suppressedShiftUntilRelease = false }
-        let quickPaste = rawQuickPaste && !suppressedCommandUntilRelease
-        let shift = rawShift && !suppressedShiftUntilRelease
-        viewModel.updateModifiers(command: quickPaste, shift: shift)
+        let flags = rawFlags.shortcutFlags
+        let quick = viewModel.quickPasteModifier.eventFlag
+        if !flags.contains(quick) { suppressedQuickPasteUntilRelease = false }
+        if !flags.contains(viewModel.plainTextKey.eventFlag) { suppressedPlainTextUntilRelease = false }
+        let plainQuickPaste = isPlainTextQuickPaste(flags)
+        let plain = viewModel.isPlainTextShortcut(flags) || plainQuickPaste
+        let quickPaste = flags == quick || plainQuickPaste
+        viewModel.updateModifiers(command: quickPaste && !suppressedQuickPasteUntilRelease,
+                                  plainText: plain && !suppressedPlainTextUntilRelease)
     }
 
     private func installOutsideClickMonitor() {
@@ -439,23 +439,34 @@ public final class PastePanelController {
 
     private func handleQuickPasteKey(_ event: NSEvent) -> Bool {
         guard viewModel.focusState.isVisible else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let modifier = viewModel.quickPasteModifier
-        guard flags.contains(modifier.eventFlag),
-              flags.isDisjoint(with: modifier.excludedModifierFlags),
+        let flags = event.modifierFlags.shortcutFlags
+        let quick = viewModel.quickPasteModifier.eventFlag
+        let plain = isPlainTextQuickPaste(flags)
+        guard flags == quick || plain,
               let slot = Self.quickPasteSlot(for: event.keyCode) else {
             return false
         }
-        let plain = flags.contains(.shift)
         viewModel.dispatch(.quickPaste(slot: slot, plainText: plain))
+        return true
+    }
+
+    private func isPlainTextQuickPaste(_ flags: NSEvent.ModifierFlags) -> Bool {
+        let quick = viewModel.quickPasteModifier.eventFlag
+        return flags != quick && flags == quick.union(viewModel.plainTextKey.eventFlag)
+    }
+
+    private func handlePlainTextSearchReturn(_ event: NSEvent) -> Bool {
+        guard case .searching = viewModel.focusState,
+              event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter),
+              viewModel.isPlainTextShortcut(event.modifierFlags),
+              (searchFieldBridge.field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
+        viewModel.dispatch(.confirmPrimary(plainText: true, hasMarkedText: false))
         return true
     }
 
     private func handleCommandKey(_ event: NSEvent) -> Bool {
         if handleQuickPasteKey(event) { return true }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let shortcutFlags = flags.intersection([.command, .control, .option, .shift])
-        guard shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
+        guard event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
         if case .browsing = viewModel.focusState {
             viewModel.dispatch(.activateSearch(initialText: nil))
             searchFieldBridge.focus(in: panel)
@@ -495,7 +506,7 @@ public final class PastePanelController {
             viewModel.dispatch(.moveSelection(delta: 1))
             return true
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
-            let plain = flags.contains(.shift)
+            let plain = viewModel.isPlainTextShortcut(flags)
             viewModel.dispatch(.confirmPrimary(plainText: plain, hasMarkedText: false))
             return true
         case UInt16(kVK_Space):

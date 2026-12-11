@@ -250,8 +250,8 @@ struct GlassDeckView: View {
             onMoveSuggestion: { viewModel.dispatch(.moveSuggestion(delta: $0)) },
             onMoveSelection: { viewModel.dispatch(.moveSelection(delta: $0)) },
             onCommitSuggestion: { viewModel.dispatch(.commitHighlightedSuggestion(hasMarkedText: $0)) },
-            onConfirmPrimary: { plain, marked in
-                viewModel.dispatch(.confirmPrimary(plainText: plain, hasMarkedText: marked))
+            onConfirmPrimary: { modifiers, marked in
+                viewModel.dispatch(.confirmPrimary(plainText: viewModel.isPlainTextShortcut(modifiers), hasMarkedText: marked))
             },
             onBackspaceWhenEmpty: { viewModel.dispatch(.backspaceInSearch(hasMarkedText: $0)) },
             onEscape: handleSearchEscape
@@ -342,7 +342,8 @@ struct GlassDeckView: View {
                             card: card,
                             shortcutNumber: index < 9 ? index + 1 : nil,
                             showShortcutNumber: viewModel.isCommandPressed,
-                            isPlainTextMode: viewModel.isShiftPressed,
+                            isPlainTextMode: viewModel.isPlainTextModifierPressed,
+                            isPlainTextShortcut: viewModel.isPlainTextShortcut,
                             isSelected: viewModel.focusState.selectedCardID == card.id,
                             dataSource: viewModel.dataSource,
                             appIcons: viewModel.appIcons,

@@ -1,27 +1,34 @@
 import AppKit
 
 @MainActor
-final class StatusBarController: NSObject, NSMenuItemValidation {
+final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
     private unowned let coordinator: AppCoordinator
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
         super.init()
+        menu.delegate = self
+        item.button?.target = self
+        item.button?.action = #selector(statusClicked(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        item.button?.setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "打开 Paste 菜单") { [weak self] in
+                guard let self, let button = self.item.button else { return false }
+                self.showMenu(at: button)
+                return true
+            }
+        ])
     }
 
     func update(paused: Bool) {
         let description = paused ? "Paste · 已暂停记录" : "Paste · 正在记录"
         item.button?.image = NSImage(systemSymbolName: paused ? "pause.circle" : "list.clipboard",
                                      accessibilityDescription: description)
-        item.button?.toolTip = description
-        let menu = NSMenu()
-        if let previous = item.menu {
-            NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: previous)
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(menuDidBeginTracking),
-                                               name: NSMenu.didBeginTrackingNotification, object: menu)
-        add("呼出面板", #selector(showPanel), to: menu)
+        item.button?.setAccessibilityLabel(description)
+        item.button?.toolTip = "\(description)\n点击打开面板，右键打开菜单"
+        menu.removeAllItems()
         if paused {
             add("恢复记录", #selector(resume), to: menu)
         } else {
@@ -38,7 +45,6 @@ final class StatusBarController: NSObject, NSMenuItemValidation {
         add("打开设置…", #selector(showSettings), to: menu)
         menu.addItem(.separator())
         add("退出 Paste", #selector(quit), to: menu)
-        item.menu = menu
     }
 
     @discardableResult
@@ -48,7 +54,7 @@ final class StatusBarController: NSObject, NSMenuItemValidation {
         return entry
     }
 
-    @objc func menuDidBeginTracking(_ notification: Notification) {
+    func menuWillOpen(_ menu: NSMenu) {
         if let panel = coordinator.panel, panel.isVisible { panel.hide(animated: false) }
     }
 
@@ -57,7 +63,21 @@ final class StatusBarController: NSObject, NSMenuItemValidation {
     }
 
     func remove() { NSStatusBar.system.removeStatusItem(item) }
-    @objc private func showPanel() { coordinator.onShowPanel() }
+
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
+            showMenu(at: sender)
+        } else {
+            coordinator.onShowPanel()
+        }
+    }
+
+    private func showMenu(at button: NSStatusBarButton) {
+        let edge = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: edge), in: button)
+    }
+
     @objc private func showSettings() { coordinator.onShowSettings() }
     @objc private func resume() { coordinator.setPaused(until: nil) }
     @objc private func pauseCapture(_ sender: NSMenuItem) {

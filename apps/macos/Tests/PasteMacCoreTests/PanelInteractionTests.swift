@@ -643,6 +643,7 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
             pasteMode: .pasteToActiveApp,
             alwaysPastePlainText: false,
             quickPasteModifier: .command,
+            plainTextKey: .shift,
             ignoreConcealed: true,
             ignoreTransient: true,
             showDuringScreenSharing: false,
@@ -1492,18 +1493,17 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
 
     // Command toggles shortcut numbers; Shift toggles plain-text visual mode
     deck.handleFlagsChangedForTesting([])
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
 
     deck.handleFlagsChangedForTesting([.command])
-    #expect(vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(vm.isCommandPressed && !vm.isPlainTextModifierPressed)
 
     deck.handleFlagsChangedForTesting([.command, .shift])
-    #expect(vm.isCommandPressed && vm.isShiftPressed)
+    #expect(vm.isCommandPressed && vm.isPlainTextModifierPressed)
 
     deck.handleFlagsChangedForTesting([.shift])
-    #expect(!vm.isCommandPressed && vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && vm.isPlainTextModifierPressed)
 
-    // Shift + double-click on the card triggers plainText = true paste
     let window = try #require(deck.searchField.window)
     let content = try #require(window.contentView)
     func dragSource(in node: NSView) -> CardDragSource.SourceView? {
@@ -1512,25 +1512,25 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     try await waitUntil { content.layoutSubtreeIfNeeded(); return dragSource(in: content) != nil }
     let sourceView = try #require(dragSource(in: content))
     let center = sourceView.convert(CGPoint(x: sourceView.bounds.midX, y: sourceView.bounds.midY), to: nil)
-    let shiftDoubleClick = try #require(NSEvent.mouseEvent(
-        with: .leftMouseUp,
-        location: center,
-        modifierFlags: [.shift],
-        timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber,
-        context: nil,
-        eventNumber: 0,
-        clickCount: 2,
-        pressure: 1
-    ))
-    sourceView.mouseUp(with: shiftDoubleClick)
+    func mouseEvent(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: center, modifierFlags: flags,
+                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                       context: nil, eventNumber: 0, clickCount: 2, pressure: 1))
+    }
+    let controlClick = try mouseEvent(.leftMouseDown, .control)
+    #expect(sourceView.menu(for: controlClick) != nil)
+    vm.applySettings(try store.engine.updateSettings(patch: .init(plainTextKey: .control)))
+    #expect(sourceView.menu(for: controlClick) == nil)
+    #expect(sourceView.menu(for: try mouseEvent(.rightMouseDown, .control)) != nil)
+    window.sendEvent(controlClick)
+    window.sendEvent(try mouseEvent(.leftMouseUp, .control))
     try await waitUntil { pasteCalls.count == 1 }
     #expect(pasteCalls.first?.0 == card.id)
     #expect(pasteCalls.first?.1 == true)
 
     // Hide clears modifier flags cleanly
     deck.hide(animated: false)
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
 }
 
 @MainActor @Test func mouseWheelMovesCardStripOverCardsAndPadding() async throws {
@@ -1626,21 +1626,21 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     defer { deck.hide(animated: false) }
 
     // Held Cmd+Shift from summon shortcut must NOT activate on entry
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
     deck.handleFlagsChangedForTesting([.command, .shift])
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
 
     // Releasing Shift allows Shift to work on next press while Cmd stays suppressed until released
     deck.handleFlagsChangedForTesting([.command])
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
     deck.handleFlagsChangedForTesting([.command, .shift])
-    #expect(!vm.isCommandPressed && vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && vm.isPlainTextModifierPressed)
 
     // Releasing both clears all latches so Cmd and Shift activate cleanly afterward
     deck.handleFlagsChangedForTesting([])
-    #expect(!vm.isCommandPressed && !vm.isShiftPressed)
+    #expect(!vm.isCommandPressed && !vm.isPlainTextModifierPressed)
     deck.handleFlagsChangedForTesting([.command, .shift])
-    #expect(vm.isCommandPressed && vm.isShiftPressed)
+    #expect(vm.isCommandPressed && vm.isPlainTextModifierPressed)
 
     // Search field Shift+Enter (`insertLineBreak:`) triggers plainText = true
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
@@ -1658,7 +1658,7 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
         onMoveSuggestion: { _ in },
         onMoveSelection: { _ in },
         onCommitSuggestion: { _ in },
-        onConfirmPrimary: { plain, _ in confirmedPlain.append(plain) },
+        onConfirmPrimary: { modifiers, _ in confirmedPlain.append(vm.isPlainTextShortcut(modifiers)) },
         onBackspaceWhenEmpty: { _ in },
         onEscape: { _ in }
     )
