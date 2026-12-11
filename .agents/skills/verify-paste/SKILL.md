@@ -45,7 +45,7 @@ description: 驱动 macOS 原生 Paste.app 的真实桌面验收，包括剪贴�
 .agents/skills/verify-paste/scripts/desktop-driver journeys
 ```
 
-`gate` 从图形驱动执行仓库原样 `./scripts/check.sh --native-drop`。门禁和桌面命令依次运行。真实自动粘贴要求 Paste 有辅助功能权限。独立权限降级用例通过 Launch Services 以 Paste 自己的授权身份启动同一个可执行文件，仍传入独立 `--data-dir` 和 `TMPDIR`。
+`gate` 从图形驱动执行仓库原样 `./scripts/check.sh --native-drop`。门禁和桌面命令依次运行。真实自动粘贴要求 Paste 有辅助功能权限。独立权限降级用例将同一个构建包复制到临时目录，换用专属 bundle ID 并重新签名，通过 Launch Services 启动。开发版保留原辅助功能授权。若这个测试身份已获授权，需先核对 Doctor 和权限页状态。所有场景均使用独立 `--data-dir` 和 `TMPDIR`。
 
 ## 驱动（Drive）
 
@@ -59,7 +59,7 @@ description: 驱动 macOS 原生 Paste.app 的真实桌面验收，包括剪贴�
 
 每次运行打印独立的 `evidence=/tmp/verify-paste.…`。其中包含构建摘要、签名、Doctor、动作日志、隔离数据库的结果、空载内存、Paste 输出和清理记录。测试源日志只包含合成样本。截图或录屏只保存本次验证的应用窗口，记录动作、结果和对应 E2E ID。使用目标视图、真实剪贴板、副作用和只读数据库查询互相印证。
 
-空载阈值按十进制 MB 判断，`proc_pid_rusage(RUSAGE_INFO_V0).ri_phys_footprint < 35,000,000` 字节。报告同时列原始 `ps -o rss=` KiB 及同机空白 AppKit 进程的两项基线。热键延迟从投递 HID 按下事件至 WindowServer 首次报告可见主面板，包含采样误差。
+空载阈值按十进制 MB 判断，`proc_pid_rusage(RUSAGE_INFO_V0).ri_phys_footprint < 35,000,000` 字节。报告同时列原始 `ps -o rss=` KiB 及同机空白 AppKit 进程的两项基线。热键延迟从投递 HID 按下事件至 WindowServer 首次报告可见主面板，按键保持期间也持续采样。观测到面板后单独核对目标仍在前台。该值包含 WindowServer 采样误差。
 
 ## 清理（Cleanup）
 

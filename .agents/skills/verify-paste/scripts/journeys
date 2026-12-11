@@ -32,7 +32,14 @@ click_element() {
 }
 
 snapshot_ax() {
-    "$helper" ax "$paste_pid" >"$evidence/$1.ax.txt"
+    local label="$1" expected="${2:-}" attempt
+    for attempt in {1..12}; do
+        "$helper" ax "$paste_pid" >"$evidence/$label.ax.txt"
+        if [[ -s "$evidence/$label.ax.txt" ]] && grep -Fq "$expected" "$evidence/$label.ax.txt"; then return 0; fi
+        sleep 0.15
+    done
+    echo "等待辅助功能树超时 $label $expected" >&2
+    return 1
 }
 
 snapshot_panel() {
@@ -69,9 +76,16 @@ run_case() {
 render_cards() {
     show_for_target cards
     snapshot_panel cards
-    for label in 文本 图片 文件 链接 颜色 PasteTarget CopySource; do
+    for label in 文本 图片 文件 链接 颜色; do
         grep -Fq "AXStaticText | $label" "$evidence/cards.ax.txt"
     done
+    /usr/bin/python3 - "$evidence/cards.json" <<'SOURCES'
+import json, sys
+from pathlib import Path
+cards = json.loads(Path(sys.argv[1]).read_text())
+assert {c["kind"] for c in cards} == {"text", "image", "files", "link", "color"}
+assert {"PasteTarget", "CopySource"} <= {c["source_app_name"] for c in cards}
+SOURCES
     [[ $(grep -c 'AXImage' "$evidence/cards.ax.txt") -ge 5 ]]
 }
 
@@ -116,14 +130,21 @@ no_results() {
     sleep 0.3
     snapshot_panel type-suggestion
     grep -Fq 'AXTextField | text' "$evidence/type-suggestion.ax.txt"
-    click_element "$paste_pid" AXButton 'Text, 文本'
+    grep -Eq 'AXButton \| (文本|Text)$' "$evidence/type-suggestion.ax.txt"
+    "$helper" key 125
+    "$helper" key 36
+    sleep 0.24
     snapshot_ax type-token
-    grep -Fq '移除' "$evidence/type-token.ax.txt"
+    grep -Eq '^      AXStaticText \| (文本|Text)$' "$evidence/type-token.ax.txt"
+    grep -Fqx '      AXButton | 关闭' "$evidence/type-token.ax.txt"
     for code in 35 0 1 17 14 17 0 15 5 14 17; do "$helper" key "$code"; done
     sleep 0.28
     snapshot_ax source-suggestion
-    click_element "$paste_pid" AXButton 'PasteTarget'
-    snapshot_ax source-token
+    grep -Fq 'AXButton | PasteTarget' "$evidence/source-suggestion.ax.txt"
+    "$helper" key 125
+    "$helper" key 36
+    sleep 0.24
+    snapshot_ax source-token PasteTarget
     "$helper" key 6
     "$helper" key 6
     "$helper" key 6
@@ -131,6 +152,11 @@ no_results() {
     sleep 0.3
     snapshot_panel no-results
     grep -Fq '没有找到匹配记录' "$evidence/no-results.ax.txt"
+    # Backspace removes the query first, then the last token. The type token stays active.
+    for _ in 1 2 3 4 5; do "$helper" key 51; done
+    sleep 0.25
+    snapshot_ax restored-results 'paste verify beta'
+    grep -Fqx '      AXButton | 关闭' "$evidence/restored-results.ax.txt"
     "$helper" key 53
     sleep 0.25
     snapshot_ax after-search-escape
@@ -145,7 +171,7 @@ drag_card() {
     local kind="$1" label source end x1 y1 x2 y2
     case "$kind" in
         text) target B copy 'paste verify external drop'; label='paste verify external drop' ;;
-        image) target B image "$scratch/paste-verify-fixture.png"; label='48 × 36' ;;
+        image) target B image "$scratch/paste-verify-fixture.png"; label='48 × 36 · PNG' ;;
         files) target B file "$scratch/paste-verify-fixture.txt"; label='paste-verify-fixture.txt' ;;
     esac
     expect_sql 'SELECT kind FROM items WHERE deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 1' "$kind"
@@ -229,7 +255,7 @@ settings_clear() {
     menu_item '打开设置…'
     click_element "$paste_pid" AXButton '通用'
     click_element "$paste_pid" AXButton '清空全部历史…'
-    snapshot_ax clear-confirmation
+    snapshot_ax clear-confirmation 清空全部剪贴板历史
     grep -Fq '清空全部剪贴板历史？' "$evidence/clear-confirmation.ax.txt"
     click_element "$paste_pid" AXButton '取消'
     [[ $(sql 'SELECT count(*) FROM items') -gt 0 ]]
@@ -377,4 +403,37 @@ soft_delete() {
     "$helper" key 51
     expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify soft delete' AND deleted_at IS NOT NULL" 1
     snapshot_ax soft-delete-after
+}
+
+paste_preferences() {
+    menu_item '打开设置…'
+    click_element "$paste_pid" AXButton '通用'
+    "$helper" press "$paste_pid" AXRadioButton '复制到剪贴板'
+    expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
+    "$helper" increment "$paste_pid" AXSlider '保留时长'
+    expect_sql "SELECT json_extract(settings,'$.retention_policy') FROM config" Days365
+    click_element "$paste_pid" AXButton '快捷键'
+    snapshot_ax shortcut-settings '纯文本模式'
+    grep -Fq 'Shift' "$evidence/shortcut-settings.ax.txt"
+    click_element "$paste_pid" AXButton '权限'
+    snapshot_ax granted-settings '已授权'
+    "$helper" close-window "$paste_pid" 'Paste 设置'
+    target B plain 'paste verify copy-only'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify copy-only'" 1
+    show_for_target copy-only
+    "$helper" watch-key 36 >"$evidence/copy-only-board.log"
+    "$helper" visible "$paste_pid" no
+    grep -Fq 'com.paste.app.self-origin' "$evidence/copy-only-board.log"
+    /usr/bin/python3 - "$evidence/target-B.jsonl" <<'NORECEIPT'
+import json, sys
+from pathlib import Path
+events = [json.loads(line)["event"] for line in Path(sys.argv[1]).read_text().splitlines()]
+assert "paste" not in events[len(events) - events[::-1].index("focus"):]
+NORECEIPT
+    menu_item '打开设置…'
+    click_element "$paste_pid" AXButton '通用'
+    expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
+    "$helper" press "$paste_pid" AXRadioButton '粘贴到当前应用'
+    expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" paste_to_active_app
+    "$helper" close-window "$paste_pid" 'Paste 设置'
 }

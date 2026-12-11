@@ -63,7 +63,8 @@ struct BoardItem: Codable, Equatable {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let locked = (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
         let app = NSWorkspace.shared.frontmostApplication
-        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: "com.paste.app")
+        let bundleIDs = ["com.paste.app", "local.verify-paste.denied"]
+        let instances = bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
             .filter { !$0.isTerminated }.map(\.processIdentifier)
         print("session=\(session != nil) locked=\(session == nil ? "unknown" : locked ? "1" : "0") frontmost=\(app?.bundleIdentifier ?? "unknown") AXIsProcessTrusted=\(AXIsProcessTrusted()) CGPreflightPostEventAccess=\(CGPreflightPostEventAccess()) paste_pids=\(instances)")
         guard session != nil, !locked, let app, app.bundleIdentifier != "com.apple.loginwindow" else {
@@ -93,7 +94,9 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
     }
 }
 
-@MainActor @discardableResult func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) throws -> TimeInterval {
+@MainActor @discardableResult func key(
+    _ code: CGKeyCode, _ flags: CGEventFlags = [], sampleWhilePressed: (() throws -> Void)? = nil
+) throws -> TimeInterval {
     guard CGPreflightPostEventAccess() else {
         throw VerificationFailure("真实 HID 投递未授权")
     }
@@ -106,8 +109,18 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
     up.flags = flags
     let postedAt = ProcessInfo.processInfo.systemUptime
     down.post(tap: .cghidEventTap)
-    Thread.sleep(forTimeInterval: 0.018)
-    up.post(tap: .cghidEventTap)
+    defer { up.post(tap: .cghidEventTap) }
+    if let sampleWhilePressed {
+        let releaseAt = postedAt + 0.018
+        repeat {
+            try sampleWhilePressed()
+            let remaining = releaseAt - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(remaining, 0.002))
+        } while true
+    } else {
+        Thread.sleep(forTimeInterval: 0.018)
+    }
     return postedAt
 }
 
@@ -146,15 +159,22 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
     defer { trace.stop() }
     try trace.check()
     guard panelWindow(pid) == nil else { throw VerificationFailure("面板起始状态应为关闭") }
-    let posted = try key(CGKeyCode(kVK_ANSI_V), [.maskCommand, .maskShift])
+    var firstVisible: TimeInterval?
+    func sample() {
+        if firstVisible == nil, panelWindow(pid) != nil {
+            firstVisible = ProcessInfo.processInfo.systemUptime
+        }
+    }
+    let posted = try key(CGKeyCode(kVK_ANSI_V), [.maskCommand, .maskShift], sampleWhilePressed: sample)
     guard try waitFor(2, {
+        sample()
         try trace.check()
-        return panelWindow(pid) != nil
-    }) else {
+        return firstVisible != nil
+    }), let firstVisible else {
         throw VerificationFailure("⇧⌘V 投递后 2 秒内未见 Paste 面板")
     }
     try trace.check()
-    return (ProcessInfo.processInfo.systemUptime - posted) * 1000
+    return (firstVisible - posted) * 1000
 }
 
 @MainActor final class ReceiverText: NSTextView {
@@ -431,7 +451,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         }
         guard code == 0 else { throw VerificationFailure("proc_pid_rusage 失败 errno=\(errno)") }
         print(usage.ri_phys_footprint)
-    case "ax", "point", "press":
+    case "ax", "point", "press", "increment":
         guard AXIsProcessTrusted(), let pid = pid_t(args[1]) else {
             throw VerificationFailure("无法读取应用的辅助功能树")
         }
@@ -481,7 +501,8 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
                 guard let center = point(match) else { throw VerificationFailure("元素没有可点击区域") }
                 print("\(center.x) \(center.y)")
             } else {
-                let result = AXUIElementPerformAction(match, kAXPressAction as CFString)
+                let action = command == "increment" ? kAXIncrementAction : kAXPressAction
+                let result = AXUIElementPerformAction(match, action as CFString)
                 guard result == .success else { throw VerificationFailure("原生 AXPress 返回 \(result.rawValue)") }
             }
         }
@@ -575,6 +596,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
             guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
                 throw VerificationFailure("无法构造指针事件")
             }
+            event.flags = [] // These pointer recipes perform an unmodified click or drag.
             event.setIntegerValueField(.mouseEventClickState, value: clicks)
             event.post(tap: .cghidEventTap)
         }
