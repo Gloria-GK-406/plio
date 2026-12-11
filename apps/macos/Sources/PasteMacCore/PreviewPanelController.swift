@@ -531,7 +531,8 @@ private struct PreviewModalView: View {
             .onHover { isCloseHovered = $0 }
             .accessibilityLabel("关闭预览")
 
-            Text(card.kind.localizedLabel)
+            Text(card.customTitle ?? card.kind.localizedLabel)
+                .lineLimit(1)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.primary)
 

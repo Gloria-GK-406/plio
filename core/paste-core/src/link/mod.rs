@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::time::{Duration, Instant};
 use url::{Host, Url};
-pub(super) use worker::LinkMetadataWorker;
+pub(super) use worker::{CaptureEpoch, LinkMetadataWorker};
 
 const HTML_LIMIT: usize = 512 * 1024;
 const ICON_LIMIT: usize = 128 * 1024;

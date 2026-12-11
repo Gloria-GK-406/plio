@@ -632,7 +632,7 @@ import Testing
 
     #expect(model.storageStats == nil)
     #expect(!model.isHistoryEmpty)
-    #expect(model.clearHistorySubtitle == "永久删除本地保存的全部剪贴板条目")
+    #expect(model.clearHistorySubtitle == "清空本地剪贴板历史")
 
     await model.refreshStorageStats()
     #expect(model.storageStats?.itemCount == 0)
@@ -648,6 +648,7 @@ import Testing
     #expect(!model.isHistoryEmpty)
     #expect(model.clearHistorySubtitle == "共 2 条历史记录 · 已占用 \(SettingsViewModel.formattedStorageSize(populated.totalBytes))")
     #expect(model.clearHistoryAlertMessage.contains("2 条历史记录"))
+    #expect(model.clearHistoryAlertMessage.contains("已固定到分组的内容不会被删除"))
 
     try await store.engine.clearHistoryOffMain()
     await model.refreshStorageStats()

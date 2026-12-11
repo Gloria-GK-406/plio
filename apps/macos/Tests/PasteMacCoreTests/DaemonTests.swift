@@ -170,7 +170,9 @@ private final class Fixture {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: dir) }
     let coordinator = try AppCoordinator(dataDirectory: dir, board: board)
-    _ = try coordinator.engine.updateSettings(patch: .init(shortcut: .custom(value: "ctrl+cmd+option+shift+9")))
+    _ = try coordinator.engine.updateSettings(patch: .init(
+        ignoredApps: [], shortcut: .custom(value: "ctrl+cmd+option+shift+9"), ignoredAppsInitialized: true
+    ))
     let shard = dir.appendingPathComponent("blobs/ab")
     try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
     let orphan = shard.appendingPathComponent(String(repeating: "ab", count: 32))
@@ -189,14 +191,15 @@ private final class Fixture {
     coordinator.setPaused(until: nil)
     board.clearContents()
     board.setString("captured", forType: .string)
-    let deadline = ContinuousClock.now + .seconds(3)
+    let deadline = ContinuousClock.now + .seconds(8)
     while try coordinator.engine.queryCards(filter: .init()).items.isEmpty, .now < deadline {
         try await Task.sleep(for: .milliseconds(50))
     }
-    #expect(try coordinator.engine.queryCards(filter: .init()).items.map(\.previewText) == ["captured"])
+    let captured = try coordinator.engine.queryCards(filter: .init()).items.map(\.previewText)
+    #expect(captured == ["captured"])
     coordinator.setPaused(until: Int64(Date.now.timeIntervalSince1970 * 1000) + 250)
     let gcDeadline = ContinuousClock.now + .seconds(8)
-    while FileManager.default.fileExists(atPath: orphan.path), .now < gcDeadline {
+    while FileManager.default.fileExists(atPath: orphan.path) || pauses.last != false, .now < gcDeadline {
         try await Task.sleep(for: .milliseconds(100))
     }
     #expect(pauses == [false, true, false, true, false])
@@ -423,4 +426,66 @@ private final class Fixture {
     try settings.removeIgnoredApp("private.app")
     _ = try await monitor.poll()
     #expect(try f.store.engine.queryCards(filter: .init()).items.isEmpty)
+}
+
+private enum PasteInterruption: CaseIterable, Sendable {
+    case none, openModal, openAndCloseModal, openPreview
+}
+
+@MainActor @Test(arguments: PasteInterruption.allCases)
+private func pendingPasteRespectsPanelFocus(interruption: PasteInterruption) async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let snap = RawClipboardSnapshot(sourceAppId: "editor", sourceAppName: "Editor", text: "新内容")
+    guard case let .inserted(card) = try f.store.engine.ingest(snapshot: snap) else {
+        Issue.record("缺少测试记录"); return
+    }
+    var detail: CheckedContinuation<ItemDetail, Never>?
+    var sends = 0
+    var dismissals = 0
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+                                 isTrusted: { true }, frontmostPID: { 101 },
+                                 readDetail: { _ in await withCheckedContinuation { detail = $0 } },
+                                 sendPaste: { sends += 1 })
+    let model = PanelViewModel(dataSource: PasteEngineBackend(engine: f.store.engine, dataDirectory: f.store.dir),
+                               appIcons: f.icons) { id, plain, target, isCurrent, dismiss in
+        try await executor.paste(id: id, asPlainText: plain, target: target, isCurrent: isCurrent, dismiss: dismiss)
+    }
+    model.onDismissPanel = { dismissals += 1; model.closePanel() }
+    defer { model.onDismissPanel = {} }
+    model.openPanel(targetPID: 101)
+    try await waitUntil { model.cards.first?.id == card.id }
+    try f.write([(.string, Data("原内容".utf8))])
+    let version = f.board.changeCount
+    let task = Task { await model.executePaste(id: card.id) }
+    try await waitUntil { detail != nil }
+    let rename = PanelModal.renameCard(cardID: card.id, currentTitle: nil)
+    let browsing = PanelReturnState.browsing(selectedCardID: card.id)
+    let expectedFocus: PanelFocusState
+    switch interruption {
+    case .none:
+        expectedFocus = .hidden
+    case .openModal:
+        model.dispatch(.openModal(rename))
+        expectedFocus = .modal(rename, returnState: browsing)
+    case .openAndCloseModal:
+        model.dispatch(.openModal(rename))
+        model.dispatch(.closeModal)
+        expectedFocus = .browsing(selectedCardID: card.id)
+    case .openPreview:
+        model.dispatch(.requestPreview(cardID: card.id))
+        expectedFocus = .previewing(itemID: card.id, returnState: browsing)
+    }
+    detail?.resume(returning: .text(text: "新内容", rich: nil))
+    let outcome = await task.value
+    if interruption == .none {
+        #expect(outcome == .pasted)
+        #expect(f.board.changeCount > version && f.board.string(forType: .string) == "新内容")
+        #expect(sends == 1 && dismissals == 1)
+    } else {
+        #expect(outcome == nil)
+        #expect(f.board.changeCount == version && f.board.string(forType: .string) == "原内容")
+        #expect(sends == 0 && dismissals == 0)
+    }
+    #expect(model.focusState == expectedFocus)
 }

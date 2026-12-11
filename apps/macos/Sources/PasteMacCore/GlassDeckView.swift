@@ -47,7 +47,24 @@ struct GlassDeckView: View {
                 suggestionPopover(for: search)
             }
         }
+        .overlayPreferenceValue(ModalAnchors.self) { anchors in
+            modalOverlay(anchors)
+        }
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: viewModel.focusState.searchState != nil)
+    }
+
+    @ViewBuilder
+    private func modalOverlay(_ anchors: [ModalAnchor: Anchor<CGRect>]) -> some View {
+        if case let .modal(modal, _) = viewModel.focusState {
+            GeometryReader { geometry in
+                let anchor = anchors[modal.anchor].map { geometry[$0] }
+                let left = min(max(8, (anchor?.midX ?? geometry.size.width / 2) - 145),
+                               max(8, geometry.size.width - 298))
+                Color.clear.contentShape(Rectangle()).onTapGesture { viewModel.dispatch(.closeModal) }
+                PanelModalOverlayView(model: viewModel, modal: modal)
+                    .offset(x: left, y: 44)
+            }
+        }
     }
 
     private func suggestionPopover(for search: SearchState) -> some View {
@@ -74,15 +91,11 @@ struct GlassDeckView: View {
     }
 
     private var topBar: some View {
-        ZStack {
+        HStack(spacing: 8) {
             searchControl
-            HStack(spacing: 8) {
-                Spacer()
-                if viewModel.isPaused {
-                    pausedBanner
-                }
-                moreMenuButton
-            }
+            Spacer(minLength: 0)
+            if viewModel.isPaused { pausedBanner }
+            moreMenuButton
         }
         .frame(height: 32)
     }
@@ -98,7 +111,7 @@ struct GlassDeckView: View {
             if !isExpanded {
                 HStack(spacing: 8) {
                     magnifierButton
-                    historyPill
+                    PinboardTabBarView(model: viewModel)
                 }
                 .transition(reduceMotion ? .identity : .scale(scale: 0.92).combined(with: .opacity))
             }
@@ -129,22 +142,6 @@ struct GlassDeckView: View {
         .disabled(!canActivateSearch)
         .help("搜索剪贴板历史 (⌘F 或直接打字)")
         .accessibilityLabel("搜索剪贴板历史")
-    }
-
-    private var historyPill: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 12, weight: .semibold))
-            Text("剪贴板历史")
-                .font(.system(size: 12.5, weight: .semibold))
-        }
-        .foregroundStyle(.primary.opacity(0.86))
-        .padding(.horizontal, 11)
-        .padding(.vertical, 5)
-        .background(
-            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
-            in: Capsule()
-        )
     }
 
     private var moreMenuButton: some View {
@@ -203,6 +200,15 @@ struct GlassDeckView: View {
                 isSearching: isSearching,
                 hasHighlightedSuggestion: hasHighlightedSuggestion
             )
+            if let search {
+                Menu {
+                    Button("当前分组") { viewModel.dispatch(.setSearchScope(.activeDeck)) }
+                    Button("全部记录") { viewModel.dispatch(.setSearchScope(.all)) }
+                } label: {
+                    Text(scopeName(search.scope))
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+            }
             if search?.hasActiveFilters == true {
                 clearSearchButton
             }
@@ -218,6 +224,16 @@ struct GlassDeckView: View {
         .allowsHitTesting(isExpanded)
         .accessibilityHidden(!isExpanded)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { searchBarLeft = $0 }
+    }
+
+    private func scopeName(_ scope: SearchScope) -> String {
+        switch scope {
+        case .activeDeck:
+            if case let .pinboard(id) = viewModel.activeDeck { return viewModel.pinboards.first { $0.id == id }?.name ?? "当前分组" }
+            return "剪贴板历史"
+        case .all: return "全部记录"
+        case let .pinboard(id): return viewModel.pinboards.first { $0.id == id }?.name ?? "分组"
+        }
     }
 
     private var searchFieldBackground: some View {
@@ -324,7 +340,13 @@ struct GlassDeckView: View {
     private var deckContent: some View {
         switch viewModel.emptyState {
         case .noHistory:
-            emptyHistoryView
+            if case let .pinboard(id) = viewModel.currentQueryFilter.scope,
+               let board = viewModel.pinboards.first(where: { $0.id == id }) {
+                VStack(spacing: 10) {
+                    Circle().fill(board.color.tint).frame(width: 12, height: 12)
+                    Text("右键点击卡片，固定到「\(board.name)」").foregroundStyle(.secondary)
+                }
+            } else { emptyHistoryView }
         case .noSearchResults:
             noSearchResultsView
         case .none:
@@ -340,6 +362,7 @@ struct GlassDeckView: View {
                         let staggerDelay = Double(min(index, 10)) * 0.018
                         GlassCardView(
                             card: card,
+                            model: viewModel,
                             shortcutNumber: index < 9 ? index + 1 : nil,
                             showShortcutNumber: viewModel.isCommandPressed,
                             isPlainTextMode: viewModel.isPlainTextModifierPressed,
@@ -363,6 +386,7 @@ struct GlassDeckView: View {
                             onNoPlainText: { viewModel.presentHUD(.noPlainText) },
                             fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
                         )
+                        .modalAnchor(.card(card.id))
                         .id(card.id)
                         .onAppear {
                             viewModel.loadMoreIfNeeded(nearCardID: card.id)
@@ -419,9 +443,12 @@ struct GlassDeckView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 24, weight: .light))
                 .foregroundStyle(.secondary)
-            Text("没有找到匹配记录")
+            Text(viewModel.focusState.searchState.map { "在「\(scopeName($0.scope))」中未找到匹配记录" } ?? "没有找到匹配记录")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(.primary.opacity(0.85))
+            if viewModel.focusState.searchState?.scope != .all {
+                Button("在全部记录中搜索") { viewModel.dispatch(.setSearchScope(.all)) }
+            }
             Button("清空筛选") {
                 viewModel.dispatch(.clearSearch)
             }
@@ -485,6 +512,7 @@ private struct SearchTokenPill: View {
     @ViewBuilder
     private var tokenIcon: some View {
         switch token {
+        case .pinboard: Image(systemName: "pin.fill")
         case let .kind(kind):
             Image(systemName: kind.symbolName)
                 .font(.system(size: 10.5, weight: .semibold))
@@ -599,18 +627,23 @@ private struct SuggestionRowView: View {
     @ViewBuilder
     private var rowIcon: some View {
         switch suggestion.token {
-        case let .kind(kind):
-            Image(systemName: kind.symbolName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isHighlighted ? .white : Color.accentColor)
-                .frame(width: 20, height: 20)
-                .background(
-                    (isHighlighted ? Color.white.opacity(0.2) : Color.accentColor.opacity(0.14)),
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                )
+        case .pinboard: Image(systemName: "pin.fill").frame(width: 20, height: 20)
+        case let .kind(kind): kindIcon(kind)
         case .sourceApp:
             sourceAppIcon
         }
+    }
+
+    private func kindIcon(_ kind: ItemKind) -> some View {
+        let tint = isHighlighted ? Color.white : Color.accentColor
+        return Image(systemName: kind.symbolName)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 20, height: 20)
+            .background(
+                tint.opacity(0.16),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
     }
 
     @ViewBuilder

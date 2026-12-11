@@ -4,6 +4,7 @@ mod capture;
 mod detail;
 mod link;
 mod model;
+mod pinboard;
 mod query;
 mod storage;
 
@@ -83,7 +84,7 @@ impl PasteEngine {
     fn capture_snapshot(
         &self,
         snapshot: &RawClipboardSnapshot,
-    ) -> Result<(IngestResult, Option<u64>)> {
+    ) -> Result<(IngestResult, Option<link::CaptureEpoch>)> {
         let policy = self.capture_policy(snapshot)?;
         if let Some(reason) = policy.ignored {
             return Ok((IngestResult::Ignored(reason), None));
@@ -93,8 +94,13 @@ impl PasteEngine {
         };
         let hash = content.fingerprint();
         if matches!(content, capture::Content::Image(_))
-            && let Some(saved) =
-                self.write_capture(snapshot, policy.clear_generation, &hash, None)?
+            && let Some(thumb) = self.existing_thumbnail(&hash)?
+            && let Some(saved) = self.write_capture(
+                snapshot,
+                policy.clear_generation,
+                &hash,
+                storage::CaptureData::ExistingThumbnail(thumb),
+            )?
         {
             return Ok(saved);
         }
@@ -103,8 +109,19 @@ impl PasteEngine {
             Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
         };
         Ok(self
-            .write_capture(snapshot, policy.clear_generation, &hash, Some(item))?
+            .write_capture(
+                snapshot,
+                policy.clear_generation,
+                &hash,
+                storage::CaptureData::Prepared(item),
+            )?
             .expect("prepared capture is complete"))
+    }
+
+    fn existing_thumbnail(&self, fingerprint: &blake3::Hash) -> Result<Option<String>> {
+        let hash = { storage::thumbnail_hash(&*self.db()?, fingerprint)? };
+        let Some(hash) = hash else { return Ok(None) };
+        Ok(self.blobs.path(&hash)?.try_exists()?.then_some(hash))
     }
 
     fn capture_policy(&self, snapshot: &RawClipboardSnapshot) -> Result<storage::CapturePolicy> {
@@ -116,8 +133,8 @@ impl PasteEngine {
         snapshot: &RawClipboardSnapshot,
         clear_generation: i64,
         hash: &blake3::Hash,
-        item: Option<capture::Prepared<'_>>,
-    ) -> Result<Option<(IngestResult, Option<u64>)>> {
+        item: storage::CaptureData<'_>,
+    ) -> Result<Option<(IngestResult, Option<link::CaptureEpoch>)>> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let now = now()?;
@@ -129,13 +146,19 @@ impl PasteEngine {
             return Ok(Some((IngestResult::Ignored(reason), None)));
         }
         let result = storage::save(&tx, &self.blobs, &self.device_id, snapshot, hash, item, now)?;
-        let epoch = policy.link_previews.then(|| self.worker.epoch());
+        let epoch = policy
+            .link_previews
+            .then(|| self.worker.epoch(policy.clear_generation));
         tx.commit()?;
         Ok(result.map(|result| (result, epoch)))
     }
 
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
-        query::page(&*self.db()?, &self.blobs, filter)
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let page = query::page(&tx, &self.blobs, filter)?;
+        tx.commit()?;
+        Ok(page)
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         query::apps(&*self.db()?)
@@ -193,7 +216,9 @@ impl PasteEngine {
     }
     pub fn delete_item(&self, id: &str) -> Result<()> {
         let changed = self.db()?.execute(
-            "UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
+            "UPDATE items SET history_removed_at=?1, deleted_at=CASE WHEN NOT EXISTS
+             (SELECT 1 FROM pinboard_items WHERE item_id=items.id) THEN ?1 END
+             WHERE id=?2 AND deleted_at IS NULL AND history_removed_at IS NULL",
             params![now()?, id],
         )?;
         if changed == 0 {
@@ -215,6 +240,7 @@ impl PasteEngine {
             let result = storage::with_durable_deletes(&mut db, |db| {
                 let tx = db.transaction()?;
                 let changes = if clear {
+                    self.worker.invalidate();
                     storage::clear(&tx)?
                 } else {
                     storage::expire(&tx, now()?)?

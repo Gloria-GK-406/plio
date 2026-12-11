@@ -62,6 +62,12 @@ public final class PanelViewModel: EngineEventReceiver {
     public let imageCache: ImageMemoryCache
 
     public private(set) var focusState: PanelFocusState = .hidden
+    public private(set) var activeDeck: DeckSelection = .history
+    public private(set) var deckTransitionDirection = 0
+    public private(set) var pinboards: [Pinboard] = []
+    private var pinboardRefresh: Task<Void, Never>?
+    private var mutationTail: Task<Void, Never>?
+    private var mutationSequence: UInt64 = 0
     public private(set) var cards: [CardSummary] = []
     public private(set) var sourceApps: [SourceAppSummary] = []
     public private(set) var nextCursor: CardCursor?
@@ -143,12 +149,17 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public var currentQueryFilter: QueryFilter {
-        focusState.searchState?.queryFilter() ?? QueryFilter(limit: 40)
+        (focusState.searchState ?? SearchState()).queryFilter(activeDeck: activeDeck)
+    }
+
+    var showsPinboardDots: Bool {
+        if case .pinboard = (focusState.searchState?.scope ?? .activeDeck).resolve(activeDeck) { return false }
+        return true
     }
 
     public var currentSuggestions: [SearchSuggestion] {
         guard case let .searching(search) = focusState else { return [] }
-        return SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
+        return SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps, pinboards: pinboards)
     }
 
     public var emptyState: PanelEmptyState {
@@ -162,6 +173,10 @@ public final class PanelViewModel: EngineEventReceiver {
     public func openPanel(targetPID: pid_t? = nil) {
         self.targetPID = targetPID
         sessionGeneration &+= 1
+        if activeDeck != .history { cards = [] }
+        activeDeck = .history
+        deckTransitionDirection = 0
+        refreshPinboards()
         dispatch(.open(firstCardID: nil))
         refreshSourceApps()
         refreshMetadata()
@@ -224,12 +239,15 @@ public final class PanelViewModel: EngineEventReceiver {
 
     public func dispatch(_ input: PanelInput) {
         trackManualSelectionOverride(for: input)
+        let hadModalFocus = focusState.hasModalFocus
         let effects = PanelFocusMachine.reduce(
             state: &focusState,
             input: input,
             cards: cardsForInput(input),
-            sourceApps: sourceApps
+            sourceApps: sourceApps, activeDeck: activeDeck, pinboards: pinboards
         )
+        // Crossing a modal boundary revokes work already preparing a clipboard write.
+        if hadModalFocus != focusState.hasModalFocus { sessionGeneration &+= 1 }
         for effect in effects {
             perform(effect)
         }
@@ -309,7 +327,8 @@ public final class PanelViewModel: EngineEventReceiver {
             filterVersion: currentFilterVersion,
             cursor: cursor
         )
-        let filter = focusState.searchState?.queryFilter(cursor: cursor) ?? QueryFilter(cursor: cursor, limit: 40)
+        var filter = currentQueryFilter
+        filter.cursor = cursor
         loadMoreTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.reloadSequence == token.sequence { self.loadMoreTask = nil } }
@@ -416,7 +435,8 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func canAct(on cardID: String) -> Bool {
-        isCurrentPageReady && cards.contains(where: { $0.id == cardID })
+        if case .modal = focusState { return false }
+        return isCurrentPageReady && cards.contains(where: { $0.id == cardID })
     }
 
     private func dismissAndRun(_ action: () -> Void) {
@@ -451,7 +471,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public func engineDidUpdateItem(_ card: CardSummary) {
-        if let index = cards.firstIndex(where: { $0.id == card.id }) {
+        if focusState.searchState?.hasActiveFilters != true, let index = cards.firstIndex(where: { $0.id == card.id }) {
             let previous = cards[index]
             if card.updatedAt <= previous.updatedAt {
                 cards[index] = card
@@ -466,6 +486,7 @@ public final class PanelViewModel: EngineEventReceiver {
 
     public func engineDidChangeHistory() {
         if focusState.isVisible {
+            refreshPinboards()
             reloadCards(reason: .preserveSelection)
             refreshSourceApps()
         }
@@ -493,22 +514,178 @@ public final class PanelViewModel: EngineEventReceiver {
             }
         case .closePreview:
             onClosePreview()
-        case let .deleteItem(id):
-            deleteItemOptimistically(id: id)
+        default: performDeckAction(effect)
         }
     }
 
-    private func deleteItemOptimistically(id: String) {
-        cards.removeAll { $0.id == id }
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.dataSource.deleteItem(id: id)
-                self.refreshSourceApps()
-            } catch {
-                Logger.paste.error("Delete item failed: \(error.localizedDescription)")
-                self.reloadCards()
+    private func performDeckAction(_ effect: PanelEffect) {
+        switch effect {
+        case let .switchDeck(deck):
+            switchDeck(deck)
+        case let .unpinItem(boardID, id):
+            setPinned(false, boardID: boardID, cardID: id)
+        case let .deletePermanently(id):
+            cards.removeAll { $0.id == id }
+            mutate {
+                try await self.dataSource.deleteItemPermanently(id: id)
             }
+        case let .deleteItem(id):
+            cards.removeAll { $0.id == id }
+            mutate {
+                try await self.dataSource.deleteItem(id: id)
+            }
+        default: break
+        }
+    }
+
+    private var decks: [DeckSelection] { [.history] + pinboards.map { .pinboard(id: $0.id) } }
+
+    func stepDeck(_ delta: Int, wraps: Bool) {
+        let choices = decks
+        guard focusState.acceptsDeckSwitch, let index = choices.firstIndex(of: activeDeck) else { return }
+        let next = wraps ? (index + delta + choices.count) % choices.count : index + delta
+        guard choices.indices.contains(next), next != index else { return }
+        dispatch(.selectDeck(choices[next]))
+    }
+
+    private func switchDeck(_ deck: DeckSelection) {
+        let choices = decks
+        deckTransitionDirection = ((choices.firstIndex(of: deck) ?? 0) - (choices.firstIndex(of: activeDeck) ?? 0)).signum()
+        activeDeck = deck
+        cards = []
+        reloadCards(reason: .resetToFirst)
+    }
+
+    private func refreshPinboards() {
+        pinboardRefresh?.cancel()
+        pinboardRefresh = Task {
+            do {
+                let fresh = try await dataSource.listPinboards()
+                guard !Task.isCancelled, focusState.isVisible else { return }
+                applyPinboards(fresh)
+            } catch {
+                if !Task.isCancelled { presentHUD(.init(message: "读取分组失败：\(error.localizedDescription)")) }
+            }
+        }
+    }
+
+    private func applyPinboards(_ fresh: [Pinboard]) {
+        let previous = pinboards
+        pinboards = fresh
+        if case let .pinboard(id) = activeDeck, !fresh.contains(where: { $0.id == id }) {
+            let oldIndex = previous.firstIndex { $0.id == id } ?? 0
+            let neighbor = fresh.isEmpty ? nil : fresh[min(oldIndex, fresh.count - 1)]
+            dismissSecondaryFocus()
+            dispatch(.selectDeck(neighbor.map { .pinboard(id: $0.id) } ?? .history))
+        } else if case let .pinboard(id) = focusState.searchState?.scope, !fresh.contains(where: { $0.id == id }) {
+            dismissSecondaryFocus()
+            dispatch(.setSearchScope(.activeDeck))
+        }
+    }
+
+    private func dismissSecondaryFocus() {
+        switch focusState {
+        case .previewing: dispatch(.closePreview)
+        case .modal: dispatch(.closeModal)
+        default: break
+        }
+    }
+
+    // A failed optimistic edit is reconciled from the committed engine state.
+    private func mutate(_ action: @escaping @MainActor () async throws -> Void) {
+        let previous = mutationTail
+        mutationSequence &+= 1
+        let sequence = mutationSequence
+        mutationTail = Task {
+            await previous?.value
+            do { try await action() }
+            catch { presentHUD(.init(message: "操作失败：\(error.localizedDescription)")) }
+            guard mutationSequence == sequence else { return }
+            mutationTail = nil
+            engineDidChangeHistory()
+        }
+    }
+
+    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) {
+        let session = sessionGeneration
+        mutate {
+            let board = try await self.dataSource.createPinboard(name: name, color: color, pinCardID: pinCardID)
+            guard session == self.sessionGeneration, self.focusState.isVisible else { return }
+            self.pinboardRefresh?.cancel()
+            if !self.pinboards.contains(where: { $0.id == board.id }) { self.pinboards.append(board) }
+            self.dispatch(.selectDeck(.pinboard(id: board.id)))
+        }
+    }
+
+    func updatePinboard(_ board: Pinboard, name: String?, color: PinboardColor?) {
+        mutate {
+            if let index = self.pinboards.firstIndex(where: { $0.id == board.id }) {
+                if let name { self.pinboards[index].name = name }
+                if let color { self.pinboards[index].color = color }
+            }
+            _ = try await self.dataSource.updatePinboard(id: board.id, name: name, color: color)
+        }
+    }
+
+    func requestDeletePinboard(id: String) {
+        let session = sessionGeneration
+        mutate {
+            let result = try await self.dataSource.deletePinboardIfEmpty(id: id)
+            guard case let .notEmpty(board) = result,
+                  self.sessionGeneration == session, self.focusState.acceptsDeckSwitch else { return }
+            self.pinboardRefresh?.cancel()
+            if let index = self.pinboards.firstIndex(where: { $0.id == id }) {
+                self.pinboards[index] = board
+            }
+            self.dispatch(.openModal(.confirmDeletePinboard(board)))
+        }
+    }
+
+    func deletePinboard(_ board: Pinboard) {
+        mutate { try await self.dataSource.deletePinboard(id: board.id) }
+    }
+
+    func reorderPinboards(ids: [String]) {
+        mutate {
+            let order = ids.compactMap { id in self.pinboards.first { $0.id == id } }
+            if Set(order.map(\.id)).count == self.pinboards.count, order.count == self.pinboards.count {
+                self.pinboards = order
+            }
+            try await self.dataSource.reorderPinboards(ids: ids)
+        }
+    }
+
+    func setPinned(_ pinned: Bool, boardID: String, cardID: String) {
+        mutate {
+            if let index = self.cards.firstIndex(where: { $0.id == cardID }) {
+                if pinned {
+                    if !self.cards[index].pinboardIds.contains(boardID) { self.cards[index].pinboardIds.append(boardID) }
+                } else if self.currentQueryFilter.scope == .pinboard(id: boardID) {
+                    self.cards.remove(at: index)
+                } else {
+                    self.cards[index].pinboardIds.removeAll { $0 == boardID }
+                }
+            }
+            if pinned { _ = try await self.dataSource.pinItem(pinboardId: boardID, itemId: cardID) }
+            else { try await self.dataSource.unpinItem(pinboardId: boardID, itemId: cardID) }
+        }
+    }
+
+    func movePinboardItem(boardID: String, cardID: String, toIndex: UInt32) {
+        mutate {
+            if self.currentQueryFilter.scope == .pinboard(id: boardID),
+               let from = self.cards.firstIndex(where: { $0.id == cardID }) {
+                let card = self.cards.remove(at: from)
+                self.cards.insert(card, at: min(Int(toIndex), self.cards.count))
+            }
+            try await self.dataSource.movePinboardItem(pinboardId: boardID, itemId: cardID, toIndex: toIndex)
+        }
+    }
+
+    func renameCard(id: String, title: String?) {
+        mutate {
+            if let index = self.cards.firstIndex(where: { $0.id == id }) { self.cards[index].customTitle = title }
+            _ = try await self.dataSource.renameItem(id: id, title: title)
         }
     }
 

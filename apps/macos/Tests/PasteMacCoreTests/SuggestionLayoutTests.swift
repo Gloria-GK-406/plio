@@ -55,3 +55,17 @@ final class SuggestionLayoutTests: XCTestCase {
         try await waitUntil { scroll.contentView.bounds.minY >= (scroll.documentView?.bounds.height ?? .infinity) - scroll.contentView.bounds.height - 8 }
     }
 }
+
+@Test func choosingBoardSuggestionChangesOnlySearchScope() {
+    let board = Pinboard(id: "draft", name: "产品草稿", color: .teal, position: 0, itemCount: 0)
+    var state = PanelFocusState.searching(SearchState(tokens: [.kind(.text)], query: "草"))
+    func send(_ input: PanelInput) {
+        _ = PanelFocusMachine.reduce(state: &state, input: input, cards: [], sourceApps: [], pinboards: [board])
+    }
+    send(.moveSuggestion(delta: 1))
+    #expect(state.searchState?.highlightedSuggestionID == SearchToken.pinboard(id: board.id, name: board.name).id)
+    send(.commitHighlightedSuggestion(hasMarkedText: false))
+    #expect(state.searchState?.queryFilter() == QueryFilter(scope: .pinboard(id: board.id), kinds: [.text], limit: 40))
+    send(.setSearchScope(.all))
+    #expect(state.searchState?.queryFilter().scope == .all)
+}

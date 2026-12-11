@@ -108,6 +108,8 @@ impl CardMetadata {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardSummary {
+    pub custom_title: Option<String>,
+    pub pinboard_ids: Vec<String>,
     pub id: String,
     pub kind: ItemKind,
     pub preview_text: String,
@@ -172,13 +174,59 @@ pub enum IngestResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardCursor {
-    pub updated_at: i64,
+pub enum CardCursor {
+    Recent {
+        updated_at: i64,
+        id: String,
+    },
+    Pinboard {
+        position: i64,
+        added_at: i64,
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QueryScope {
+    #[default]
+    History,
+    Pinboard {
+        id: String,
+    },
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinboardColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinboard {
     pub id: String,
+    pub name: String,
+    pub color: PinboardColor,
+    pub position: i64,
+    pub item_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletePinboardResult {
+    Deleted,
+    NotEmpty { board: Pinboard },
 }
 
 #[derive(Debug, Clone)]
 pub struct QueryFilter {
+    pub scope: QueryScope,
     pub query: Option<String>,
     pub kinds: Vec<ItemKind>,
     pub source_app_ids: Vec<String>,
@@ -188,6 +236,7 @@ pub struct QueryFilter {
 impl Default for QueryFilter {
     fn default() -> Self {
         Self {
+            scope: QueryScope::History,
             query: None,
             kinds: Vec::new(),
             source_app_ids: Vec::new(),

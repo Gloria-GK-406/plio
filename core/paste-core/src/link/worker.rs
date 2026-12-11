@@ -16,9 +16,26 @@ use tokio::{
 };
 use url::Url;
 
+pub(crate) struct CaptureEpoch {
+    previews: u64,
+    clear: i64,
+}
+
+impl CaptureEpoch {
+    fn permits_write(&self, db: &Connection) -> Result<bool> {
+        let clear: i64 = db.query_row(
+            "SELECT coalesce(json_extract(settings, '$.clear_generation'),0)
+            FROM config WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(clear == self.clear && storage::settings(db)?.link_previews)
+    }
+}
+
 struct Job {
     id: String,
-    generation: u64,
+    epoch: CaptureEpoch,
 }
 
 type Generations = HashMap<PathBuf, Weak<watch::Sender<u64>>>;
@@ -86,13 +103,16 @@ impl LinkMetadataWorker {
         })
     }
 
-    pub(crate) fn epoch(&self) -> u64 {
-        *self.generation.borrow()
+    pub(crate) fn epoch(&self, clear: i64) -> CaptureEpoch {
+        CaptureEpoch {
+            previews: *self.generation.borrow(),
+            clear,
+        }
     }
     pub(crate) fn invalidate(&self) {
         self.generation.send_modify(|g| *g += 1);
     }
-    pub(crate) fn submit(&self, result: &IngestResult, generation: u64) {
+    pub(crate) fn submit(&self, result: &IngestResult, epoch: CaptureEpoch) {
         let (IngestResult::Inserted(card) | IngestResult::Bumped(card)) = result else {
             return;
         };
@@ -105,7 +125,7 @@ impl LinkMetadataWorker {
         {
             let _ = self.jobs.try_send(Job {
                 id: card.id.clone(),
-                generation,
+                epoch,
             });
         }
     }
@@ -131,7 +151,7 @@ impl WorkerState {
                 _ = active.join_next(), if !active.is_empty() => {}
                 job = pending.recv(), if active.len() < 3 => {
                     let Some(job) = job else { break };
-                    if job.generation == *changes.borrow_and_update() {
+                    if job.epoch.previews == *changes.borrow_and_update() {
                         active.spawn(self.clone().process(net.clone(), job, changes.clone()));
                     }
                 }
@@ -155,7 +175,7 @@ impl WorkerState {
         let metadata = tokio::select! {
             biased;
             _ = changes.changed() => return,
-            value = authorized_fetch(net.as_ref(), url, job.generation, &permit) => value,
+            value = authorized_fetch(net.as_ref(), url, job.epoch.previews, &permit) => value,
         };
         if let Some(metadata) = metadata {
             let _ = tokio::task::spawn_blocking(move || self.finish(job, metadata, &changes)).await;
@@ -201,7 +221,7 @@ impl WorkerState {
             .lock()
             .map_err(|_| PasteError::Storage("database lock poisoned".into()))?;
         let tx = db.transaction()?;
-        if !self.accepts(job, changes) || !storage::settings(&tx)?.link_previews {
+        if !self.accepts(job, changes) || !job.epoch.permits_write(&tx)? {
             return Ok(None);
         }
         let card = Self::merge(&tx, &self.blobs, &job.id, metadata)?;
@@ -213,7 +233,7 @@ impl WorkerState {
     }
 
     fn accepts(&self, job: &Job, changes: &watch::Receiver<u64>) -> bool {
-        self.stopped.has_changed().is_ok() && job.generation == *changes.borrow()
+        self.stopped.has_changed().is_ok() && job.epoch.previews == *changes.borrow()
     }
 
     fn merge(

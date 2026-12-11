@@ -101,16 +101,16 @@ final class SettingsViewModel {
     }
 
     static func clearHistorySubtitle(for stats: StorageStats?) -> String {
-        guard let stats else { return "永久删除本地保存的全部剪贴板条目" }
+        guard let stats else { return "清空本地剪贴板历史" }
         guard stats.itemCount > 0 else { return "暂无本地历史记录" }
         return "共 \(stats.itemCount) 条历史记录 · 已占用 \(formattedStorageSize(stats.totalBytes))"
     }
 
     static func clearHistoryAlertMessage(for stats: StorageStats?) -> String {
         guard let stats, stats.itemCount > 0 else {
-            return "此操作会永久删除本地保存的所有历史记录，且无法撤销。"
+            return "清空剪贴板历史后无法撤销。已固定到分组的内容不会被删除。"
         }
-        return "此操作会永久删除本地保存的 \(stats.itemCount) 条历史记录（约 \(formattedStorageSize(stats.totalBytes))），且无法撤销。"
+        return "将清空 \(stats.itemCount) 条历史记录，且无法撤销。已固定到分组的内容不会被删除。"
     }
 
     func refresh(draftOnShow: String) async throws {

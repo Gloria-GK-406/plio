@@ -1,12 +1,47 @@
 import Foundation
 import PasteCoreBridge
 
+public enum DeckSelection: Hashable, Sendable {
+    case history
+    case pinboard(id: String)
+
+    var queryScope: QueryScope {
+        switch self {
+        case .history: .history
+        case let .pinboard(id): .pinboard(id: id)
+        }
+    }
+}
+
+public enum SearchScope: Equatable, Sendable {
+    case activeDeck
+    case all
+    case pinboard(id: String)
+
+    func resolve(_ deck: DeckSelection) -> QueryScope {
+        switch self {
+        case .activeDeck: deck.queryScope
+        case .all: .all
+        case let .pinboard(id): .pinboard(id: id)
+        }
+    }
+}
+
+public enum PanelModal: Equatable, Sendable {
+    case createPinboard(pinCardID: String?)
+    case editPinboard(Pinboard)
+    case confirmDeletePinboard(Pinboard)
+    case renameCard(cardID: String, currentTitle: String?)
+}
+
 public enum SearchToken: Hashable, Identifiable, Sendable {
+    case pinboard(id: String, name: String)
     case kind(ItemKind)
     case sourceApp(id: String, name: String)
 
     public var id: String {
         switch self {
+        case let .pinboard(id, _): "board:\(id)"
         case let .kind(kind): "kind:\(kind.tokenKey)"
         case let .sourceApp(id, _): "app:\(id)"
         }
@@ -14,6 +49,7 @@ public enum SearchToken: Hashable, Identifiable, Sendable {
 
     public var displayTitle: String {
         switch self {
+        case let .pinboard(_, name): name
         case let .kind(kind): kind.localizedLabel
         case let .sourceApp(_, name): name
         }
@@ -48,6 +84,7 @@ public struct SearchSuggestion: Hashable, Identifiable, Sendable {
 }
 
 public struct SearchState: Equatable, Sendable {
+    public var scope: SearchScope
     public var tokens: [SearchToken]
     public var query: String
     public var highlightedSuggestionID: String?
@@ -56,9 +93,11 @@ public struct SearchState: Equatable, Sendable {
     public init(
         tokens: [SearchToken] = [],
         query: String = "",
+        scope: SearchScope = .activeDeck,
         highlightedSuggestionID: String? = nil,
         selectedCardID: String? = nil
     ) {
+        self.scope = scope
         self.tokens = tokens
         self.query = query
         self.highlightedSuggestionID = highlightedSuggestionID
@@ -66,10 +105,10 @@ public struct SearchState: Equatable, Sendable {
     }
 
     public var hasActiveFilters: Bool {
-        !tokens.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        scope != .activeDeck || !tokens.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func queryFilter(cursor: CardCursor? = nil, limit: UInt32 = 40) -> QueryFilter {
+    public func queryFilter(activeDeck: DeckSelection = .history, cursor: CardCursor? = nil, limit: UInt32 = 40) -> QueryFilter {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let kinds: [ItemKind] = tokens.compactMap {
             if case let .kind(kind) = $0 { return kind }
@@ -80,6 +119,7 @@ public struct SearchState: Equatable, Sendable {
             return nil
         }
         return QueryFilter(
+            scope: scope.resolve(activeDeck),
             query: trimmed.isEmpty ? nil : trimmed,
             kinds: kinds,
             sourceAppIds: appIDs,
@@ -98,15 +138,32 @@ public enum PanelFocusState: Equatable, Sendable {
     case hidden
     case browsing(selectedCardID: String?)
     case searching(SearchState)
+    case modal(PanelModal, returnState: PanelReturnState)
     case previewing(itemID: String, returnState: PanelReturnState)
 
     public var isVisible: Bool { self != .hidden }
+
+    var hasModalFocus: Bool {
+        switch self {
+        case .modal, .previewing: true
+        case .hidden, .browsing, .searching: false
+        }
+    }
+
+    var acceptsDeckSwitch: Bool {
+        switch self {
+        case .browsing, .searching: true
+        default: false
+        }
+    }
 
     public var selectedCardID: String? {
         switch self {
         case .hidden: nil
         case let .browsing(id): id
         case let .searching(search): search.selectedCardID
+        case let .modal(_, .browsing(id)): id
+        case let .modal(_, .searching(search)): search.selectedCardID
         case let .previewing(itemID, _): itemID
         }
     }
@@ -114,7 +171,7 @@ public enum PanelFocusState: Equatable, Sendable {
     public var searchState: SearchState? {
         switch self {
         case let .searching(search): search
-        case let .previewing(_, .searching(search)): search
+        case let .previewing(_, .searching(search)), let .modal(_, .searching(search)): search
         default: nil
         }
     }
@@ -191,6 +248,7 @@ public enum SuggestionMatcher {
         query: String,
         excluding tokens: [SearchToken],
         sourceApps: [SourceAppSummary],
+        pinboards: [Pinboard] = [],
         limit: Int = 8
     ) -> [SearchSuggestion] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -198,7 +256,14 @@ public enum SuggestionMatcher {
         let selected = Set(tokens)
         let kindHits = ItemKind.allKinds.compactMap { matchKind($0, needle: needle, selected: selected) }
         let appHits = sourceApps.compactMap { matchApp($0, needle: needle, selected: selected) }
-        return Array((kindHits + appHits).prefix(limit))
+        let groupHits = pinboards.compactMap { board -> SearchSuggestion? in
+            guard let range = board.name.range(of: needle, options: .caseInsensitive) else { return nil }
+            return SearchSuggestion(token: .pinboard(id: board.id, name: board.name), title: board.name,
+                                    subtitle: "分组", matchedPrefixLength: 0,
+                                    matchedOffset: board.name.distance(from: board.name.startIndex, to: range.lowerBound),
+                                    matchedLength: board.name[range].count)
+        }
+        return Array((groupHits + kindHits + appHits).prefix(limit))
     }
 
     private static func matchKind(
@@ -265,6 +330,11 @@ public enum CardReloadReason: Equatable, Sendable {
 }
 
 public enum PanelInput: Equatable, Sendable {
+    case selectDeck(DeckSelection)
+    case setSearchScope(SearchScope)
+    case openModal(PanelModal)
+    case closeModal
+    case deletePermanently(id: String)
     case open(firstCardID: String?)
     case close
     case moveSelection(delta: Int)
@@ -293,6 +363,9 @@ public enum PanelEffect: Equatable, Sendable {
     case paste(id: String, plainText: Bool)
     case openPreview(id: String)
     case closePreview
+    case switchDeck(DeckSelection)
+    case unpinItem(boardID: String, id: String)
+    case deletePermanently(id: String)
     case deleteItem(id: String)
 }
 
@@ -301,15 +374,87 @@ public enum PanelFocusMachine {
         state: inout PanelFocusState,
         input: PanelInput,
         cards: [CardSummary],
-        sourceApps: [SourceAppSummary]
+        sourceApps: [SourceAppSummary],
+        activeDeck: DeckSelection = .history,
+        pinboards: [Pinboard] = []
     ) -> [PanelEffect] {
+        if let effects = reduceModal(state: &state, input: input) { return effects }
+        if let effects = reduceDeck(state: &state, input: input) { return effects }
+        let search = state.searchState
+        let suggestions = {
+            guard let search else { return [SearchSuggestion]() }
+            return SuggestionMatcher.match(query: search.query, excluding: search.tokens,
+                                           sourceApps: sourceApps, pinboards: pinboards)
+        }
         if let effects = reduceLifecycleAndNavigation(state: &state, input: input, cards: cards) {
             return effects
         }
-        if let effects = reduceSearch(state: &state, input: input, sourceApps: sourceApps) {
+        if let effects = reduceSearch(state: &state, input: input, suggestions: suggestions) {
             return effects
         }
-        return reduceActions(state: &state, input: input, cards: cards, sourceApps: sourceApps)
+        if let effects = reduceRemoval(state: &state, input: input, cards: cards,
+                                       scope: (search?.scope ?? .activeDeck).resolve(activeDeck)) { return effects }
+        return reduceActions(state: &state, input: input, cards: cards, suggestions: suggestions)
+    }
+
+    private static func reduceModal(state: inout PanelFocusState, input: PanelInput) -> [PanelEffect]? {
+        guard case let .modal(_, previous) = state else { return nil }
+        switch input {
+        case .closeModal, .escape(hasMarkedText: false):
+            state = restore(previous)
+            return []
+        case .open, .close: return nil
+        default: return []
+        }
+    }
+
+    private static func reduceDeck(state: inout PanelFocusState, input: PanelInput) -> [PanelEffect]? {
+        switch input {
+        case let .selectDeck(deck):
+            guard state.acceptsDeckSwitch else { return [] }
+            state = .browsing(selectedCardID: nil)
+            return [.switchDeck(deck)]
+        case let .openModal(modal):
+            switch state {
+            case let .browsing(id): state = .modal(modal, returnState: .browsing(selectedCardID: id))
+            case let .searching(search): state = .modal(modal, returnState: .searching(search))
+            default: break
+            }
+            return []
+        case let .setSearchScope(scope):
+            guard case var .searching(search) = state else { return [] }
+            search.scope = scope
+            search.highlightedSuggestionID = nil
+            state = .searching(search)
+            return [.reloadCards(.resetToFirst)]
+        default: return nil
+        }
+    }
+
+    private static func reduceSuggestion(state: inout PanelFocusState, input: PanelInput,
+                                         suggestions: () -> [SearchSuggestion]) -> [PanelEffect]? {
+        switch input {
+        case let .moveSuggestion(delta):
+            return moveSuggestion(state: &state, delta: delta, suggestions: suggestions)
+        case let .commitHighlightedSuggestion(hasMarkedText):
+            return commitSuggestion(state: &state, hasMarkedText: hasMarkedText, suggestions: suggestions)
+        default: return nil
+        }
+    }
+
+    private static func reduceRemoval(state: inout PanelFocusState, input: PanelInput,
+                                      cards: [CardSummary], scope: QueryScope) -> [PanelEffect]? {
+        switch input {
+        case let .deleteCard(cardID):
+            guard scope != .all else { return [] }
+            return deleteCard(state: &state, cardID: cardID, cards: cards) { id in
+                if case let .pinboard(boardID) = scope { return .unpinItem(boardID: boardID, id: id) }
+                return .deleteItem(id: id)
+            }
+        case let .deletePermanently(id):
+            return deleteCard(state: &state, cardID: id, cards: cards) { .deletePermanently(id: $0) }
+        default: return nil
+        }
     }
 
     private static func reduceLifecycleAndNavigation(
@@ -339,27 +484,22 @@ public enum PanelFocusMachine {
     private static func reduceSearch(
         state: inout PanelFocusState,
         input: PanelInput,
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect]? {
         switch input {
         case let .activateSearch(initialText):
-            return activateSearch(state: &state, initialText: initialText, sourceApps: sourceApps)
+            return activateSearch(state: &state, initialText: initialText)
         case let .updateSearchQuery(query):
-            return updateSearchQuery(state: &state, query: query, sourceApps: sourceApps)
-        case let .moveSuggestion(delta):
-            return moveSuggestion(state: &state, delta: delta, sourceApps: sourceApps)
-        case let .commitHighlightedSuggestion(hasMarkedText):
-            return commitSuggestion(state: &state, hasMarkedText: hasMarkedText, sourceApps: sourceApps)
+            return updateSearchQuery(state: &state, query: query)
         case let .addToken(token):
             return addToken(state: &state, token: token)
         case let .removeToken(token):
-            return removeToken(state: &state, token: token, sourceApps: sourceApps)
+            return removeToken(state: &state, token: token)
         case let .backspaceInSearch(hasMarkedText):
             return backspaceInSearch(state: &state, hasMarkedText: hasMarkedText)
         case .clearSearch:
             return clearSearch(state: &state)
-        default:
-            return nil
+        default: return reduceSuggestion(state: &state, input: input, suggestions: suggestions)
         }
     }
 
@@ -367,19 +507,17 @@ public enum PanelFocusMachine {
         state: inout PanelFocusState,
         input: PanelInput,
         cards: [CardSummary],
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect] {
         switch input {
         case let .confirmPrimary(plainText, hasMarkedText):
-            return confirmPrimary(state: &state, plainText: plainText, hasMarkedText: hasMarkedText, cards: cards, sourceApps: sourceApps)
+            return confirmPrimary(state: &state, plainText: plainText, hasMarkedText: hasMarkedText, cards: cards, suggestions: suggestions)
         case let .quickPaste(slot, plainText):
             return quickPaste(state: &state, slot: slot, plainText: plainText, cards: cards)
         case let .requestPreview(cardID):
             return requestPreview(state: &state, cardID: cardID, cards: cards)
         case .closePreview:
             return closePreview(state: &state)
-        case let .deleteCard(cardID):
-            return deleteCard(state: &state, cardID: cardID, cards: cards)
         case let .escape(hasMarkedText):
             return escape(state: &state, hasMarkedText: hasMarkedText)
         default:
@@ -406,7 +544,7 @@ public enum PanelFocusMachine {
             search.selectedCardID = next
             state = .searching(search)
             return [.scrollToCard(id: next)]
-        case .hidden, .previewing:
+        case .hidden, .previewing, .modal:
             return []
         }
     }
@@ -419,22 +557,21 @@ public enum PanelFocusMachine {
         return cards[target].id
     }
 
-    private static func setSelection(state: inout PanelFocusState, id: String) {
+    private static func setSelection(state: inout PanelFocusState, id: String?) {
         switch state {
         case .browsing:
             state = .browsing(selectedCardID: id)
         case var .searching(search):
             search.selectedCardID = id
             state = .searching(search)
-        case .hidden, .previewing:
+        case .hidden, .previewing, .modal:
             break
         }
     }
 
     private static func activateSearch(
         state: inout PanelFocusState,
-        initialText: String?,
-        sourceApps: [SourceAppSummary]
+        initialText: String?
     ) -> [PanelEffect] {
         guard case let .browsing(selected) = state else { return [] }
         let query = initialText ?? ""
@@ -450,8 +587,7 @@ public enum PanelFocusMachine {
 
     private static func updateSearchQuery(
         state: inout PanelFocusState,
-        query: String,
-        sourceApps: [SourceAppSummary]
+        query: String
     ) -> [PanelEffect] {
         guard case var .searching(search) = state, search.query != query else { return [] }
         search.query = query
@@ -463,10 +599,10 @@ public enum PanelFocusMachine {
     private static func moveSuggestion(
         state: inout PanelFocusState,
         delta: Int,
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect] {
         guard case var .searching(search) = state else { return [] }
-        let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
+        let hits = suggestions()
         guard !hits.isEmpty else {
             search.highlightedSuggestionID = nil
             state = .searching(search)
@@ -486,32 +622,30 @@ public enum PanelFocusMachine {
     private static func commitSuggestion(
         state: inout PanelFocusState,
         hasMarkedText: Bool,
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect] {
         guard !hasMarkedText else { return [] }
-        return commitHighlightedIfActive(state: &state, sourceApps: sourceApps) ?? []
+        return commitHighlightedIfActive(state: &state, suggestions: suggestions) ?? []
     }
 
     private static func addToken(state: inout PanelFocusState, token: SearchToken) -> [PanelEffect] {
+        var search: SearchState
         switch state {
-        case var .searching(search):
-            if !search.tokens.contains(token) { search.tokens.append(token) }
-            search.query = ""
-            search.highlightedSuggestionID = nil
-            state = .searching(search)
-            return [.reloadCards(.resetToFirst)]
-        case let .browsing(selected):
-            state = .searching(SearchState(tokens: [token], query: "", highlightedSuggestionID: nil, selectedCardID: selected))
-            return [.reloadCards(.resetToFirst)]
-        case .hidden, .previewing:
-            return []
+        case let .searching(existing): search = existing
+        case let .browsing(id): search = SearchState(selectedCardID: id)
+        default: return []
         }
+        if case let .pinboard(id, _) = token { search.scope = .pinboard(id: id) }
+        else if !search.tokens.contains(token) { search.tokens.append(token) }
+        search.query = ""
+        search.highlightedSuggestionID = nil
+        state = .searching(search)
+        return [.reloadCards(.resetToFirst)]
     }
 
     private static func removeToken(
         state: inout PanelFocusState,
-        token: SearchToken,
-        sourceApps: [SourceAppSummary]
+        token: SearchToken
     ) -> [PanelEffect] {
         guard case var .searching(search) = state else { return [] }
         search.tokens.removeAll { $0 == token }
@@ -531,6 +665,7 @@ public enum PanelFocusMachine {
 
     private static func clearSearch(state: inout PanelFocusState) -> [PanelEffect] {
         guard case var .searching(search) = state, search.hasActiveFilters else { return [] }
+        search.scope = .activeDeck
         search.tokens = []
         search.query = ""
         search.highlightedSuggestionID = nil
@@ -543,10 +678,10 @@ public enum PanelFocusMachine {
         plainText: Bool,
         hasMarkedText: Bool,
         cards: [CardSummary],
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect] {
         guard !hasMarkedText else { return [] }
-        if !plainText, let effects = commitHighlightedIfActive(state: &state, sourceApps: sourceApps) {
+        if !plainText, let effects = commitHighlightedIfActive(state: &state, suggestions: suggestions) {
             return effects
         }
         guard case .browsing = state else {
@@ -558,11 +693,11 @@ public enum PanelFocusMachine {
 
     private static func commitHighlightedIfActive(
         state: inout PanelFocusState,
-        sourceApps: [SourceAppSummary]
+        suggestions: () -> [SearchSuggestion]
     ) -> [PanelEffect]? {
         guard case let .searching(search) = state,
               let id = search.highlightedSuggestionID else { return nil }
-        let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
+        let hits = suggestions()
         guard let hit = hits.first(where: { $0.id == id }) else { return nil }
         return addToken(state: &state, token: hit.token)
     }
@@ -604,7 +739,7 @@ public enum PanelFocusMachine {
             guard let id = exactTargetID(explicit: cardID, selected: search.selectedCardID, cards: cards) else { return [] }
             state = .previewing(itemID: id, returnState: .searching(search))
             return [.openPreview(id: id)]
-        case .hidden, .previewing:
+        case .hidden, .previewing, .modal:
             return []
         }
     }
@@ -618,24 +753,15 @@ public enum PanelFocusMachine {
     private static func deleteCard(
         state: inout PanelFocusState,
         cardID: String?,
-        cards: [CardSummary]
+        cards: [CardSummary],
+        effect: (String) -> PanelEffect
     ) -> [PanelEffect] {
-        switch state {
-        case let .browsing(selected):
-            guard let target = exactTargetID(explicit: cardID, selected: selected, cards: cards) else { return [] }
-            let nextSelected = selected == target ? nextSelectionAfterDeleting(id: target, in: cards) : selected
-            state = .browsing(selectedCardID: nextSelected)
-            return [.deleteItem(id: target)]
-        case var .searching(search):
-            guard let target = exactTargetID(explicit: cardID, selected: search.selectedCardID, cards: cards) else { return [] }
-            if search.selectedCardID == target {
-                search.selectedCardID = nextSelectionAfterDeleting(id: target, in: cards)
-            }
-            state = .searching(search)
-            return [.deleteItem(id: target)]
-        case .hidden, .previewing:
-            return []
+        guard state.acceptsDeckSwitch,
+              let target = exactTargetID(explicit: cardID, selected: state.selectedCardID, cards: cards) else { return [] }
+        if state.selectedCardID == target {
+            setSelection(state: &state, id: nextSelectionAfterDeleting(id: target, in: cards))
         }
+        return [effect(target)]
     }
 
     private static func exactTargetID(explicit: String?, selected: String?, cards: [CardSummary]) -> String? {
@@ -657,7 +783,7 @@ public enum PanelFocusMachine {
         case .browsing:
             state = .hidden
             return [.dismissPanel]
-        case .hidden:
+        case .hidden, .modal:
             return []
         }
     }
@@ -678,7 +804,7 @@ public enum PanelFocusMachine {
             search.selectedCardID = next
             state = .searching(search)
             return scrollEffectsForReconcile(next: next, previous: previous, resetToFirst: resetToFirst)
-        case .hidden, .previewing:
+        case .hidden, .previewing, .modal:
             return []
         }
     }

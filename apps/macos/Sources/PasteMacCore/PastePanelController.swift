@@ -195,7 +195,7 @@ public final class PastePanelController {
     private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
         target.interceptKey = { [weak self] event in
             guard let self else { return false }
-            return self.handleQuickPasteKey(event) || self.handlePlainTextSearchReturn(event)
+            return self.handleShortcut(event) || self.handlePlainTextSearchReturn(event)
         }
         target.onCommandKey = { [weak self] event in
             self?.handleCommandKey(event) ?? false
@@ -405,7 +405,7 @@ public final class PastePanelController {
                     self.viewModel.dispatch(.closePreview)
                     return
                 }
-                if event.window?.level == .normal { self.hide() }
+                if event.window?.level == .normal { self.dismissForOutsideClick() }
             }
             return event
         }
@@ -424,7 +424,12 @@ public final class PastePanelController {
               let window = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
               let level = window[kCGWindowLayer as String] as? Int,
               level <= NSWindow.Level.modalPanel.rawValue else { return }
-        hide()
+        dismissForOutsideClick()
+    }
+
+    private func dismissForOutsideClick() {
+        if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
+        else { hide() }
     }
 
     private func removeOutsideClickMonitor() {
@@ -435,6 +440,34 @@ public final class PastePanelController {
         localClickMonitor = nil
         globalFlagsMonitor = nil
         localFlagsMonitor = nil
+    }
+
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        handleDeckShortcut(event) || handleModalKey(event) || handleQuickPasteKey(event)
+    }
+
+    private func handleDeckShortcut(_ event: NSEvent) -> Bool {
+        guard viewModel.focusState.acceptsDeckSwitch else { return false }
+        let flags = event.modifierFlags.shortcutFlags
+        switch (Int(event.keyCode), flags) {
+        case (kVK_ANSI_LeftBracket, .command): viewModel.stepDeck(-1, wraps: false)
+        case (kVK_ANSI_RightBracket, .command): viewModel.stepDeck(1, wraps: false)
+        case (kVK_Tab, .control): viewModel.stepDeck(1, wraps: true)
+        case (kVK_Tab, [.control, .shift]): viewModel.stepDeck(-1, wraps: true)
+        default: return false
+        }
+        return true
+    }
+
+    private func handleModalKey(_ event: NSEvent) -> Bool {
+        guard case .modal = viewModel.focusState else { return false }
+        if event.keyCode == UInt16(kVK_Escape) {
+            guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+            viewModel.dispatch(.closeModal)
+            return true
+        }
+        return event.modifierFlags.shortcutFlags == .command &&
+            (event.keyCode == UInt16(kVK_ANSI_F) || Self.quickPasteSlot(for: event.keyCode) != nil)
     }
 
     private func handleQuickPasteKey(_ event: NSEvent) -> Bool {
@@ -465,7 +498,7 @@ public final class PastePanelController {
     }
 
     private func handleCommandKey(_ event: NSEvent) -> Bool {
-        if handleQuickPasteKey(event) { return true }
+        if handleShortcut(event) { return true }
         guard event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
         if case .browsing = viewModel.focusState {
             viewModel.dispatch(.activateSearch(initialText: nil))
@@ -475,7 +508,7 @@ public final class PastePanelController {
     }
 
     private func handlePanelKeyDown(_ event: NSEvent) -> Bool {
-        if handleQuickPasteKey(event) { return true }
+        if handleShortcut(event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch viewModel.focusState {
         case .previewing:
@@ -492,7 +525,7 @@ public final class PastePanelController {
                 return true
             }
             return false
-        case .hidden:
+        case .hidden, .modal:
             return false
         }
     }

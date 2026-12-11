@@ -2,6 +2,17 @@ import Foundation
 import PasteCoreBridge
 
 public protocol PanelDataSource: Sendable {
+    func listPinboards() async throws -> [Pinboard]
+    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard
+    func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard
+    func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult
+    func deletePinboard(id: String) async throws
+    func reorderPinboards(ids: [String]) async throws
+    func pinItem(pinboardId: String, itemId: String) async throws -> Bool
+    func unpinItem(pinboardId: String, itemId: String) async throws
+    func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws
+    func renameItem(id: String, title: String?) async throws -> CardSummary
+    func deleteItemPermanently(id: String) async throws
     func queryCards(filter: QueryFilter) async throws -> CardPage
     func listSourceApps() async throws -> [SourceAppSummary]
     func deleteItem(id: String) async throws
@@ -20,6 +31,51 @@ public struct PasteEngineBackend: PanelDataSource {
     public init(engine: PasteEngine, dataDirectory: URL) {
         self.engine = engine
         blobsDirectory = dataDirectory.appendingPathComponent("blobs", isDirectory: true)
+    }
+
+    @concurrent public func listPinboards() async throws -> [Pinboard] {
+        try engine.listPinboards()
+    }
+
+    @concurrent public func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard {
+        if let pinCardID { return try engine.createPinboardWithItem(name: name, color: color, itemId: pinCardID) }
+        return try engine.createPinboard(name: name, color: color)
+    }
+
+    @concurrent public func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard {
+        try engine.updatePinboard(id: id, name: name, color: color)
+    }
+
+    @concurrent public func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult {
+        try engine.deletePinboardIfEmpty(id: id)
+    }
+
+    @concurrent public func deletePinboard(id: String) async throws {
+        try engine.deletePinboard(id: id)
+    }
+
+    @concurrent public func reorderPinboards(ids: [String]) async throws {
+        try engine.reorderPinboards(ids: ids)
+    }
+
+    @concurrent public func pinItem(pinboardId: String, itemId: String) async throws -> Bool {
+        try engine.pinItem(pinboardId: pinboardId, itemId: itemId)
+    }
+
+    @concurrent public func unpinItem(pinboardId: String, itemId: String) async throws {
+        try engine.unpinItem(pinboardId: pinboardId, itemId: itemId)
+    }
+
+    @concurrent public func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws {
+        try engine.movePinboardItem(pinboardId: pinboardId, itemId: itemId, toIndex: toIndex)
+    }
+
+    @concurrent public func renameItem(id: String, title: String?) async throws -> CardSummary {
+        try engine.renameItem(id: id, title: title)
+    }
+
+    @concurrent public func deleteItemPermanently(id: String) async throws {
+        try engine.deleteItemPermanently(id: id)
     }
 
     @concurrent

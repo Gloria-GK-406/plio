@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct GlassCardView: View {
     static let selectedLift: CGFloat = 4
     let card: CardSummary
+    let model: PanelViewModel
     let shortcutNumber: Int?
     let showShortcutNumber: Bool
     let isPlainTextMode: Bool
@@ -147,10 +148,20 @@ struct GlassCardView: View {
         let palette = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(card.kind.localizedLabel)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(card.customTitle ?? card.kind.localizedLabel)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if model.showsPinboardDots {
+                        ForEach(card.pinboardIds.prefix(4), id: \.self) { id in
+                            if let board = model.pinboards.first(where: { $0.id == id }) {
+                                Circle().fill(board.color.tint).frame(width: 6, height: 6)
+                                    .help(board.name)
+                            }
+                        }
+                    }
+                }
                 Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(.white.opacity(0.86))
@@ -445,6 +456,23 @@ struct GlassCardView: View {
             )
     }
 
+    private func pinMenuItem() -> NSMenuItem {
+        let pinMenu = NSMenu()
+        for board in model.pinboards {
+            let pinned = card.pinboardIds.contains(board.id)
+            let action = CardMenuItem(board.name) { model.setPinned(!pinned, boardID: board.id, cardID: card.id) }
+            action.state = pinned ? .on : .off
+            pinMenu.addItem(action)
+        }
+        if !model.pinboards.isEmpty { pinMenu.addItem(.separator()) }
+        pinMenu.addItem(CardMenuItem("新建分组并固定…") {
+            model.dispatch(.openModal(.createPinboard(pinCardID: card.id)))
+        })
+        let pin = NSMenuItem(title: "固定到", action: nil, keyEquivalent: "")
+        pin.submenu = pinMenu
+        return pin
+    }
+
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(CardMenuItem("粘贴") { onPaste(false) })
@@ -455,7 +483,18 @@ struct GlassCardView: View {
         if card.kind == .link { menu.addItem(CardMenuItem("在浏览器中打开", action: onOpenLink)) }
         if card.kind == .files { menu.addItem(CardMenuItem("在 Finder 中显示", action: onRevealInFinder)) }
         menu.addItem(.separator())
-        menu.addItem(CardMenuItem("删除", action: onDelete))
+        menu.addItem(pinMenuItem())
+        menu.addItem(CardMenuItem("重命名…") {
+            model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))
+        })
+        switch model.currentQueryFilter.scope {
+        case .history: menu.addItem(CardMenuItem("从历史移除", action: onDelete))
+        case .pinboard: menu.addItem(CardMenuItem("从分组移出", action: onDelete))
+        case .all: break
+        }
+        if model.currentQueryFilter.scope != .history {
+            menu.addItem(CardMenuItem("彻底删除") { model.dispatch(.deletePermanently(id: card.id)) })
+        }
         return menu
     }
 

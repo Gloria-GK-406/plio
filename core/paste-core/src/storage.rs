@@ -26,35 +26,60 @@ fn initialize_schema(db: &mut Connection) -> Result<()> {
 }
 
 fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    const SCHEMA: &str = include_str!("schema.sql");
     match version {
-        0 => Ok(tx.execute_batch(include_str!("schema.sql"))?),
-        1 => {
-            migrate_v1(tx)?;
-            migrate_v2(tx)
+        0 => tx.execute_batch(SCHEMA)?,
+        1 => migrate_v1(tx)?,
+        2 | 3 => migrate_existing_items(tx, version)?,
+        4 => (),
+        _ => {
+            return Err(PasteError::Storage(format!(
+                "unsupported schema version {version}"
+            )));
         }
-        2 => migrate_v2(tx),
-        3 => Ok(()),
-        _ => Err(PasteError::Storage(format!(
-            "unsupported schema version {version}"
-        ))),
     }
+    Ok(())
+}
+
+fn migrate_existing_items(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    drop_legacy_fts(tx)?;
+    tx.execute_batch(
+        "ALTER TABLE items ADD COLUMN history_removed_at INTEGER;
+        ALTER TABLE items ADD COLUMN custom_title TEXT;
+        UPDATE items SET history_removed_at=deleted_at WHERE deleted_at IS NOT NULL;",
+    )?;
+    if version == 2 {
+        migrate_v2(tx)?;
+    }
+    Ok(tx.execute_batch(include_str!("schema.sql"))?)
+}
+
+fn drop_legacy_fts(tx: &Transaction<'_>) -> Result<()> {
+    Ok(tx.execute_batch(
+        "DROP TRIGGER items_insert; DROP TRIGGER items_update;
+        DROP TRIGGER items_delete; DROP TABLE items_fts;",
+    )?)
 }
 
 fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
+    drop_legacy_fts(tx)?;
     tx.execute_batch(
-        "DROP TRIGGER items_insert; DROP TRIGGER items_update;
-                DROP TRIGGER items_delete; DROP TABLE items_fts;
-                DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
+        "DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
                 ALTER TABLE items RENAME TO items_v1;",
     )?;
     tx.execute_batch(include_str!("schema.sql"))?;
-    // Preserve all v1 columns, including tombstones. The insert trigger rebuilds live FTS rows.
+    copy_v1_items(tx)?;
+    migrate_v2(tx)
+}
+
+fn copy_v1_items(tx: &Transaction<'_>) -> Result<()> {
+    // Preserve all v1 columns, including tombstones.
     tx.execute_batch("INSERT INTO items (seq, id, kind, fingerprint, preview_text, search_text,
                 meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash,
-                source_app_id, source_app_name, byte_size, created_at, updated_at, deleted_at, origin_device_id)
+                source_app_id, source_app_name, byte_size, created_at, updated_at, deleted_at, history_removed_at, origin_device_id)
                 SELECT rowid, id, kind, fingerprint, preview_text, search_text, meta_json, inline_text,
                 payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name,
-                byte_size, created_at, updated_at, deleted_at, origin_device_id FROM items_v1;
+                byte_size, created_at, updated_at, deleted_at, deleted_at, origin_device_id FROM items_v1;
                 DROP TABLE items_v1;")?;
     Ok(())
 }
@@ -76,7 +101,6 @@ fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
             update.execute(params![cleaned, seq])?;
         }
     }
-    tx.execute_batch("PRAGMA user_version=3;")?;
     Ok(())
 }
 
@@ -140,7 +164,7 @@ pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
         coalesce(json_extract(settings, '$.clear_generation'), 0) + 1) WHERE id=1",
         [],
     )?;
-    Ok(tx.execute("DELETE FROM items", [])?)
+    collect_items(tx, None, now()?)
 }
 
 struct Previous {
@@ -192,16 +216,6 @@ fn searchable(mut body: String, title: Option<&str>) -> String {
 }
 
 impl Previous {
-    fn ready(&self, blobs: &Blobs) -> Result<bool> {
-        if !self.image {
-            return Ok(true);
-        }
-        match &self.thumb {
-            Some(hash) => Ok(blobs.path(hash)?.try_exists()?),
-            None => Ok(false),
-        }
-    }
-
     fn bump(
         &self,
         tx: &Transaction<'_>,
@@ -216,7 +230,8 @@ impl Previous {
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
             "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
-            search_text=?, deleted_at=NULL WHERE id=?",
+            search_text=?, custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
+            history_removed_at=NULL, deleted_at=NULL WHERE id=?",
             params![stamp, s.source_app_id, s.source_app_name, search, self.id],
         )?;
         Ok(self.result(query::by_id(tx, blobs, &self.id)?))
@@ -231,24 +246,46 @@ impl Previous {
     }
 }
 
+pub(crate) enum CaptureData<'a> {
+    ExistingThumbnail(String),
+    Prepared(Prepared<'a>),
+}
+
+pub(crate) fn thumbnail_hash(db: &Connection, hash: &blake3::Hash) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT thumb_blob_hash FROM items WHERE fingerprint=? AND kind='image'",
+            [hash.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 pub(crate) fn save(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     device: &str,
     s: &RawClipboardSnapshot,
     hash: &blake3::Hash,
-    prepared: Option<Prepared<'_>>,
+    data: CaptureData<'_>,
     now: i64,
 ) -> Result<Option<IngestResult>> {
     let old = previous(tx, hash)?;
-    if let Some(old) = &old
-        && old.ready(blobs)?
-    {
-        return old.bump(tx, blobs, s, prepared, now).map(Some);
-    }
-    let Some(item) = prepared else {
-        return Ok(None);
+    let item = match data {
+        CaptureData::ExistingThumbnail(hash) => {
+            let Some(prior) = old.filter(|prior| prior.thumb.as_ref() == Some(&hash)) else {
+                return Ok(None);
+            };
+            return prior.bump(tx, blobs, s, None, now).map(Some);
+        }
+        CaptureData::Prepared(item) => item,
     };
+    if let Some(prior) = &old
+        && !prior.image
+    {
+        return prior.bump(tx, blobs, s, Some(item), now).map(Some);
+    }
     let id = old
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
@@ -281,7 +318,9 @@ impl Prepared<'_> {
     ) ON CONFLICT(fingerprint) DO UPDATE SET
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
         source_app_name = excluded.source_app_name, search_text = excluded.search_text,
-        thumb_blob_hash = excluded.thumb_blob_hash, deleted_at = NULL";
+        thumb_blob_hash = excluded.thumb_blob_hash,
+        custom_title = CASE WHEN items.deleted_at IS NULL THEN items.custom_title END,
+        history_removed_at = NULL, deleted_at = NULL";
         tx.execute(
             sql,
             named_params! {
@@ -336,10 +375,25 @@ pub(crate) fn update_link(
 
 pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<usize> {
     let cutoff = settings(tx)?.retention_policy.millis().map(|ttl| now - ttl);
-    Ok(tx.execute(
-        "DELETE FROM items WHERE deleted_at IS NOT NULL OR updated_at<=?",
+    match cutoff {
+        Some(cutoff) => collect_items(tx, Some(cutoff), now),
+        None => Ok(tx.execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])?),
+    }
+}
+
+fn collect_items(tx: &Transaction<'_>, cutoff: Option<i64>, now: i64) -> Result<usize> {
+    let removed = tx.execute(
+        "DELETE FROM items WHERE deleted_at IS NOT NULL OR
+        ((?1 IS NULL OR updated_at<=?1) AND NOT EXISTS
+         (SELECT 1 FROM pinboard_items WHERE item_id=items.id))",
         [cutoff],
-    )?)
+    )?;
+    let hidden = tx.execute(
+        "UPDATE items SET history_removed_at=?2 WHERE
+        history_removed_at IS NULL AND (?1 IS NULL OR updated_at<=?1)",
+        params![cutoff, now],
+    )?;
+    Ok(removed + hidden)
 }
 
 pub(crate) fn with_durable_deletes(
@@ -362,7 +416,7 @@ pub(crate) fn with_durable_deletes(
 
 pub(crate) fn item_count(db: &Connection) -> Result<u64> {
     let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL",
+        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL AND history_removed_at IS NULL",
         [],
         |row| row.get(0),
     )?;

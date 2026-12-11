@@ -46,3 +46,23 @@ import Testing
     #expect(pasted.createdAt == older.createdAt)
     #expect(pasted.updatedAt > older.updatedAt)
 }
+
+@Test func pastingPinnedOnlyCardPreservesHistoryRemovalAndBoardOrder() throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let engine = store.engine
+    let board = try engine.createPinboard(name: "参考", color: .orange)
+    for text in ["first", "second"] {
+        guard case let .inserted(card) = try engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: text)) else {
+            Issue.record("缺少测试记录"); return
+        }
+        _ = try engine.pinItem(pinboardId: board.id, itemId: card.id)
+    }
+    try engine.clearHistory()
+    let filter = QueryFilter(scope: .pinboard(id: board.id))
+    let cards = try engine.queryCards(filter: filter).items
+    let last = try #require(cards.last)
+    try engine.recordItemPasted(id: last.id)
+    #expect(try engine.queryCards(filter: filter).items.map(\.previewText) == ["second", "first"])
+    #expect(try engine.queryCards(filter: .init()).items.isEmpty)
+}
