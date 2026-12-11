@@ -82,3 +82,19 @@ final class EventRecorder: EngineEventListener {
     #expect(try engine.queryCards(filter: .init()).items.isEmpty)
     #expect(listener.resets.withLock { $0 } >= 2)
 }
+
+@Test func customRetentionRoundTripsThroughBridge() throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+
+    let settings = try store.engine.updateSettings(patch: .init(retentionPolicy: .customDays(days: 2)))
+    #expect(settings.retentionPolicy == .customDays(days: 2))
+    #expect(try store.engine.getSettings().retentionPolicy == .customDays(days: 2))
+
+    let reopened = try PasteEngine.open(dataDir: store.dir.path, deviceId: "second", eventListener: nil)
+    #expect(try reopened.getSettings().retentionPolicy == .customDays(days: 2))
+    let year = try reopened.updateSettings(patch: .init(retentionPolicy: .customDays(days: 365)))
+    #expect(year.retentionPolicy == .days365)
+    let forever = try reopened.updateSettings(patch: .init(retentionPolicy: .forever))
+    #expect(forever.retentionPolicy == .forever)
+}

@@ -282,12 +282,9 @@ struct SettingsView: View {
             }
 
             SettingsGroupCard(title: "历史记录") {
-                SettingsRow(title: "保留时长") {
-                    RetentionSlider(policy: binding(\.retentionPolicy) {
-                        try model.save(.init(retentionPolicy: $0))
-                    })
-                    .frame(width: 244)
-                }
+                RetentionSlider(policy: binding(\.retentionPolicy) {
+                    try model.save(.init(retentionPolicy: $0))
+                })
 
                 SettingsRowDivider()
 
@@ -966,52 +963,163 @@ private struct IgnoredAppRow: View {
     }
 }
 
+enum RetentionSliderScale {
+    struct Stop {
+        let days: UInt16
+        let position: Double
+        let label: String
+    }
+
+    static let forever: UInt16 = 366
+    private static let sections: [(mark: String, unit: String, daysPerStep: UInt16, steps: Int)] = [
+        ("天", "天", 1, 6),
+        ("周", "周", 7, 4),
+        ("月", "个月", 30, 11),
+        ("年", "年", 365, 1),
+        ("永久", "", forever, 1)
+    ]
+    static let marks = sections.map { $0.mark }
+    static let end = Double(marks.count - 1)
+    static let stops = sections.enumerated().flatMap { index, section in
+        (1...section.steps).map { count in
+            Stop(
+                days: UInt16(count) * section.daysPerStep,
+                position: Double(index) + Double(count - 1) / Double(section.steps),
+                label: section.unit.isEmpty ? section.mark : "\(count) \(section.unit)"
+            )
+        }
+    }
+
+    static func stop(for days: UInt16) -> Stop {
+        stops.last { $0.days <= days } ?? stops[0]
+    }
+
+    static func stop(at position: Double) -> Stop {
+        stops.min { abs($0.position - position) < abs($1.position - position) } ?? stops[0]
+    }
+}
+
 private struct RetentionSlider: View {
     @Binding var policy: RetentionPolicy
-    @State private var draft: Int?
+    @State private var draftStop: RetentionSliderScale.Stop?
+    @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let stops: [(policy: RetentionPolicy, label: String)] = [
-        (.hours24, "天"), (.days7, "周"), (.days30, "月"), (.days365, "年"), (.forever, "永久")
-    ]
+    private var savedDays: UInt16 {
+        switch policy {
+        case .hours24: 1
+        case .days7: 7
+        case .days30: 30
+        case .days365: 365
+        case .customDays(let days): days
+        case .forever: RetentionSliderScale.forever
+        }
+    }
 
-    private var index: Int {
-        draft ?? Self.stops.firstIndex(where: { $0.policy == policy })!
+    private var savedStop: RetentionSliderScale.Stop {
+        RetentionSliderScale.stop(for: savedDays)
+    }
+
+    private var position: Binding<Double> {
+        Binding(
+            get: { (draftStop ?? savedStop).position },
+            set: { value in
+                let stop = RetentionSliderScale.stop(at: value)
+                if draftStop != nil {
+                    draftStop = stop
+                } else {
+                    save(stop.days)
+                }
+            }
+        )
     }
 
     var body: some View {
-        VStack(spacing: 3) {
-            Slider(value: Binding(
-                get: { Double(index) },
-                set: { value in
-                    let next = Int(value.rounded())
-                    if draft != nil { draft = next }
-                    else { policy = Self.stops[next].policy }
-                }
-            ), in: 0...Double(Self.stops.count - 1), step: 1) { editing in
-                if editing {
-                    draft = index
-                } else if let selected = draft {
-                    draft = nil
-                    let next = Self.stops[selected].policy
-                    if policy != next { policy = next }
-                }
+        let stop = draftStop ?? savedStop
+        let isEditing = draftStop != nil
+        let labelAnimation: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.12)
+
+        VStack(spacing: 5) {
+            HStack {
+                Text("保留时长")
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                Text(savedStop.label)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .opacity(isEditing ? 0 : 1)
+                    .animation(labelAnimation, value: isEditing)
+            }
+            .accessibilityHidden(true)
+
+            Slider(value: position, in: 0...RetentionSliderScale.end, onEditingChanged: edit)
+            .focusable()
+            .focused($focused)
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
+                adjust(forward: press.key == .rightArrow || press.key == .upArrow)
+                return .handled
             }
             .accessibilityLabel("保留时长")
-            .accessibilityValue(Self.stops[index].label)
+            .accessibilityValue(stop.label)
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: adjust(forward: true)
+                case .decrement: adjust(forward: false)
+                @unknown default: break
+                }
+            }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .glassEffect(.regular, in: .capsule)
 
             HStack(spacing: 0) {
-                ForEach(Self.stops.indices, id: \.self) { i in
+                ForEach(RetentionSliderScale.marks.indices, id: \.self) { i in
                     if i > 0 { Spacer(minLength: 0) }
-                    Text(Self.stops[i].label)
-                        .font(.caption)
-                        .foregroundStyle(i == index ? .primary : .secondary)
-                        .frame(width: 26)
+                    VStack(spacing: 3) {
+                        Circle()
+                            .fill(.tertiary)
+                            .frame(width: 3, height: 3)
+                        Text(RetentionSliderScale.marks[i])
+                            .foregroundStyle(stop.position == Double(i) ? .primary : .secondary)
+                            .opacity(isEditing ? 0 : 1)
+                    }
+                    .frame(width: 26)
                 }
             }
+            .overlay(alignment: .bottom) {
+                Text(stop.label)
+                    .fontWeight(.medium)
+                    .monospacedDigit()
+                    .opacity(isEditing ? 1 : 0)
+            }
+            .font(.caption)
+            .padding(.horizontal, 3)
+            .animation(labelAnimation, value: isEditing)
             .accessibilityHidden(true)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func edit(_ editing: Bool) {
+        if editing {
+            draftStop = savedStop
+        } else if let draftStop {
+            self.draftStop = nil
+            save(draftStop.days)
+            focused = true
+        }
+    }
+
+    private func adjust(forward: Bool) {
+        let stop = forward
+            ? RetentionSliderScale.stops.first { $0.days > savedDays }
+            : RetentionSliderScale.stops.last { $0.days < savedDays }
+        if let stop { save(stop.days) }
+    }
+
+    private func save(_ days: UInt16) {
+        guard days != savedDays else { return }
+        policy = days == RetentionSliderScale.forever ? .forever : .customDays(days: days)
     }
 }

@@ -724,6 +724,87 @@ fn retention_policies_use_last_copy_and_preserve_referenced_favicons() {
 }
 
 #[test]
+fn custom_retention_persists_and_expires_at_the_selected_day() {
+    for days in [2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || PasteEngine::open(dir.path(), "device", None).unwrap();
+        let engine = open();
+        for text in ["recent", "expired"] {
+            engine.ingest(snapshot(text, "Notes")).unwrap();
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+        let cutoff = now - i64::from(days) * 86_400_000;
+        db.execute(
+            "UPDATE items SET updated_at = ?1 + CASE inline_text WHEN 'recent' THEN 60000 ELSE 0 END",
+            [cutoff],
+        )
+        .unwrap();
+
+        let policy = RetentionPolicy::CustomDays { days };
+        assert_eq!(
+            engine.get_settings().unwrap().retention_policy,
+            RetentionPolicy::Days30
+        );
+        engine
+            .update_settings(SettingsPatch {
+                retention_policy: Some(policy),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(engine);
+
+        let reopened = open();
+        assert_eq!(reopened.get_settings().unwrap().retention_policy, policy);
+        reopened.run_maintenance_gc().unwrap();
+        let cards = reopened.query_cards(QueryFilter::default()).unwrap().items;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].preview_text, "recent");
+    }
+}
+
+#[test]
+fn custom_retention_validates_days_and_preserves_legacy_settings_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    for (days, expected, stored) in [
+        (1, RetentionPolicy::Hours24, "Hours24"),
+        (7, RetentionPolicy::Days7, "Days7"),
+        (30, RetentionPolicy::Days30, "Days30"),
+        (365, RetentionPolicy::Days365, "Days365"),
+    ] {
+        let result = engine.update_settings(SettingsPatch {
+            retention_policy: Some(RetentionPolicy::CustomDays { days }),
+            ..Default::default()
+        });
+        assert_eq!(result.unwrap().retention_policy, expected);
+        let value: String = db
+            .query_row(
+                "SELECT json_extract(settings, '$.retention_policy') FROM config",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, stored);
+        assert_eq!(engine.get_settings().unwrap().retention_policy, expected);
+    }
+    let before = engine.get_settings().unwrap();
+    for days in [0, 366] {
+        let result = engine.update_settings(SettingsPatch {
+            retention_policy: Some(RetentionPolicy::CustomDays { days }),
+            sound_enabled: Some(true),
+            ..Default::default()
+        });
+        assert!(matches!(result, Err(PasteError::InvalidInput(_))));
+        assert_eq!(engine.get_settings().unwrap(), before);
+    }
+}
+
+#[test]
 fn pasting_refreshes_retention_for_live_items() {
     let dir = tempfile::tempdir().unwrap();
     let engine = PasteEngine::open(dir.path(), "device", None).unwrap();

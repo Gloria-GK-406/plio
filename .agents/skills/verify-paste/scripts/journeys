@@ -411,7 +411,7 @@ paste_preferences() {
     "$helper" press "$paste_pid" AXRadioButton '复制到剪贴板'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
     "$helper" increment "$paste_pid" AXSlider '保留时长'
-    expect_sql "SELECT json_extract(settings,'$.retention_policy') FROM config" Days365
+    expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
     click_element "$paste_pid" AXButton '快捷键'
     snapshot_ax shortcut-settings '纯文本模式'
     grep -Fq 'Shift' "$evidence/shortcut-settings.ax.txt"
@@ -433,6 +433,7 @@ NORECEIPT
     menu_item '打开设置…'
     click_element "$paste_pid" AXButton '通用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
+    expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
     "$helper" press "$paste_pid" AXRadioButton '粘贴到当前应用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" paste_to_active_app
     "$helper" close-window "$paste_pid" 'Paste 设置'

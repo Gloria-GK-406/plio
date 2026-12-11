@@ -223,7 +223,11 @@ impl PasteEngine {
     pub fn get_settings(&self) -> Result<Settings> {
         storage::settings(&*self.db()?)
     }
-    pub fn update_settings(&self, patch: SettingsPatch) -> Result<Settings> {
+    pub fn update_settings(&self, mut patch: SettingsPatch) -> Result<Settings> {
+        patch.retention_policy = patch
+            .retention_policy
+            .map(RetentionPolicy::for_storage)
+            .transpose()?;
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let disable = patch.link_previews == Some(false);
