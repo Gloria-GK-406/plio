@@ -38,34 +38,46 @@ board_manage() {
     local order="SELECT group_concat(name) FROM (SELECT name FROM pinboards ORDER BY position)" xy x y
     show_for_target board-manage
     board_click 新建分组
-    snapshot_ax board-create 'AXButton | 保存'
-    for color in 红色 橙色 黄色 绿色 青色 蓝色 紫色 粉色; do
-        grep -Fq "AXButton | $color" "$evidence/board-create.ax.txt"
-    done
-    xy=$("$helper" point "$paste_pid" AXButton 取消)
-    read -r x y <<< "$xy"
-    "$helper" click "$x" "$(awk -v y="$y" 'BEGIN {print y + 19}')"
-    snapshot_ax board-padding 'AXButton | 保存'
-    board_click 红色
+    snapshot_ax board-create '未命名'
+    grep -Eq 'AXTextField .*未命名' "$evidence/board-create.ax.txt"
+    if grep -Eq 'AXButton [|] (保存|取消|红色)' "$evidence/board-create.ax.txt"; then return 1; fi
+    board_keys 53
+    expect_sql 'SELECT count(*) FROM pinboards' 0
+    board_click 新建分组
     board_keys 0 11 36
-    expect_sql 'SELECT name||color FROM pinboards' abred
-    snapshot_ax board-active 'AXButton | 搜索ab'
-    context_action AXButton ab 编辑…
+    expect_sql 'SELECT name FROM pinboards' ab
+    expect_sql "SELECT color IN ('red','orange','yellow','green','teal','blue','purple','pink','gray') FROM pinboards" 1
+    snapshot_ax board-active 'AXButton | 搜索全部记录，当前为ab'
+    click_element "$paste_pid" AXButton ab right
+    snapshot_ax board-palette 'AXMenuItem | 重命名'
+    for color in 红色 橙色 黄色 绿色 青色 蓝色 紫色 粉色 灰色; do
+        grep -Fq "$color" "$evidence/board-palette.ax.txt"
+    done
+    click_element "$paste_pid" AXMenuItem 灰色
+    expect_sql 'SELECT color FROM pinboards' gray
+    click_element "$paste_pid" AXButton ab right
+    snapshot_ax board-palette-gray 'AXMenuItem | 蓝色'
+    click_element "$paste_pid" AXMenuItem 蓝色
+    expect_sql 'SELECT color FROM pinboards' blue
+    context_action AXButton ab 重命名
+    snapshot_ax board-edit 'AXButton | 保存'
+    if grep -Fq 'AXButton | 蓝色' "$evidence/board-edit.ax.txt"; then return 1; fi
     "$helper" key 0 cmd
-    board_keys 8 2
-    board_click 蓝色
-    board_keys 36
+    board_keys 8 2 36
     expect_sql 'SELECT name||color FROM pinboards' cdblue
     board_click 新建分组
-    board_keys 14 3 36
+    board_keys 14 3
+    xy=$("$helper" point "$paste_pid" AXButton 新建分组)
+    read -r x y <<< "$xy"
+    "$helper" click "$(awk -v x="$x" 'BEGIN {print x + 48}')" "$y"
     expect_sql "$order" cd,ef
     board_drag AXButton ef AXButton cd
     expect_sql "$order" ef,cd
-    snapshot_ax board-reordered 'AXButton | 搜索ef'
+    snapshot_ax board-reordered 'AXButton | 搜索全部记录，当前为ef'
     [[ $(awk -F ' [|] ' '/AXButton [|] (剪贴板历史|cd|ef) [|]/{printf "%s",$2}' "$evidence/board-reordered.ax.txt") == "剪贴板历史efcd" ]] || return 1
     context_action AXButton ef 删除分组
     expect_sql "$order" cd
-    snapshot_ax board-neighbor 'AXButton | 搜索cd'
+    snapshot_ax board-neighbor 'AXButton | 搜索全部记录，当前为cd'
     board_click 剪贴板历史
     context_action AXStaticText 'paste verify alpha' cd
     expect_sql 'SELECT count(*) FROM pinboard_items' 1
@@ -128,10 +140,10 @@ board_drag_and_paste() {
     local one='paste verify alpha' two='paste verify beta'
     show_for_target board-drag
     context_action AXStaticText "$one" 新建分组并固定…
-    snapshot_ax board-create-pinned 'AXButton | 保存'
+    snapshot_ax board-create-pinned '未命名'
     board_keys 35 15 36
     board_members pr "$one"
-    snapshot_ax board-pinned 'AXButton | 搜索pr'
+    snapshot_ax board-pinned 'AXButton | 搜索全部记录，当前为pr'
     board_click 剪贴板历史
     board_drag AXStaticText "$two" AXButton pr
     board_members pr "$two,$one"
@@ -157,33 +169,35 @@ board_navigation() {
     board_members wk 'paste verify alpha'
     first=$(sql 'SELECT name FROM pinboards ORDER BY position LIMIT 1')
     "$helper" key 48 ctrl
-    snapshot_ax board-wrap 'AXButton | 搜索剪贴板历史'
+    snapshot_ax board-wrap 'AXButton | 搜索全部记录，当前为剪贴板历史'
     "$helper" key 30 cmd
-    snapshot_ax board-next "AXButton | 搜索$first"
+    snapshot_ax board-next "AXButton | 搜索全部记录，当前为$first"
     "$helper" key 33 cmd
-    snapshot_ax board-previous 'AXButton | 搜索剪贴板历史'
+    snapshot_ax board-previous 'AXButton | 搜索全部记录，当前为剪贴板历史'
     "$helper" key 48 ctrl shift
-    snapshot_ax board-last 'AXButton | 搜索wk'
+    snapshot_ax board-last 'AXButton | 搜索全部记录，当前为wk'
     sleep 0.3
     board_keys 11 14 17 0
-    snapshot_ax board-empty '在「wk」中未找到匹配记录'
-    board_click 在全部记录中搜索
+    # Direct typing from a group also starts with the global, deduplicated set.
     snapshot_ax board-all 'paste verify beta'
-    grep -Fq 'AXMenuButton | 全部记录' "$evidence/board-all.ax.txt"
-    click_element "$paste_pid" AXMenuButton 全部记录
-    "$helper" press "$paste_pid" AXMenuItem wk
+    grep -Fq 'AXTextField | beta' "$evidence/board-all.ax.txt"
+    if grep -Eq 'AXMenuButton \| (wk|全部记录|剪贴板历史)' "$evidence/board-all.ax.txt"; then return 1; fi
+    board_click '筛选分组 wk'
     snapshot_ax board-restricted '在「wk」中未找到匹配记录'
-    board_keys 53
+    board_click '筛选分组 wk'
+    snapshot_ax board-unrestricted 'paste verify beta'
+    grep -Fq 'AXTextField | beta' "$evidence/board-unrestricted.ax.txt"
+    board_click 返回剪贴板历史
+    snapshot_ax board-history 'AXButton | 搜索全部记录，当前为剪贴板历史'
     show_for_target board-reopened
-    snapshot_ax board-reopened 'AXButton | 搜索剪贴板历史'
+    snapshot_ax board-reopened 'AXButton | 搜索全部记录，当前为剪贴板历史'
     board_keys 13 40
     snapshot_ax board-suggestion 'AXButton | wk'
     board_keys 125 36
-    snapshot_ax board-filtered 'AXMenuButton | wk'
+    snapshot_ax board-filtered 'AXStaticText | wk'
     grep -Fq 'paste verify alpha' "$evidence/board-filtered.ax.txt"
     if grep -Fq 'paste verify beta' "$evidence/board-filtered.ax.txt"; then return 1; fi
-    click_element "$paste_pid" AXMenuButton wk
-    "$helper" press "$paste_pid" AXMenuItem 全部记录
+    board_click '筛选分组 wk'
     snapshot_ax board-dedup 'paste verify beta'
     [[ $(grep -Fc 'AXStaticText | paste verify alpha' "$evidence/board-dedup.ax.txt") == 1 ]] || return 1
 }
@@ -237,7 +251,7 @@ board_title() {
     "$helper" key 0 cmd
     board_keys 51 36
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$body' AND custom_title IS NULL" 1
-    snapshot_ax board-title-cleared '未找到匹配记录'
+    snapshot_ax board-title-cleared '没有找到匹配记录'
 }
 
 clear_pinboard_history() {
@@ -266,10 +280,10 @@ board_lifetime() {
     show_for_target board-lifetime
     board_click 新建分组
     board_keys 34 31 36
-    snapshot_ax board-io 'AXButton | 搜索io'
+    snapshot_ax board-io 'AXButton | 搜索全部记录，当前为io'
     board_click 新建分组
     board_keys 40 38 36
-    snapshot_ax board-kj 'AXButton | 搜索kj'
+    snapshot_ax board-kj 'AXButton | 搜索全部记录，当前为kj'
     board_click 剪贴板历史
     for text in "$body" "$extra"; do
         context_action AXStaticText "$text" io
@@ -312,4 +326,72 @@ board_lifetime() {
     expect_sql "SELECT count(*) FROM items WHERE kind='image' OR inline_text='$extra'" 0
     expect_sql "$memberships WHERE i.inline_text='$body'" 1
     [[ ! -e "$file" ]] || return 1
+}
+
+board_multiselect() {
+    local one='paste multi first' two='paste multi second' three='paste multi third'
+    local text
+    for text in "$one" "$two" "$three"; do
+        target B copy "$text"
+        expect_sql "SELECT count(*) FROM items WHERE inline_text='$text' AND history_removed_at IS NULL AND deleted_at IS NULL" 1
+    done
+    expect_sql "SELECT count(*) FROM items WHERE inline_text LIKE 'paste multi %' AND deleted_at IS NULL" 3
+    show_for_target batch
+    click_element "$paste_pid" AXStaticText "$one"
+    click_element "$paste_pid" AXStaticText "$three" cmd
+    context_action AXStaticText "$one" 合并预览…
+    snapshot_ax batch-preview 'AXButton | 复制'
+    grep -A1 -F "AXStaticText | $one" "$evidence/batch-preview.ax.txt" | grep -Fxq "$three"
+    if grep -Eq '已选(择)? *[0-9]+ *项' "$evidence/batch-preview.ax.txt"; then return 1; fi
+    board_keys 53
+    board_paste merged "$one"$'\n'"$three"
+    show_for_target batch-create
+    click_element "$paste_pid" AXStaticText "$three"
+    click_element "$paste_pid" AXStaticText "$one" shift
+    context_action AXStaticText "$two" 新建分组并固定…
+    snapshot_ax batch-new '未命名'
+    board_keys 46 32 36
+    board_members mu "$three,$two,$one"
+    snapshot_ax batch-active 'AXButton | 搜索全部记录，当前为mu'
+    "$helper" key 0 cmd
+    sleep 0.18
+    context_action AXStaticText "$three" 批量分组…
+    snapshot_ax batch-groups 'AXButton | 完成'
+    grep -Fq '分组 mu | 全部加入' "$evidence/batch-groups.ax.txt"
+    board_keys 53
+    "$helper" key 53
+    sleep 0.22
+    "$helper" visible "$paste_pid" yes
+    click_element "$paste_pid" AXStaticText "$one"
+    "$helper" key 123 shift
+    sleep 0.24
+    context_action AXStaticText "$two" 从分组移出
+    board_members mu "$three"
+    board_click 剪贴板历史
+    click_element "$paste_pid" AXStaticText "$one"
+    click_element "$paste_pid" AXStaticText "$three" cmd
+    board_drag AXStaticText "$one" AXButton mu
+    board_members mu "$one,$three"
+    board_click 新建分组
+    board_keys 45 16 36
+    snapshot_ax batch-new-destination 'AXButton | 搜索全部记录，当前为ny'
+    board_click 剪贴板历史
+    click_element "$paste_pid" AXStaticText "$one"
+    click_element "$paste_pid" AXStaticText "$two" cmd
+    click_element "$paste_pid" AXMenuButton 更多操作
+    snapshot_ax batch-more 'AXMenuItem | 批量分组…'
+    "$helper" press "$paste_pid" AXMenuItem 批量分组…
+    snapshot_ax batch-mixed '分组 mu | 部分加入'
+    grep -Fq '分组 ny | 未加入' "$evidence/batch-mixed.ax.txt"
+    board_click '分组 mu'
+    board_click '分组 ny'
+    snapshot_ax batch-all '分组 mu | 全部加入'
+    grep -Fq '分组 ny | 全部加入' "$evidence/batch-all.ax.txt"
+    board_click 完成
+    board_members mu "$two,$one,$three"
+    board_members ny "$one,$two"
+    "$helper" watch-key 8 cmd >"$evidence/multi-copy.log"
+    "$helper" visible "$paste_pid" no
+    grep -Fq 'com.paste.app.self-origin' "$evidence/multi-copy.log"
+    expect_sql "SELECT count(*) FROM items WHERE inline_text LIKE 'paste multi %' AND deleted_at IS NULL" 3
 }

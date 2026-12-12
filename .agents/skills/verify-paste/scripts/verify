@@ -315,7 +315,8 @@ if [[ "$mode" == paste && "${PASTE_VERIFY_PINBOARDS:-0}" == 1 ]]; then
     run_case E2E-15 board_navigation
     run_case E2E-16 board_title
     run_case E2E-17 board_lifetime
-    check_case_count 5
+    run_case E2E-19 board_multiselect
+    check_case_count 6
 elif [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
     PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
     run_case E2E-01-render render_cards

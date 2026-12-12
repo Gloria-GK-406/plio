@@ -142,8 +142,8 @@ no_results() {
     "$helper" key 36
     sleep 0.24
     snapshot_ax type-token
-    grep -Eq '^      AXStaticText \| (文本|Text)$' "$evidence/type-token.ax.txt"
-    grep -Fqx '      AXButton | 关闭' "$evidence/type-token.ax.txt"
+    grep -Eq '^[[:space:]]+AXStaticText \| (文本|Text)$' "$evidence/type-token.ax.txt"
+    grep -Eq '^[[:space:]]+AXButton \| 关闭$' "$evidence/type-token.ax.txt"
     for code in 35 0 1 17 14 17 0 15 5 14 17; do "$helper" key "$code"; done
     sleep 0.28
     snapshot_ax source-suggestion
@@ -158,18 +158,55 @@ no_results() {
     "$helper" key 6
     sleep 0.3
     snapshot_panel no-results
-    grep -Fq '在「剪贴板历史」中未找到匹配记录' "$evidence/no-results.ax.txt"
-    grep -Fq 'AXButton | 在全部记录中搜索' "$evidence/no-results.ax.txt"
+    grep -Fq '没有找到匹配记录' "$evidence/no-results.ax.txt"
+    grep -Fq 'AXButton | 清空筛选' "$evidence/no-results.ax.txt"
     # Backspace removes the query first, then the last token. The type token stays active.
     for _ in 1 2 3 4 5; do "$helper" key 51; done
     sleep 0.25
     snapshot_ax restored-results 'paste verify beta'
-    grep -Fqx '      AXButton | 关闭' "$evidence/restored-results.ax.txt"
+    grep -Eq '^[[:space:]]+AXButton \| 关闭$' "$evidence/restored-results.ax.txt"
     "$helper" key 53
     sleep 0.25
     snapshot_ax after-search-escape
-    grep -Fq 'AXButton | 搜索剪贴板历史' "$evidence/after-search-escape.ax.txt"
+    grep -Fq 'AXButton | 搜索全部记录，当前为剪贴板历史' "$evidence/after-search-escape.ax.txt"
     "$helper" visible "$paste_pid" yes
+    "$helper" key 53
+    sleep 0.25
+    "$helper" visible "$paste_pid" no
+    filter_picker
+}
+
+filter_picker() {
+    local code text button_y choice_y
+    show_for_target filter-check
+    for code in 11 14 17 0; do "$helper" key "$code"; done
+    snapshot_ax filter-global 'paste verify beta'
+    click_element "$paste_pid" AXButton 搜索筛选
+    snapshot_ax filter-open 'AXButton | 应用 PasteTarget'
+    # In screen coordinates the last application row must be above the search field.
+    read -r _ button_y < <("$helper" point "$paste_pid" AXButton 搜索筛选)
+    read -r _ choice_y < <("$helper" point "$paste_pid" AXButton '应用 PasteTarget')
+    awk -v button="$button_y" -v choice="$choice_y" 'BEGIN { exit !(choice < button) }'
+    if grep -Fq 'AXButton | 类型 文本' "$evidence/filter-open.ax.txt"; then
+        text=文本
+    else
+        grep -Fq 'AXButton | 类型 Text' "$evidence/filter-open.ax.txt"
+        text=Text
+    fi
+    click_element "$paste_pid" AXButton '应用 PasteTarget'
+    snapshot_ax filter-app '没有找到匹配记录'
+    click_element "$paste_pid" AXButton '应用 CopySource'
+    snapshot_ax filter-union 'paste verify beta'
+    "$helper" frontmost | grep -F "pid=$target_b"
+    click_element "$paste_pid" AXButton "类型 $text"
+    snapshot_ax filter-type "AXStaticText | $text"
+    "$helper" key 53
+    sleep 0.25
+    snapshot_ax filter-closed 'AXTextField | beta'
+    "$helper" frontmost | grep -F "pid=$target_b"
+    if grep -Fq 'AXButton | 应用 PasteTarget' "$evidence/filter-closed.ax.txt"; then return 1; fi
+    "$helper" key 53
+    snapshot_ax filter-exit 'AXButton | 搜索全部记录，当前为剪贴板历史'
     "$helper" key 53
     sleep 0.25
     "$helper" visible "$paste_pid" no

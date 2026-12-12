@@ -612,7 +612,9 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
             guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: right ? .right : .left) else {
                 throw VerificationFailure("无法构造指针事件")
             }
-            event.flags = [] // These pointer recipes perform an unmodified click or drag.
+            event.flags = []
+            if command == "click", args.dropFirst(3).first == "cmd" { event.flags.insert(.maskCommand) }
+            if command == "click", args.dropFirst(3).first == "shift" { event.flags.insert(.maskShift) }
             event.setIntegerValueField(.mouseEventClickState, value: clicks)
             event.post(tap: .cghidEventTap)
         }
