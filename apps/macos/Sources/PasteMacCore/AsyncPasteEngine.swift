@@ -49,6 +49,22 @@ public struct PasteEngineBackend: PanelDataSource {
         try await engine.readSettings()
     }
 
+    @concurrent
+    func indexImageTextBatch() async throws {
+        let deadline = ContinuousClock.now + .milliseconds(650)
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            guard let job = try engine.nextImageTextJob() else { return }
+            var text: String?
+            if let original = blobURL(for: job.blobHash) {
+                text = try? await ImageTextRecognition.text(in: original)
+            }
+            try Task.checkCancellation()
+            _ = try engine.finishImageText(job: job, text: text)
+            if ContinuousClock.now >= deadline { return }
+        }
+    }
+
     public func blobURL(for hash: String) -> URL? {
         guard hash.count == 64,
               hash.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
@@ -60,12 +76,20 @@ public struct PasteEngineBackend: PanelDataSource {
 }
 
 extension PasteEngine {
+    @concurrent func readMonitorState() async throws -> MonitorState {
+        try monitorState()
+    }
+
     @concurrent func readCapturePaused() async throws -> Bool {
         try isCapturePaused()
     }
 
     @concurrent func readSettings() async throws -> Settings {
         try getSettings()
+    }
+
+    @concurrent func updateImageTextSearch(_ enabled: Bool) async throws -> Settings {
+        try updateSettings(patch: .init(imageTextSearch: enabled))
     }
 
     @concurrent func readStorageStats() async throws -> StorageStats {

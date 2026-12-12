@@ -964,7 +964,7 @@ fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        6
     );
     assert!(e.get_settings().unwrap().sound_enabled);
     assert_eq!(
@@ -1114,35 +1114,26 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
 #[test]
 fn migrates_v2_search_text_to_exclude_source_app_name() {
     let dir = tempfile::tempdir().unwrap();
-    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
-    let text = inserted(e.ingest(snapshot("alpha payload", "T3 Code")).unwrap());
-    let link = inserted(
-        e.ingest(snapshot("https://example.org/guide", "T3 Code"))
-            .unwrap(),
-    );
-    e.update_link_metadata(&link.id, Some("Awesome Title".into()), None)
-        .unwrap();
-    drop(e);
-
-    // Simulate legacy v2 rows where normalized `source_app_name` was appended to `search_text`.
     let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute(
-        "UPDATE items SET search_text = 'alpha payload\nt3 code' WHERE id = ?",
-        [&text.id],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE items SET search_text = 'https://example.org/guide\nt3 code\nawesome title' WHERE id = ?",
-        [&link.id],
-    )
-    .unwrap();
-    db.execute_batch("PRAGMA user_version=2;").unwrap();
+    // v2 and v3 share the table layout. v2 appended the source name to search_text.
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch(r#"
+        PRAGMA user_version=2;
+        INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,
+            byte_size,created_at,updated_at,origin_device_id) VALUES
+        ('text','text',randomblob(32),'alpha payload','alpha payload'||char(10)||'t3 code',
+            '{"kind":"text","characters":13,"lines":1,"rich_format":null}','t3 code','T3 Code',13,1,1,'mac'),
+        ('link','link',randomblob(32),'https://example.org/guide',
+            'https://example.org/guide'||char(10)||'t3 code'||char(10)||'awesome title',
+            '{"kind":"link","domain":"example.org","path":"/guide","title":"Awesome Title","favicon_blob_hash":null}',
+            't3 code','T3 Code',25,2,2,'mac');
+    "#).unwrap();
     drop(db);
 
     let reopened = PasteEngine::open(dir.path(), "device", None).unwrap();
     assert!(search(&reopened, "t3 code").is_empty());
     assert_eq!(search(&reopened, "alpha").len(), 1);
-    assert_eq!(search(&reopened, "awesome title")[0].id, link.id);
+    assert_eq!(search(&reopened, "awesome title")[0].id, "link");
     let by_app = reopened
         .query_cards(QueryFilter {
             source_app_ids: vec!["t3 code".into()],

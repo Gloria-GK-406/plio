@@ -196,7 +196,7 @@ private final class Fixture {
     #expect(try coordinator.engine.queryCards(filter: .init()).items.map(\.previewText) == ["captured"])
     coordinator.setPaused(until: Int64(Date.now.timeIntervalSince1970 * 1000) + 250)
     let gcDeadline = ContinuousClock.now + .seconds(8)
-    while FileManager.default.fileExists(atPath: orphan.path), .now < gcDeadline {
+    while FileManager.default.fileExists(atPath: orphan.path) || pauses.last != false, .now < gcDeadline {
         try await Task.sleep(for: .milliseconds(100))
     }
     #expect(pauses == [false, true, false, true, false])

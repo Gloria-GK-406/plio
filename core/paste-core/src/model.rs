@@ -293,6 +293,13 @@ pub enum PlainTextModifier {
     Option,
 }
 
+/// A single database snapshot for the resident clipboard monitor.
+pub struct MonitorState {
+    pub settings: Settings,
+    pub paused: bool,
+    pub image_text_revision: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -300,6 +307,7 @@ pub struct Settings {
     pub max_item_bytes: u64,
     pub ignored_apps: Vec<String>,
     pub link_previews: bool,
+    pub image_text_search: bool,
     pub sound_enabled: bool,
     pub launch_at_login: bool,
     /// None selects the host platform's default shortcut.
@@ -320,6 +328,7 @@ impl Default for Settings {
             max_item_bytes: 50 * 1024 * 1024,
             ignored_apps: Vec::new(),
             link_previews: true,
+            image_text_search: false,
             sound_enabled: false,
             launch_at_login: false,
             shortcut: None,
@@ -341,6 +350,7 @@ pub struct SettingsPatch {
     pub max_item_bytes: Option<u64>,
     pub ignored_apps: Option<Vec<String>>,
     pub link_previews: Option<bool>,
+    pub image_text_search: Option<bool>,
     pub sound_enabled: Option<bool>,
     pub launch_at_login: Option<bool>,
     pub shortcut: Option<Option<String>>,
@@ -360,6 +370,7 @@ impl SettingsPatch {
             max_item_bytes: self.max_item_bytes.unwrap_or(old.max_item_bytes),
             ignored_apps: self.ignored_apps.unwrap_or(old.ignored_apps),
             link_previews: self.link_previews.unwrap_or(old.link_previews),
+            image_text_search: self.image_text_search.unwrap_or(old.image_text_search),
             sound_enabled: self.sound_enabled.unwrap_or(old.sound_enabled),
             launch_at_login: self.launch_at_login.unwrap_or(old.launch_at_login),
             shortcut: self.shortcut.unwrap_or(old.shortcut),

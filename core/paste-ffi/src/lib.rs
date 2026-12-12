@@ -1,8 +1,8 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, IngestResult, ItemDetail, PasteMode, PlainTextModifier, QueryFilter,
-    QuickPasteModifier, RawClipboardSnapshot, Result, RetentionPolicy, Settings, SourceAppSummary,
-    StorageStats,
+    CardPage, CardSummary, ImageTextJob, IngestResult, ItemDetail, MonitorState, PasteMode,
+    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
+    RetentionPolicy, Settings, SourceAppSummary, StorageStats,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -49,6 +49,8 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub link_previews: Option<bool>,
     #[uniffi(default = None)]
+    pub image_text_search: Option<bool>,
+    #[uniffi(default = None)]
     pub sound_enabled: Option<bool>,
     #[uniffi(default = None)]
     pub launch_at_login: Option<bool>,
@@ -92,6 +94,12 @@ impl PasteEngine {
     pub fn ingest(&self, snapshot: RawClipboardSnapshot) -> Result<IngestResult> {
         self.0.ingest(snapshot)
     }
+    pub fn next_image_text_job(&self) -> Result<Option<ImageTextJob>> {
+        self.0.next_image_text_job()
+    }
+    pub fn finish_image_text(&self, job: ImageTextJob, text: Option<String>) -> Result<bool> {
+        self.0.finish_image_text(&job, text.as_deref())
+    }
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
         self.0.query_cards(filter)
     }
@@ -119,12 +127,16 @@ impl PasteEngine {
     pub fn get_settings(&self) -> Result<Settings> {
         self.0.get_settings()
     }
+    pub fn monitor_state(&self) -> Result<MonitorState> {
+        self.0.monitor_state()
+    }
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<Settings> {
         self.0.update_settings(core::SettingsPatch {
             retention_policy: patch.retention_policy,
             max_item_bytes: patch.max_item_bytes,
             ignored_apps: patch.ignored_apps,
             link_previews: patch.link_previews,
+            image_text_search: patch.image_text_search,
             sound_enabled: patch.sound_enabled,
             launch_at_login: patch.launch_at_login,
             shortcut: patch.shortcut.map(ShortcutChange::into_override),
@@ -157,6 +169,42 @@ impl PasteEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_text_bridge_publishes_only_the_first_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            PasteEngine::open(dir.path().display().to_string(), "mac".into(), None).unwrap();
+        engine
+            .update_settings(SettingsPatch {
+                image_text_search: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let before = engine.monitor_state().unwrap();
+        assert!(before.settings.image_text_search);
+        // A single black pixel with a two-entry GIF palette.
+        let pixel =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        engine
+            .ingest(RawClipboardSnapshot {
+                image: Some(pixel.to_vec()),
+                ..Default::default()
+            })
+            .unwrap();
+        let job = engine.next_image_text_job().unwrap().unwrap();
+        assert!(
+            engine
+                .finish_image_text(job.clone(), Some("receipt".into()))
+                .unwrap()
+        );
+        assert!(!engine.finish_image_text(job, Some("late".into())).unwrap());
+        assert_eq!(
+            engine.monitor_state().unwrap().image_text_revision,
+            before.image_text_revision + 1
+        );
+        assert!(engine.next_image_text_job().unwrap().is_none());
+    }
 
     #[test]
     fn partial_settings_updates_survive_reopening() {

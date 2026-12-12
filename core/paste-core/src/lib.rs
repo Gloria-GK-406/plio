@@ -2,11 +2,13 @@
 mod blob;
 mod capture;
 mod detail;
+mod image_text;
 mod link;
 mod model;
 mod query;
 mod storage;
 
+pub use image_text::ImageTextJob;
 pub use model::*;
 
 use blob::Blobs;
@@ -21,6 +23,8 @@ pub struct PasteEngine {
     worker: link::LinkMetadataWorker,
     data_dir: PathBuf,
     db: Arc<Mutex<Connection>>,
+    // A long phrase search must not occupy the capture, policy or OCR writer lock.
+    reader: Mutex<Connection>,
     blobs: Blobs,
     device_id: String,
     listener: Option<Arc<dyn EngineEventListener>>,
@@ -47,6 +51,7 @@ impl PasteEngine {
     ) -> Result<Self> {
         let blobs = Blobs::open(dir)?;
         let db = Arc::new(Mutex::new(storage::open(dir)?));
+        let reader = Mutex::new(storage::open_reader(dir)?);
         let worker = link::LinkMetadataWorker::start(
             dir,
             db.clone(),
@@ -58,6 +63,7 @@ impl PasteEngine {
             worker,
             data_dir: dir.to_path_buf(),
             db,
+            reader,
             blobs,
             device_id,
             listener: event_listener,
@@ -93,8 +99,13 @@ impl PasteEngine {
         };
         let hash = content.fingerprint();
         if matches!(content, capture::Content::Image(_))
-            && let Some(saved) =
-                self.write_capture(snapshot, policy.clear_generation, &hash, None)?
+            && let Some(thumb) = self.existing_thumbnail(&hash)?
+            && let Some(saved) = self.write_capture(
+                snapshot,
+                policy.clear_generation,
+                &hash,
+                storage::CaptureData::ExistingImage(thumb),
+            )?
         {
             return Ok(saved);
         }
@@ -103,8 +114,21 @@ impl PasteEngine {
             Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
         };
         Ok(self
-            .write_capture(snapshot, policy.clear_generation, &hash, Some(item))?
+            .write_capture(
+                snapshot,
+                policy.clear_generation,
+                &hash,
+                storage::CaptureData::Prepared(item),
+            )?
             .expect("prepared capture is complete"))
+    }
+
+    fn existing_thumbnail(&self, hash: &blake3::Hash) -> Result<Option<String>> {
+        let thumb = storage::thumbnail_hash(&*self.db()?, hash)?;
+        match thumb {
+            Some(hash) if self.blobs.path(&hash)?.try_exists()? => Ok(Some(hash)),
+            _ => Ok(None),
+        }
     }
 
     fn capture_policy(&self, snapshot: &RawClipboardSnapshot) -> Result<storage::CapturePolicy> {
@@ -116,7 +140,7 @@ impl PasteEngine {
         snapshot: &RawClipboardSnapshot,
         clear_generation: i64,
         hash: &blake3::Hash,
-        item: Option<capture::Prepared<'_>>,
+        item: storage::CaptureData<'_>,
     ) -> Result<Option<(IngestResult, Option<u64>)>> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
@@ -135,7 +159,11 @@ impl PasteEngine {
     }
 
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
-        query::page(&*self.db()?, &self.blobs, filter)
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| PasteError::Storage("query lock poisoned".into()))?;
+        query::page(&reader, &self.blobs, filter)
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         query::apps(&*self.db()?)
@@ -242,6 +270,9 @@ impl PasteEngine {
     pub fn get_settings(&self) -> Result<Settings> {
         storage::settings(&*self.db()?)
     }
+    pub fn monitor_state(&self) -> Result<MonitorState> {
+        storage::monitor_state(&*self.db()?, now()?)
+    }
     pub fn update_settings(&self, mut patch: SettingsPatch) -> Result<Settings> {
         patch.retention_policy = patch
             .retention_policy
@@ -250,12 +281,7 @@ impl PasteEngine {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let disable = patch.link_previews == Some(false);
-        let settings = patch.apply(storage::settings(&tx)?);
-        tx.execute(
-            // Merge user preferences without replacing the internal clear generation.
-            "UPDATE config SET settings=json_patch(settings, ?) WHERE id=1",
-            [serde_json::to_string(&settings)?],
-        )?;
+        let settings = storage::save_settings(&tx, patch)?;
         if disable {
             // Revoke while SQLite still serializes this update against re-enabling and ingest.
             self.worker.invalidate();

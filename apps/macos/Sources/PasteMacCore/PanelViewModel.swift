@@ -94,7 +94,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public var onRevealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
     var onSettingsUpdated: (Settings) -> Void = { _ in }
 
-    private struct PaginationToken: Sendable {
+    private struct PaginationToken: Sendable, Equatable {
         let sequence: UInt64
         let filterVersion: UInt64
         let cursor: CardCursor
@@ -107,6 +107,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private var sessionGeneration: UInt64 = 0
     private var currentFilterVersion: UInt64 = 0
     private var loadedItemCount = 0
+    @ObservationIgnored private var mountedCardIDs: Set<String> = []
     private var loadedFilterVersion: UInt64 = 0
     private var reloadSequence: UInt64 = 0
     private var loadedReloadSequence: UInt64 = 0
@@ -115,7 +116,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private var sourceAppsGeneration: UInt64 = 0
     private var scrollNonce: UInt64 = 0
     private(set) var queryTask: Task<Void, Never>?
-    private var loadMoreTask: Task<Void, Never>?
+    private(set) var loadMoreTask: Task<Void, Never>?
     private var sourceAppsTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
 
@@ -140,6 +141,11 @@ public final class PanelViewModel: EngineEventReceiver {
 
     public var isCurrentPageReady: Bool {
         loadedFilterVersion == currentFilterVersion
+    }
+
+    private var paginationToken: PaginationToken? {
+        guard isCurrentPageReady, loadedReloadSequence == reloadSequence, let cursor = nextCursor else { return nil }
+        return PaginationToken(sequence: loadedReloadSequence, filterVersion: currentFilterVersion, cursor: cursor)
     }
 
     public var currentQueryFilter: QueryFilter {
@@ -267,24 +273,51 @@ public final class PanelViewModel: EngineEventReceiver {
         }
         let sequence = reloadSequence
         let targetFilterVersion = currentFilterVersion
-        var filter = currentQueryFilter
-        if reason == .preserveSelection && isCurrentPageReady {
-            filter.limit = max(filter.limit, UInt32(clamping: loadedItemCount))
-        }
+        let filter = currentQueryFilter
         queryTask?.cancel()
         loadMoreTask?.cancel()
         loadMoreTask = nil
         queryTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let page = try await self.dataSource.queryCards(filter: filter)
-                self.applyLoadedPage(page, sequence: sequence, filterVersion: targetFilterVersion)
+                try await self.loadCards(filter, sequence: sequence, filterVersion: targetFilterVersion)
             } catch {
                 guard !Task.isCancelled, self.reloadSequence == sequence else { return }
                 if self.isCurrentPageReady { self.loadedReloadSequence = sequence }
                 self.lastQueryError = error.localizedDescription
                 Logger.paste.error("Card query failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func loadCards(_ query: QueryFilter, sequence: UInt64, filterVersion: UInt64) async throws {
+        var filter = query
+        if isCurrentPageReady { filter.limit = max(filter.limit, UInt32(clamping: loadedItemCount)) }
+        while !Task.isCancelled {
+            let page = try await dataSource.queryCards(filter: filter)
+            try Task.checkCancellation()
+            // Selection can move while the query is in flight. Recheck it immediately before
+            // publishing, even if a regular history event arrived ahead of the OCR notification.
+            guard isCurrentPageReady, let cursor = page.nextCursor, selectionBeyond(cursor, in: page) else {
+                applyLoadedPage(page, sequence: sequence, filterVersion: filterVersion)
+                return
+            }
+            // Fetch one consistent snapshot including the displaced selection.
+            filter.limit = UInt32(clamping: page.items.count * 2)
+        }
+    }
+
+    private func selectionBeyond(_ cursor: CardCursor, in page: CardPage) -> Bool {
+        let selected = focusState.selectedCardID
+        let returnID: String? = switch focusState {
+        case let .previewing(_, .browsing(id)): id
+        case let .previewing(_, .searching(search)): search.selectedCardID
+        default: nil
+        }
+        return cards.contains { card in
+            guard card.id == selected || card.id == returnID else { return false }
+            return (card.updatedAt, card.id) < (cursor.updatedAt, cursor.id)
+                && !page.items.contains { $0.id == card.id }
         }
     }
 
@@ -300,16 +333,23 @@ public final class PanelViewModel: EngineEventReceiver {
         let shouldReset = pendingResetToFirst && !userOverrodeSelectionInCurrentGeneration
         pendingResetToFirst = false
         dispatch(.reconcileCards(resetToFirst: shouldReset))
+        loadMountedTailIfNeeded()
     }
 
     public func loadMoreIfNeeded(nearCardID id: String) {
-        guard let cursor = nextCursor, shouldLoadMore(nearCardID: id) else { return }
-        let token = PaginationToken(
-            sequence: loadedReloadSequence,
-            filterVersion: currentFilterVersion,
-            cursor: cursor
-        )
-        let filter = focusState.searchState?.queryFilter(cursor: cursor) ?? QueryFilter(cursor: cursor, limit: 40)
+        mountedCardIDs.insert(id)
+        loadMountedTailIfNeeded()
+    }
+
+    func cardDisappeared(id: String) {
+        mountedCardIDs.remove(id)
+    }
+
+    // A refresh can introduce a cursor or interrupt pagination without remounting the tail.
+    private func loadMountedTailIfNeeded() {
+        guard focusState.isVisible, loadMoreTask == nil, let token = paginationToken,
+              cards.suffix(6).contains(where: { mountedCardIDs.contains($0.id) }) else { return }
+        let filter = focusState.searchState?.queryFilter(cursor: token.cursor) ?? QueryFilter(cursor: token.cursor, limit: 40)
         loadMoreTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.reloadSequence == token.sequence { self.loadMoreTask = nil } }
@@ -323,20 +363,8 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
-    private func shouldLoadMore(nearCardID id: String) -> Bool {
-        guard isCurrentPageReady,
-              loadedReloadSequence == reloadSequence,
-              loadMoreTask == nil,
-              let index = cards.firstIndex(where: { $0.id == id }) else { return false }
-        return index >= max(0, cards.count - 6)
-    }
-
     private func appendNextPage(_ page: CardPage, token: PaginationToken) {
-        guard !Task.isCancelled,
-              loadedReloadSequence == token.sequence,
-              reloadSequence == token.sequence,
-              currentFilterVersion == token.filterVersion,
-              nextCursor == token.cursor else { return }
+        guard !Task.isCancelled, paginationToken == token else { return }
         let existing = Set(cards.map(\.id))
         cards.append(contentsOf: page.items.filter { !existing.contains($0.id) })
         loadedItemCount = cards.count
@@ -462,6 +490,13 @@ public final class PanelViewModel: EngineEventReceiver {
             reloadCards(reason: .preserveSelection)
             refreshSourceApps()
         }
+    }
+
+    func imageTextIndexChanged() {
+        guard focusState.isVisible else { return }
+        let filter = currentQueryFilter
+        guard filter.query != nil, filter.kinds.isEmpty || filter.kinds.contains(.image) else { return }
+        reloadCards(reason: .preserveSelection)
     }
 
     public func engineDidChangeHistory() {

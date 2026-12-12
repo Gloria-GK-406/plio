@@ -66,28 +66,45 @@ fn in_clause(
     }
 }
 
-fn search_clause(sql: &mut String, args: &mut Vec<Value>, term: String) {
-    match term.chars().take(3).count() {
-        0 => {}
-        1 | 2 => {
-            sql.push_str(" AND instr(i.search_text,?)>0");
-            args.push(term.into());
-        }
-        _ => {
-            // Keep the outer loop on the chronological index. SQLite materializes
-            // the FTS rowids once, then can stop as soon as this page is full.
-            // Unary + disqualifies seq as the outer lookup index.
-            sql.push_str(" AND +i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
-            args.push(format!("\"{}\"", term.replace('"', "\"\"")).into());
-        }
+fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter) {
+    let term = normalize(filter.query.as_deref().unwrap_or_default());
+    if term.is_empty() {
+        return;
     }
+    let images = term.len() <= capture::INDEXED_BODY_BYTES
+        && (filter.kinds.is_empty() || filter.kinds.contains(&ItemKind::Image));
+    if images {
+        // Bound the first posting list for frequent phrases. The chronological scan can
+        // stop after one page without expanding every matching image in the archive.
+        sql.insert_str(0, "WITH image_hits AS MATERIALIZED (
+            SELECT rowid FROM image_text_fts WHERE image_text_fts MATCH :ocr ORDER BY rowid DESC LIMIT 256
+        ), boundary AS (SELECT min(rowid) AS oldest FROM image_hits HAVING count(*)=256) ");
+        args.push(image_text::phrase(&term).into());
+    }
+    sql.push_str(" AND (");
+    if term.chars().nth(2).is_none() {
+        sql.push_str("instr(i.search_text,?)>0");
+        args.push(term.into());
+    } else {
+        // Unary + keeps the outer loop on the chronological index.
+        sql.push_str("+i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
+        args.push(format!("\"{}\"", term.replace('"', "\"\"")).into());
+    }
+    if images {
+        // Rowids and last use can differ after a paste. Check the older postings lazily,
+        // even for a card that was just brought to the front.
+        sql.push_str(" OR (EXISTS(SELECT 1 FROM image_hits) AND CASE WHEN i.seq<(SELECT oldest FROM boundary)
+            THEN +i.seq IN (SELECT rowid FROM image_text_fts
+                WHERE rowid<(SELECT oldest FROM boundary) AND image_text_fts MATCH :ocr)
+            ELSE +i.seq IN (SELECT rowid FROM image_hits) END)");
+    }
+    sql.push(')');
 }
 
 pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
-    let term = normalize(f.query.as_deref().unwrap_or_default());
     let mut sql = format!("SELECT {CARD_FIELDS} FROM items i WHERE i.deleted_at IS NULL");
     let mut args = Vec::new();
-    search_clause(&mut sql, &mut args, term);
+    search_clause(&mut sql, &mut args, &f);
     in_clause(
         &mut sql,
         &mut args,
@@ -170,4 +187,63 @@ pub(crate) fn apps(db: &Connection) -> Result<Vec<SourceAppSummary>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn skip_image_index_when_no_image_can_match() {
+        let uses_image_index = |kinds, length| {
+            let mut sql = String::new();
+            let filter = QueryFilter {
+                query: Some("a".repeat(length)),
+                kinds,
+                ..Default::default()
+            };
+            search_clause(&mut sql, &mut Vec::new(), &filter);
+            sql.contains("image_text_fts")
+        };
+        assert!(uses_image_index(vec![], capture::INDEXED_BODY_BYTES));
+        assert!(uses_image_index(vec![ItemKind::Image], 2));
+        assert!(!uses_image_index(vec![ItemKind::Text], 2));
+        assert!(!uses_image_index(vec![], capture::INDEXED_BODY_BYTES + 1));
+    }
+
+    #[test]
+    fn search_and_capture_use_independent_committed_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        engine
+            .ingest(RawClipboardSnapshot {
+                text: Some("original".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            let mut writer = engine.db().unwrap();
+            let tx = writer.transaction().unwrap();
+            tx.execute("DELETE FROM items", []).unwrap();
+            let (send, receive) = mpsc::channel();
+            let engine = &engine;
+            let query = move || {
+                engine
+                    .query_cards(QueryFilter {
+                        query: Some("original".into()),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .items
+                    .len()
+            };
+            scope.spawn(move || send.send(query()).unwrap());
+            let count = receive.recv_timeout(Duration::from_secs(2));
+            tx.commit().unwrap();
+            drop(writer);
+            assert_eq!(count.unwrap(), 1);
+            assert_eq!(query(), 0);
+        });
+    }
 }
