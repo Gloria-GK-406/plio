@@ -1,7 +1,7 @@
 use super::{Metadata, Network, fetch};
 use crate::{
-    Blobs, CardMetadata, CardSummary, EngineEventListener, IngestResult, ItemDetail, PasteError,
-    Result, detail, query, storage,
+    Blobs, CardMetadata, CardSummary, EngineEventListener, IngestResult, ItemDetail,
+    ItemUpdateCause, PasteError, Result, detail, query, storage,
 };
 use rusqlite::Connection;
 use std::{
@@ -186,7 +186,7 @@ impl WorkerState {
         if let Ok(Some(card)) = self.persist(&job, metadata, changes)
             && let Some(listener) = &self.listener
         {
-            listener.on_item_updated(card);
+            listener.on_item_updated(card, ItemUpdateCause::LinkMetadata);
         }
     }
 

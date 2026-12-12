@@ -129,15 +129,15 @@ async fn parses_final_page_entities_and_rejects_oversize_icon() {
 }
 
 use crate::{
-    CardMetadata, CardSummary, EngineEventListener, IngestResult, PasteEngine,
+    CardMetadata, CardSummary, EngineEventListener, IngestResult, ItemUpdateCause, PasteEngine,
     RawClipboardSnapshot, SettingsPatch,
 };
 use std::sync::mpsc;
 
-struct Events(mpsc::Sender<CardSummary>);
+struct Events(mpsc::Sender<(CardSummary, ItemUpdateCause)>);
 impl EngineEventListener for Events {
-    fn on_item_updated(&self, card: CardSummary) {
-        self.0.send(card).unwrap();
+    fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause) {
+        self.0.send((card, cause)).unwrap();
     }
     fn on_history_changed(&self) {}
 }
@@ -180,7 +180,7 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         ..Default::default()
     };
     engine.ingest(snapshot.clone()).unwrap();
-    events.try_recv().expect("ingest must emit an item update");
+    assert_eq!(events.try_recv().unwrap().1, ItemUpdateCause::Capture);
     assert!(events.recv_timeout(Duration::from_millis(80)).is_err());
     assert!(requests.lock().unwrap().is_empty());
     enabled(true);
@@ -189,7 +189,7 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
     };
     assert_eq!(
         events.try_recv().expect("ingest must emit an item update"),
-        card
+        (card.clone(), ItemUpdateCause::Capture)
     );
     // A second engine/GC owns the SQLite writer slot while the network finishes.
     // Publishing the CAS file before acquiring that slot would expose it to sweep.
@@ -206,7 +206,8 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
     assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
     assert!(!blob_path.exists());
     other.execute_batch("COMMIT").unwrap();
-    let update = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (update, cause) = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::LinkMetadata);
     assert_eq!(update.id, card.id);
     assert_eq!(update.updated_at, card.updated_at);
     let CardMetadata::Link {

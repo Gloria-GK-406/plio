@@ -1,7 +1,7 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, ImageTextJob, IngestResult, ItemDetail, MonitorState, PasteMode,
-    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
+    CardPage, CardSummary, ImageTextJob, IngestResult, ItemDetail, ItemUpdateCause, MonitorState,
+    PasteMode, PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
     RetentionPolicy, Settings, SourceAppSummary, StorageStats,
 };
 use paste_core as core;
@@ -11,13 +11,13 @@ uniffi::setup_scaffolding!();
 
 #[uniffi::export(callback_interface)]
 pub trait EngineEventListener: Send + Sync {
-    fn on_item_updated(&self, card: CardSummary);
+    fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause);
     fn on_history_changed(&self);
 }
 struct Listener(Box<dyn EngineEventListener>);
 impl core::EngineEventListener for Listener {
-    fn on_item_updated(&self, card: CardSummary) {
-        self.0.on_item_updated(card);
+    fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause) {
+        self.0.on_item_updated(card, cause);
     }
     fn on_history_changed(&self) {
         self.0.on_history_changed();

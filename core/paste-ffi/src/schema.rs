@@ -1,9 +1,9 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
     CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, FileReference, IgnoreReason,
-    ImageTextJob, IngestResult, ItemDetail, ItemKind, MonitorState, PasteError, PasteMode,
-    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy,
-    RichFormat, RichPayload, Settings, SourceAppSummary, StorageStats,
+    ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause, MonitorState, PasteError,
+    PasteMode, PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot,
+    RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
 
@@ -31,6 +31,12 @@ struct ImageTextJob {
     clear_generation: i64,
     settings_generation: i64,
     retry: bool,
+}
+
+#[uniffi::remote(Enum)]
+enum ItemUpdateCause {
+    Capture,
+    LinkMetadata,
 }
 
 #[uniffi::remote(Enum)]
@@ -198,6 +204,8 @@ struct QueryFilter {
 struct CardPage {
     items: Vec<CardSummary>,
     next_cursor: Option<CardCursor>,
+    #[uniffi(default = [])]
+    title_only_hit_ids: Vec<String>,
 }
 
 #[uniffi::remote(Record)]

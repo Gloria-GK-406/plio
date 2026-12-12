@@ -66,8 +66,7 @@ fn in_clause(
     }
 }
 
-fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter) {
-    let term = normalize(filter.query.as_deref().unwrap_or_default());
+fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter, term: String) {
     if term.is_empty() {
         return;
     }
@@ -79,7 +78,8 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter) 
         sql.insert_str(0, "WITH image_hits AS MATERIALIZED (
             SELECT rowid FROM image_text_fts WHERE image_text_fts MATCH :ocr ORDER BY rowid DESC LIMIT 256
         ), boundary AS (SELECT min(rowid) AS oldest FROM image_hits HAVING count(*)=256) ");
-        args.push(image_text::phrase(&term).into());
+        // The CTE precedes the title match parameter in the SELECT list.
+        args.insert(0, image_text::phrase(&term).into());
     }
     sql.push_str(" AND (");
     if term.chars().nth(2).is_none() {
@@ -101,10 +101,24 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter) 
     sql.push(')');
 }
 
-pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
-    let mut sql = format!("SELECT {CARD_FIELDS} FROM items i WHERE i.deleted_at IS NULL");
+fn page_query(f: QueryFilter) -> (String, Vec<Value>) {
+    let term = normalize(f.query.as_deref().unwrap_or_default());
     let mut args = Vec::new();
-    search_clause(&mut sql, &mut args, &f);
+    // Links contain no whitespace. searchable() appends a newline before
+    // the title. Use the indexed URL, which can exceed the preview and can
+    // itself be shorter than the original URL.
+    let title_only = if term.is_empty() {
+        "0"
+    } else {
+        args.push(term.clone().into());
+        "CASE WHEN i.kind='link' AND instr(i.search_text, char(10))>0
+         THEN instr(substr(i.search_text, 1, instr(i.search_text, char(10))-1), ?)=0
+         ELSE 0 END"
+    };
+    let mut sql = format!(
+        "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL"
+    );
+    search_clause(&mut sql, &mut args, &f, term);
     in_clause(
         &mut sql,
         &mut args,
@@ -123,23 +137,34 @@ pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<Car
     }
     sql.push_str(" ORDER BY i.updated_at DESC,i.id DESC LIMIT ?");
     args.push((i64::from(f.limit) + 1).into());
+    (sql, args)
+}
+
+pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
+    let limit = f.limit as usize;
+    let (sql, args) = page_query(f);
     let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(args))?;
-    let mut items = Vec::new();
+    let mut page = CardPage {
+        items: Vec::new(),
+        next_cursor: None,
+        title_only_hit_ids: Vec::new(),
+    };
     while let Some(row) = rows.next()? {
-        if items.len() == f.limit as usize {
-            let next_cursor = items.last().map(|c: &CardSummary| CardCursor {
+        if page.items.len() == limit {
+            page.next_cursor = page.items.last().map(|c| CardCursor {
                 updated_at: c.updated_at,
                 id: c.id.clone(),
             });
-            return Ok(CardPage { items, next_cursor });
+            break;
         }
-        items.push(card(row, blobs)?);
+        let item = card(row, blobs)?;
+        if row.get::<_, bool>("title_only")? {
+            page.title_only_hit_ids.push(item.id.clone());
+        }
+        page.items.push(item);
     }
-    Ok(CardPage {
-        items,
-        next_cursor: None,
-    })
+    Ok(page)
 }
 
 pub(crate) fn apps(db: &Connection) -> Result<Vec<SourceAppSummary>> {
@@ -197,13 +222,12 @@ mod tests {
     #[test]
     fn skip_image_index_when_no_image_can_match() {
         let uses_image_index = |kinds, length| {
-            let mut sql = String::new();
             let filter = QueryFilter {
                 query: Some("a".repeat(length)),
                 kinds,
                 ..Default::default()
             };
-            search_clause(&mut sql, &mut Vec::new(), &filter);
+            let (sql, _) = page_query(filter);
             sql.contains("image_text_fts")
         };
         assert!(uses_image_index(vec![], capture::INDEXED_BODY_BYTES));

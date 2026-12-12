@@ -579,14 +579,14 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
     #[derive(Default)]
     struct Observer {
         engine: OnceLock<Weak<PasteEngine>>,
-        updates: Mutex<Vec<String>>,
+        updates: Mutex<Vec<(String, ItemUpdateCause)>>,
         history_sizes: Mutex<Vec<usize>>,
     }
     impl EngineEventListener for Observer {
-        fn on_item_updated(&self, c: CardSummary) {
+        fn on_item_updated(&self, c: CardSummary, cause: ItemUpdateCause) {
             let engine = self.engine.get().unwrap().upgrade().unwrap();
             assert_eq!(search(&engine, "")[0], c);
-            self.updates.lock().unwrap().push(c.id);
+            self.updates.lock().unwrap().push((c.id, cause));
         }
         fn on_history_changed(&self) {
             let engine = self.engine.get().unwrap().upgrade().unwrap();
@@ -620,7 +620,10 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
     e.clear_history().unwrap();
     assert_eq!(
         observer.updates.lock().unwrap().as_slice(),
-        [card.id.as_str(), card.id.as_str()]
+        [
+            (card.id.clone(), ItemUpdateCause::Capture),
+            (card.id, ItemUpdateCause::LinkMetadata)
+        ]
     );
     assert_eq!(*observer.history_sizes.lock().unwrap(), [1, 0, 0, 0]);
 }
@@ -913,6 +916,47 @@ fn long_link_search_bounds_body_and_preserves_source_and_title() {
 }
 
 #[test]
+fn title_only_hits_use_the_indexed_url_and_respect_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    e.update_settings(SettingsPatch {
+        link_previews: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let add = |prefix: usize| {
+        let url = format!("https://example.org/{}orchard", "a".repeat(prefix));
+        let card = inserted(e.ingest(snapshot(&url, "browser")).unwrap());
+        e.update_link_metadata(&card.id, Some("Orchard 果园".into()), None)
+            .unwrap();
+        card.id
+    };
+    let title_only = add(33 * 1024);
+    let also_in_url = add(600);
+    let query = |text: &str, cursor| {
+        e.query_cards(QueryFilter {
+            query: Some(text.into()),
+            limit: 1,
+            cursor,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let first = query("ORCHARD", None);
+    assert_eq!(first.items[0].id, also_in_url);
+    assert!(first.title_only_hit_ids.is_empty());
+    let second = query("orchard", first.next_cursor);
+    assert_eq!(second.title_only_hit_ids, [title_only]);
+    assert_eq!(query("果园", None).title_only_hit_ids, [also_in_url]);
+    assert!(
+        e.query_cards(Default::default())
+            .unwrap()
+            .title_only_hit_ids
+            .is_empty()
+    );
+}
+
+#[test]
 fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
     let dir = tempfile::tempdir().unwrap();
     let e = PasteEngine::open(dir.path(), "device", None).unwrap();
@@ -1080,7 +1124,7 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
     #[derive(Default)]
     struct Changes(AtomicUsize);
     impl EngineEventListener for Changes {
-        fn on_item_updated(&self, _: CardSummary) {}
+        fn on_item_updated(&self, _: CardSummary, _: ItemUpdateCause) {}
         fn on_history_changed(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }

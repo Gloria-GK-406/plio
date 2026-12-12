@@ -201,6 +201,8 @@ impl Default for QueryFilter {
 pub struct CardPage {
     pub items: Vec<CardSummary>,
     pub next_cursor: Option<CardCursor>,
+    /// Links on this page that would not match without their indexed title.
+    pub title_only_hit_ids: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,8 +218,15 @@ pub struct StorageStats {
     pub total_bytes: u64,
 }
 
+/// The same card can enter a filtered page after either a copy or a title change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemUpdateCause {
+    Capture,
+    LinkMetadata,
+}
+
 pub trait EngineEventListener: Send + Sync {
-    fn on_item_updated(&self, card: CardSummary);
+    fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause);
     fn on_history_changed(&self);
 }
 

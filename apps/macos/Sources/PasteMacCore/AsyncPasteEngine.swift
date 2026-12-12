@@ -24,12 +24,14 @@ public struct PasteEngineBackend: PanelDataSource {
 
     @concurrent
     public func queryCards(filter: QueryFilter) async throws -> CardPage {
-        try engine.queryCards(filter: filter)
+        try Task.checkCancellation()
+        return try engine.queryCards(filter: filter)
     }
 
     @concurrent
     public func listSourceApps() async throws -> [SourceAppSummary] {
-        try engine.listSourceApps()
+        try Task.checkCancellation()
+        return try engine.listSourceApps()
     }
 
     @concurrent

@@ -1,0 +1,96 @@
+import PasteCoreBridge
+
+/// Events waiting for a snapshot of the current filter. A newer reload can cancel
+/// its predecessor, but only a committed page consumes the accumulated events.
+struct PanelCardUpdates {
+    private enum Change {
+        case capture(Int64, titleMatched: Bool)
+        case silent
+    }
+
+    var historyChanged = false
+    private var changes: [String: Change] = [:]
+
+    mutating func record(_ card: CardSummary, cause: ItemUpdateCause, query: String?) {
+        switch cause {
+        case .capture:
+            if case let .capture(time, _) = changes[card.id], time > card.updatedAt { return }
+            changes[card.id] = .capture(card.updatedAt, titleMatched: card.linkTitleMatches(query))
+        case .linkMetadata:
+            // An enrichment delivered before the capture query finishes must not
+            // discard the copy that initiated it.
+            if changes[card.id] == nil { changes[card.id] = .silent }
+        }
+    }
+
+    mutating func silenceCaptures() {
+        changes = changes.mapValues { _ in .silent }
+    }
+
+    mutating func remove(id: String) {
+        changes[id] = nil
+    }
+
+    func queryLimit(loaded: Int, minimum: UInt32) -> UInt32 {
+        // One snapshot covers even a burst displacing the very last loaded row.
+        max(minimum, UInt32(clamping: loaded + changes.count))
+    }
+
+    struct Snapshot {
+        let page: CardPage
+        var verifiedPreviewID: String?
+    }
+
+    static func fetch(_ filter: QueryFilter, from source: any PanelDataSource, previewID: String?) async -> Result<Snapshot, Error> {
+        do {
+            try Task.checkCancellation()
+            var snapshot = Snapshot(page: try await source.queryCards(filter: filter))
+            try Task.checkCancellation()
+            if let previewID, !snapshot.page.items.contains(where: { $0.id == previewID }) {
+                // An unrelated deletion may occur after the preview left the filter.
+                if (try? await source.loadItemDetail(id: previewID)) != nil { snapshot.verifiedPreviewID = previewID }
+            }
+            return .success(snapshot)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func captures(in page: CardPage, previous: [CardSummary], limit: Int) -> [MatchedCapture] {
+        guard !changes.isEmpty else { return [] }
+        let previousDates = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0.updatedAt) })
+        let titleOnly = Set(page.titleOnlyHitIds)
+        // Query order determines the latest matching copy. Lookahead rows
+        // beyond the displayed page must not receive an arrival effect.
+        return page.items.prefix(limit).compactMap { card in
+            guard case let .capture(time, titleMatched) = changes[card.id], time == card.updatedAt else { return nil }
+            // A worker may have completed between the copy and this query.
+            if !titleMatched && titleOnly.contains(card.id) { return nil }
+            guard let previous = previousDates[card.id] else { return (card.id, .inserted) }
+            return time > previous ? (card.id, .bumped) : nil
+        }
+    }
+}
+
+private extension CardSummary {
+    func linkTitleMatches(_ query: String?) -> Bool {
+        guard let query, case let .link(_, _, title?, _) = metadata else { return false }
+        return title.lowercased().contains(query.lowercased())
+    }
+}
+
+extension CardPage {
+    /// Discard unused lookahead so non-matching events don't cause implicit
+    /// pagination. A row that's still being read can extend the window.
+    func keepingWindow(limit: Int, retaining ids: @autoclosure () -> Set<String>) -> CardPage {
+        guard items.count > limit else { return self }
+        let retained = ids()
+        let last = items[limit...].lastIndex { retained.contains($0.id) } ?? (limit - 1)
+        guard last < items.count - 1 else { return self }
+        let tail = items[last]
+        let prefix = Array(items[...last])
+        let titleOnly = Set(titleOnlyHitIds)
+        return CardPage(items: prefix, nextCursor: CardCursor(updatedAt: tail.updatedAt, id: tail.id),
+                        titleOnlyHitIds: prefix.compactMap { titleOnly.contains($0.id) ? $0.id : nil })
+    }
+}
