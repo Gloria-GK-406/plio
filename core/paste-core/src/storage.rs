@@ -94,15 +94,18 @@ pub(crate) fn settings(db: &Connection) -> Result<Settings> {
 }
 
 pub(crate) fn monitor_state(db: &Connection, now: i64) -> Result<MonitorState> {
-    let (json, paused, image_text_revision): (String, bool, i64) = db.query_row(
-        "SELECT settings, coalesce(paused_until>?,0), image_text_revision FROM config WHERE id=1",
-        [now],
-        |row| row.try_into(),
-    )?;
+    let (json, paused, image_text_revision, clear_generation): (String, bool, i64, i64) = db
+        .query_row(
+            "SELECT settings, coalesce(paused_until>?,0), image_text_revision,
+                coalesce(json_extract(settings, '$.clear_generation'),0) FROM config WHERE id=1",
+            [now],
+            |row| row.try_into(),
+        )?;
     Ok(MonitorState {
         settings: serde_json::from_str(&json)?,
         paused,
         image_text_revision,
+        clear_generation,
     })
 }
 
@@ -258,6 +261,19 @@ pub(crate) struct BlobHashes {
     pub payload: Option<String>,
     pub rich: Option<String>,
     pub thumb: Option<String>,
+}
+
+impl BlobHashes {
+    pub(crate) fn publish(
+        access: &crate::blob::BlobAccess<'_>,
+        item: &Prepared<'_>,
+    ) -> Result<Self> {
+        Ok(Self {
+            payload: access.put_optional(item.payload)?,
+            rich: access.put_optional(item.rich)?,
+            thumb: access.put_optional(item.thumb.as_deref())?,
+        })
+    }
 }
 
 pub(crate) fn thumbnail_hash(db: &Connection, hash: &blake3::Hash) -> Result<Option<String>> {

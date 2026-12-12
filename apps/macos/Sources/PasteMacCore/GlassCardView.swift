@@ -493,27 +493,29 @@ struct GlassCardView: View {
             }
             return menu
         }
-        menu.addItem(menuItem("粘贴") { model.pasteCard(id: card.id) })
-        if card.kind != .image {
-            menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })
-        }
-        menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
-        if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
-        if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }
+        addClipboardActions(to: menu)
         menu.addItem(.separator())
         menu.addItem(pinMenuItem())
         menu.addItem(menuItem("重命名…") {
             model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))
         })
-        switch model.currentQueryFilter.scope {
-        case .history: menu.addItem(menuItem("从历史移除") { model.dispatch(.deleteCard(cardID: card.id)) })
-        case .pinboard: menu.addItem(menuItem("从分组移出") { model.dispatch(.deleteCard(cardID: card.id)) })
-        case .all: break
-        }
-        if model.currentQueryFilter.scope != .history {
-            menu.addItem(menuItem("彻底删除") { model.dispatch(.deletePermanently(id: card.id)) })
+        for option in model.removalOptions {
+            menu.addItem(menuItem(option.title) {
+                model.dispatch(option.permanent ? .deletePermanently(id: card.id) : .deleteCard(cardID: card.id))
+            })
         }
         return menu
+    }
+
+    private func addClipboardActions(to menu: NSMenu) {
+        menu.addItem(menuItem("粘贴") { model.pasteCard(id: card.id) })
+        if card.kind != .image {
+            menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })
+        }
+        menu.addItem(menuItem("加入 Paste Stack") { model.addToStack(cardID: card.id) })
+        menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
+        if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
+        if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }
     }
 
     private var linkFaviconHash: String? {

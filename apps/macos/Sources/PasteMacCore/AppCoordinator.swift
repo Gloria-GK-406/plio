@@ -11,18 +11,24 @@ final class HistoryClearAction {
     private(set) var isRunning = false
     private let panel: PanelViewModel?
     private let clear: @Sendable () async throws -> Void
+    private let onBegin: @MainActor () -> Void
+    private let onFinish: @MainActor () async -> Void
     private let onError: @MainActor (any Error) -> Void
 
     init(panel: PanelViewModel? = nil, clear: @escaping @Sendable () async throws -> Void,
+         onBegin: @escaping @MainActor () -> Void = {}, onFinish: @escaping @MainActor () async -> Void = {},
          onError: @escaping @MainActor (any Error) -> Void) {
         self.panel = panel
         self.clear = clear
+        self.onBegin = onBegin
+        self.onFinish = onFinish
         self.onError = onError
     }
 
     func run() {
         guard !isRunning else { return }
         isRunning = true
+        onBegin()
         let pending = panel?.beginHistoryClear()
         Task {
             defer {
@@ -33,6 +39,7 @@ final class HistoryClearAction {
                 if let pending, await !pending.value { throw PinFailure() }
                 try await clear()
             } catch { onError(error) }
+            await onFinish()
         }
     }
 }
@@ -77,15 +84,18 @@ enum DefaultIgnoredApps {
 }
 
 @MainActor
-public final class AppCoordinator {
+public final class AppCoordinator: EngineEventReceiver {
     public let engine: PasteEngine
     public let icons: AppIconCache
     public let executor: PasteExecutor
     public let panelViewModel: PanelViewModel
+    let stack: PasteStackController
+    private let stackPositionURL: URL
+    private var stackWindow: PasteStackWindow?
     public private(set) var panel: PastePanelController?
     lazy var clearHistory = HistoryClearAction(panel: panelViewModel, clear: { [engine] in
         try await engine.clearHistoryOffMain()
-    }, onError: { Self.presentError($0, during: .clearHistory) })
+    }, onBegin: stack.beginClear, onFinish: stack.endClear, onError: { Self.presentError($0, during: .clearHistory) })
     private let imageTextWorker: ImageTextWorker
     private let monitor: ClipboardMonitor
     private let eventForwarder: EngineEventForwarder
@@ -97,7 +107,9 @@ public final class AppCoordinator {
     }
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onPauseChanged: (Bool) -> Void = { _ in }
-    public private(set) lazy var hotkeys = GlobalHotkeyManager { [weak self] in self?.onShowPanel() }
+    public private(set) lazy var hotkeys = GlobalHotkeyManager { [weak self] in self?.invokeShortcut(.history) }
+    private lazy var stackKeys = GlobalHotkeyManager { [weak self] in self?.invokeShortcut(.stack) }
+    private var shortcutWarning: String?
     private var settingsWindow: SettingsWindowController?
     private var status: StatusBarController?
     private var maintenance: Task<Void, Never>?
@@ -105,6 +117,7 @@ public final class AppCoordinator {
 
     public init(dataDirectory: URL, eventListener: (any EngineEventListener)? = nil,
                 board: NSPasteboard = .general) throws {
+        stackPositionURL = dataDirectory.appendingPathComponent("stack-position.json")
         let forwarder = EngineEventForwarder(passthrough: eventListener)
         eventForwarder = forwarder
         engine = try PasteEngine.open(dataDir: dataDirectory.path, deviceId: DataDirectory.deviceID(in: dataDirectory),
@@ -112,8 +125,9 @@ public final class AppCoordinator {
         icons = AppIconCache(dataDirectory: dataDirectory)
         let initial = try engine.monitorState()
         monitor = ClipboardMonitor(board: board, engine: engine, icons: icons,
-                                   settings: initial.settings, paused: initial.paused)
+                                   settings: initial.settings, paused: initial.paused, clearGeneration: initial.clearGeneration)
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
+        stack = PasteStackController(engine: engine, monitor: monitor, executor: executor)
         let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
         let pasteExecutor = executor
         panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) {
@@ -123,7 +137,11 @@ public final class AppCoordinator {
         }
         imageTextWorker = ImageTextWorker(initialRevision: initial.imageTextRevision, indexBatch: backend.indexImageTextBatch,
                                           onIndexChanged: panelViewModel.imageTextIndexChanged)
-        forwarder.attach(panelViewModel)
+        forwarder.attach(self)
+        stack.present = { [weak self] in self?.presentStack() == true }
+        stack.showSettings = { [weak self] in self?.onShowSettings() }
+        panelViewModel.onAddToStack = { [weak stack] cards in stack?.add(cards) == true }
+        panelViewModel.onVisibilityChanged = { [weak stack] in stack?.panelVisibilityChanged($0) }
         onShowSettings = { [weak self] in self?.showSettings() }
         onShowPanel = { [weak self] in self?.togglePanel() }
         panelViewModel.onResumeCapture = { [weak self] in self?.setPaused(until: nil) }
@@ -138,6 +156,7 @@ public final class AppCoordinator {
         monitor.onStateRead = { [weak self] state in
             self?.settingsWindow?.model.observeImageTextSearch(state.settings.imageTextSearch)
             self?.imageTextWorker.poll(state)
+            if let stack = self?.stack, stack.session.isOpen { stack.refresh() }
         }
         monitor.onItemCaptured = { [weak panelViewModel] _, bundleID in
             panelViewModel?.notifyAppIconCached(bundleID: bundleID)
@@ -154,8 +173,7 @@ public final class AppCoordinator {
         applySettings(settings)
         reflectPause(paused)
         _ = preparePanel()
-        do { try hotkeys.register(settings.shortcut) }
-        catch { Logger.paste.error("Global shortcut unavailable: \(error.localizedDescription)") }
+        registerShortcuts(settings)
         do { try LaunchAtLoginManager.apply(enabled: settings.launchAtLogin) }
         catch { Logger.paste.error("Login item unavailable: \(error.localizedDescription)") }
         monitor.start()
@@ -169,6 +187,69 @@ public final class AppCoordinator {
                 interval = .seconds(3600)
             }
         }
+    }
+
+    private func presentStack() -> Bool {
+        guard stack.session.phase != .closed else {
+            stackWindow?.hide(animated: stack.dismissing)
+            stackWindow = nil
+            return false
+        }
+        if stackWindow == nil {
+            stackWindow = PasteStackWindow(controller: stack, images: panelViewModel.imageCache,
+                                           positionURL: stackPositionURL)
+        }
+        return stackWindow?.show(shared: monitor.settings.showDuringScreenSharing) == true
+    }
+
+    public func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause) {
+        panelViewModel.engineDidUpdateItem(card, cause: cause)
+    }
+
+    public func engineDidChangeHistory() {
+        panelViewModel.engineDidChangeHistory()
+        stack.historyChanged()
+    }
+
+    func invokeShortcut(_ shortcut: GlobalShortcut) {
+        if let recorder = NSApp.keyWindow?.firstResponder as? ShortcutRecorder.RecorderButton, recorder.isRecording {
+            recorder.cancelRecording()
+            recorder.record?(shortcut.value(in: monitor.settings))
+            return
+        }
+        switch shortcut {
+        case .history: onShowPanel()
+        case .stack:
+            if panelViewModel.focusState.isVisible {
+                panelViewModel.addToStack()
+            } else if !NSApp.isActive {
+                stack.toggle()
+            }
+        }
+    }
+
+    private func registerStack(_ value: String?) throws {
+        try stackKeys.register(value ?? GlobalShortcut.stack.defaultValue)
+    }
+
+    private func registerShortcuts(_ settings: Settings) {
+        var warnings = [String]()
+        for action in GlobalShortcut.allCases {
+            do {
+                let value = action.value(in: settings)
+                switch action {
+                case .history: try hotkeys.register(value)
+                case .stack:
+                    try action.validate(value, against: settings)
+                    try registerStack(value)
+                }
+            } catch {
+                warnings.append("\(action.title) 快捷键不可用。\(error.localizedDescription)")
+            }
+        }
+        shortcutWarning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+        settingsWindow?.model.shortcutWarning = shortcutWarning
+        if let shortcutWarning { Logger.paste.error("\(shortcutWarning)") }
     }
 
     public func togglePanel() {
@@ -190,6 +271,7 @@ public final class AppCoordinator {
         monitor.updateSettings(settings)
         panelViewModel.applySettings(settings)
         panel?.applySettings(settings)
+        if stack.session.isOpen { stack.refresh() }
     }
 
     private func showSettings() {
@@ -198,8 +280,17 @@ public final class AppCoordinator {
         applySettings(current)
         if settingsWindow == nil {
             let model = SettingsViewModel(engine: engine, settings: current,
-                                          register: hotkeys.register, login: LaunchAtLoginManager.apply)
-            model.onSave = { [weak self] updated in self?.applySettings(updated) }
+                                          register: hotkeys.register, login: LaunchAtLoginManager.apply,
+                                          registerStack: { [weak self] in try self?.registerStack($0) })
+            model.shortcutRestorePoint = { [hotkeys, stackKeys] action in
+                (action == .history ? hotkeys : stackKeys).restorePoint()
+            }
+            model.shortcutWarning = shortcutWarning
+            model.onSave = { [weak self] updated in
+                guard let self else { return }
+                applySettings(updated)
+                if shortcutWarning != nil { registerShortcuts(updated) }
+            }
             settingsWindow = SettingsWindowController(model: model, history: clearHistory)
         }
         settingsWindow?.show()
@@ -249,10 +340,12 @@ public final class AppCoordinator {
 
     public func stop() {
         imageTextWorker.cancel()
+        stack.stop()
         monitor.stop()
         settingsWindow?.close()
         settingsWindow = nil
         hotkeys.stop()
+        stackKeys.stop()
         maintenance?.cancel()
         pauseExpiry?.cancel()
         panel?.hide(animated: false)

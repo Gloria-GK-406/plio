@@ -58,6 +58,8 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub shortcut: Option<ShortcutChange>,
     #[uniffi(default = None)]
+    pub stack_shortcut: Option<ShortcutChange>,
+    #[uniffi(default = None)]
     pub paste_mode: Option<PasteMode>,
     #[uniffi(default = None)]
     pub always_paste_plain_text: Option<bool>,
@@ -103,6 +105,9 @@ impl PasteEngine {
     }
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
         self.0.query_cards(filter)
+    }
+    pub fn live_item_ids(&self, ids: Vec<String>) -> Result<Vec<String>> {
+        self.0.live_item_ids(&ids)
     }
     pub fn list_pinboards(&self) -> Result<Vec<Pinboard>> {
         self.0.list_pinboards()
@@ -216,6 +221,7 @@ impl PasteEngine {
             sound_enabled: patch.sound_enabled,
             launch_at_login: patch.launch_at_login,
             shortcut: patch.shortcut.map(ShortcutChange::into_override),
+            stack_shortcut: patch.stack_shortcut.map(ShortcutChange::into_override),
             paste_mode: patch.paste_mode,
             always_paste_plain_text: patch.always_paste_plain_text,
             quick_paste_modifier: patch.quick_paste_modifier,
@@ -280,6 +286,69 @@ mod tests {
             before.image_text_revision + 1
         );
         assert!(engine.next_image_text_job().unwrap().is_none());
+    }
+
+    #[test]
+    fn stack_live_ids_cross_the_bridge_and_retire_on_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            PasteEngine::open(dir.path().display().to_string(), "mac".into(), None).unwrap();
+        let version = engine.monitor_state().unwrap().clear_generation;
+        let snapshot = RawClipboardSnapshot {
+            text: Some("stack".into()),
+            expected_clear_generation: Some(version),
+            ..Default::default()
+        };
+        let IngestResult::Inserted(card) = engine.ingest(snapshot.clone()).unwrap() else {
+            panic!("expected a new card");
+        };
+        let ids = vec![card.id.clone(), "missing".into()];
+        assert_eq!(engine.live_item_ids(ids.clone()).unwrap(), [card.id]);
+        engine.clear_history().unwrap();
+        assert!(engine.live_item_ids(ids).unwrap().is_empty());
+        assert!(matches!(
+            engine.ingest(snapshot).unwrap(),
+            IngestResult::Ignored(_)
+        ));
+    }
+
+    #[test]
+    fn stack_shortcut_is_independent_and_resettable() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || PasteEngine::open(dir.path().display().to_string(), "mac".into(), None).unwrap();
+        let engine = open();
+        assert_eq!(engine.get_settings().unwrap().stack_shortcut, None);
+        engine
+            .update_settings(SettingsPatch {
+                stack_shortcut: Some(ShortcutChange::Custom {
+                    value: "ctrl+cmd+k".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .update_settings(SettingsPatch {
+                shortcut: Some(ShortcutChange::Custom {
+                    value: "cmd+j".into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(engine);
+        let engine = open();
+        assert_eq!(
+            engine.get_settings().unwrap().stack_shortcut.as_deref(),
+            Some("ctrl+cmd+k")
+        );
+        let saved = engine
+            .update_settings(SettingsPatch {
+                stack_shortcut: Some(ShortcutChange::PlatformDefault),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.shortcut.as_deref(), Some("cmd+j"));
+        assert_eq!(open().get_settings().unwrap().stack_shortcut, None);
     }
 
     #[test]

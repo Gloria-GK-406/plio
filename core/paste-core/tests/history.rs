@@ -18,6 +18,77 @@ fn inserted(result: IngestResult) -> CardSummary {
 }
 
 #[test]
+fn stack_inline_text_does_not_require_blob_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "one", None).unwrap();
+    let lock = dir.path().join("blobs.lock");
+    if lock.exists() {
+        std::fs::rename(&lock, dir.path().join("previous.lock")).unwrap();
+    }
+    std::fs::create_dir(lock).unwrap();
+    let version = engine.monitor_state().unwrap().clear_generation;
+    let capture = |text: &str| RawClipboardSnapshot {
+        expected_clear_generation: Some(version),
+        ..snapshot(text, "Editor")
+    };
+    let card = inserted(engine.ingest(capture("short")).unwrap());
+    assert_eq!(card.preview_text, "short");
+    assert!(engine.ingest(capture(&"x".repeat(20_000))).is_err());
+}
+
+#[test]
+fn stack_snapshots_cannot_cross_a_clear_while_waiting_to_be_ingested() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "one", None).unwrap();
+    let other = PasteEngine::open(dir.path(), "two", None).unwrap();
+    let queued = |generation| RawClipboardSnapshot {
+        expected_clear_generation: Some(generation),
+        ..snapshot("before clear", "Editor")
+    };
+    let before = e.monitor_state().unwrap().clear_generation;
+    assert_eq!(before, 0);
+    other.clear_history().unwrap();
+    let after = e.monitor_state().unwrap().clear_generation;
+    assert_eq!(after, before + 1);
+    assert_eq!(
+        e.ingest(queued(before)).unwrap(),
+        IngestResult::Ignored(IgnoreReason::Empty)
+    );
+    assert!(
+        e.query_cards(QueryFilter::default())
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    inserted(e.ingest(queued(after)).unwrap());
+    e.set_capture_paused(Some(i64::MAX)).unwrap();
+    assert_eq!(
+        e.ingest(queued(after)).unwrap(),
+        IngestResult::Ignored(IgnoreReason::Paused)
+    );
+}
+
+#[test]
+fn stack_liveness_checks_include_pins_and_ignore_tombstones_and_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let a = inserted(e.ingest(snapshot("keep", "Editor")).unwrap()).id;
+    let b = inserted(e.ingest(snapshot("remove", "Editor")).unwrap()).id;
+    let board = e.create_pinboard("Pinned", PinboardColor::Teal).unwrap();
+    e.pin_item(&board.id, &a).unwrap();
+    e.delete_item(&a).unwrap();
+    e.delete_item(&b).unwrap();
+    let mut ids = vec![b, a.clone(), "unknown".to_owned(), a.clone()];
+    ids.extend((0..1200).map(|i| i.to_string()));
+    assert!(e.live_item_ids(&[]).unwrap().is_empty());
+    assert_eq!(e.live_item_ids(&ids).unwrap(), std::slice::from_ref(&a));
+    e.clear_history().unwrap();
+    assert_eq!(e.live_item_ids(&ids).unwrap(), std::slice::from_ref(&a));
+    e.unpin_item(&board.id, &a).unwrap();
+    assert!(e.live_item_ids(&ids).unwrap().is_empty());
+}
+
+#[test]
 fn duplicate_changes_source_and_rank_and_deleted_content_can_return() {
     let dir = tempfile::tempdir().unwrap();
     let engine = PasteEngine::open(dir.path(), "device", None).unwrap();

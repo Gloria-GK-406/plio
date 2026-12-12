@@ -22,6 +22,8 @@ struct MonitorState {
     settings: Settings,
     paused: bool,
     image_text_revision: i64,
+    #[uniffi(default = 0)]
+    clear_generation: i64,
 }
 
 #[uniffi::remote(Record)]
@@ -63,6 +65,8 @@ struct RichPayload {
 
 #[uniffi::remote(Record)]
 struct RawClipboardSnapshot {
+    #[uniffi(default = None)]
+    expected_clear_generation: Option<i64>,
     source_app_id: String,
     source_app_name: String,
     #[uniffi(default = None)]
@@ -331,6 +335,8 @@ struct Settings {
     launch_at_login: bool,
     /// None selects the host platform's default shortcut.
     shortcut: Option<String>,
+    #[uniffi(default = None)]
+    stack_shortcut: Option<String>,
     paste_mode: PasteMode,
     always_paste_plain_text: bool,
     quick_paste_modifier: QuickPasteModifier,

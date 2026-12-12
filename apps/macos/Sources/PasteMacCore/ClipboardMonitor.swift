@@ -16,8 +16,8 @@ public final class ClipboardMonitor {
     private let feedback: @MainActor () -> Void
     var onItemCaptured: (@MainActor (_ card: CardSummary, _ sourceAppID: String) -> Void)?
     var onStateRead: (@MainActor (MonitorState) -> Void)?
-    private var lastChange: Int
-    private var wasPaused: Bool
+    private(set) var lastChange: Int
+    private(set) var wasPaused: Bool
     private(set) var settings: Settings
     private var policyGeneration: UInt64 = 0
     private let activations: NotificationCenter
@@ -25,8 +25,19 @@ public final class ClipboardMonitor {
     private var activeApp: SourceApplication?
     private var pendingSource: (version: Int, app: SourceApplication)?
     private var polling: Task<Void, Never>?
+    private weak var stack: PasteStackSession?
+    private var sampling: Task<Void, Never>?
+    private var stackBaseline: Int?
+    private var awaitingData: (version: Int, source: SourceApplication, deadline: ContinuousClock.Instant)?
+    private(set) var clearGeneration: Int64
+    private var captureEpoch: UInt64 = 0
+    private var ingestTail: Task<IngestResult?, Error>?
+    private var pendingBytes = 0
+    private var pendingCount = 0
+    var onActivation: (@MainActor () -> Void)?
 
     init(board: NSPasteboard, engine: PasteEngine, icons: AppIconCache, settings: Settings, paused: Bool = false,
+         clearGeneration: Int64 = 0,
          source: @escaping @MainActor () -> SourceApplication = SourceApplication.frontmost,
          activations: NotificationCenter = NSWorkspace.shared.notificationCenter,
          feedback: @escaping @MainActor () -> Void = { SoundFeedback.copy.play() }) {
@@ -37,6 +48,7 @@ public final class ClipboardMonitor {
         self.feedback = feedback
         self.activations = activations
         self.settings = settings
+        self.clearGeneration = clearGeneration
         wasPaused = paused
         lastChange = board.changeCount
     }
@@ -52,6 +64,7 @@ public final class ClipboardMonitor {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.recordActivation(app.map(SourceApplication.init(running:)) ?? self.source(), at: self.board.changeCount)
+                self.onActivation?()
             }
         }
         polling = Task { [weak self] in
@@ -67,6 +80,8 @@ public final class ClipboardMonitor {
 
     func stop() {
         policyGeneration &+= 1
+        captureEpoch &+= 1
+        collect(for: nil)
         polling?.cancel()
         polling = nil
         if let activationObserver { activations.removeObserver(activationObserver) }
@@ -84,26 +99,79 @@ public final class ClipboardMonitor {
         // A write already present at activation can belong to either application.
         let ids: Set = [previous.id.lowercased(), next.id.lowercased()]
         guard !settings.ignoredApps.contains(where: { ids.contains($0.lowercased()) }) else {
-            lastChange = version
-            pendingSource = nil
+            discardAmbiguousVersion(version)
             return
         }
         if pendingSource?.version != version { pendingSource = (version, previous) }
     }
 
-    func recordInternalWrite(_ changeCount: Int) { lastChange = changeCount }
+    private func discardAmbiguousVersion(_ version: Int) {
+        lastChange = version
+        pendingSource = nil
+        awaitingData = nil
+        stack?.pause("已忽略此次复制，队列已暂停")
+    }
+
+    func recordInternalWrite(_ changeCount: Int) {
+        lastChange = changeCount
+        awaitingData = nil
+    }
+
+    var canReplaceCurrentCopy: Bool { lastChange == board.changeCount && pendingCount == 0 }
+
+    // A paused queue and the last undo still need deletion and clear notifications.
+    func collect(for active: PasteStackSession?) {
+        let shouldSample = active?.phase == .running
+        if stack === active, (sampling != nil) == shouldSample { return }
+        sampling?.cancel()
+        sampling = nil
+        stackBaseline = nil
+        awaitingData = nil
+        stack = active
+        guard shouldSample else { return }
+        stackBaseline = board.changeCount
+        sampling = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(20), tolerance: .milliseconds(3)) }
+                catch { return }
+                self?.sampleStack()
+            }
+        }
+    }
+
+    func sampleStack() {
+        guard sampling != nil, !wasPaused, board.changeCount != lastChange else { return }
+        _ = captureCurrentChange()
+    }
+
+    func invalidatePendingCaptures() {
+        captureEpoch &+= 1
+        policyGeneration &+= 1
+        pendingSource = nil
+        awaitingData = nil
+        lastChange = board.changeCount
+    }
+
     func updateSettings(_ settings: Settings) {
         policyGeneration &+= 1
-        if self.settings.ignoredApps != settings.ignoredApps, let pending = pendingSource {
-            if pending.version == board.changeCount { lastChange = pending.version }
-            pendingSource = nil
-        }
+        let policyChanged = self.settings.ignoredApps != settings.ignoredApps
+            || self.settings.ignoreConcealed != settings.ignoreConcealed
+            || self.settings.ignoreTransient != settings.ignoreTransient
+            || self.settings.maxItemBytes != settings.maxItemBytes
         self.settings = settings
+        guard policyChanged else { return }
+        let version = board.changeCount
+        if pendingSource?.version == version || awaitingData?.version == version {
+            discardAmbiguousVersion(version)
+        }
     }
 
     func observePause(_ paused: Bool) {
         policyGeneration &+= 1
-        if paused != wasPaused { lastChange = board.changeCount }
+        if paused != wasPaused {
+            invalidatePendingCaptures()
+            if paused { stack?.pause("记录已暂停") }
+        }
         wasPaused = paused
     }
 
@@ -115,36 +183,97 @@ public final class ClipboardMonitor {
         guard !Task.isCancelled, generation == policyGeneration else { return nil }
         updateSettings(state.settings)
         observePause(state.paused)
+        if clearGeneration != state.clearGeneration {
+            clearGeneration = state.clearGeneration
+            invalidatePendingCaptures()
+            stack?.end()
+        }
         onStateRead?(state)
-        return try await captureCurrentChange()
-    }
-
-    private func captureCurrentChange() async throws -> IngestResult? {
-        let version = board.changeCount
-        guard version != lastChange else { return nil }
         if wasPaused {
-            lastChange = version
+            guard board.changeCount != lastChange else { return nil }
+            lastChange = board.changeCount
             return .ignored(.paused)
         }
+        return try await captureCurrentChange()?.value
+    }
+
+    private func captureCurrentChange() -> Task<IngestResult?, Error>? {
+        let version = board.changeCount
+        guard version != lastChange else { return nil }
         let app = source()
         if activeApp != nil { recordActivation(app, at: version) }
         guard version != lastChange else { return nil }
-        lastChange = version
+        guard canReadVersion(version, source: app) else { return nil }
         let owner = pendingSource.flatMap { $0.version == version ? $0.app : nil } ?? app
+        lastChange = version
         pendingSource = nil
-        guard let snapshot = stableSnapshot(from: owner, frontmost: app, version: version) else { return nil }
-        let result = try await Self.ingest(snapshot, with: engine)
-        notifyCaptured(result, from: owner)
-        return result
+        guard var snapshot = stableSnapshot(from: owner, frontmost: app, version: version) else { return nil }
+        snapshot.expectedClearGeneration = clearGeneration
+        return enqueue(snapshot, owner: owner, version: version)
+    }
+
+    // A producer can clear and populate a single version on different run loop turns.
+    private func canReadVersion(_ version: Int, source: SourceApplication) -> Bool {
+        if let waiting = awaitingData, waiting.version == version, !waiting.source.sameProcess(as: source) {
+            discardAmbiguousVersion(version)
+            return false
+        }
+        if sampling != nil, board.types?.isEmpty != false {
+            if awaitingData?.version != version { awaitingData = (version, source, .now + .milliseconds(100)) }
+            if let pending = awaitingData, ContinuousClock.now < pending.deadline { return false }
+        }
+        awaitingData = nil
+        return true
+    }
+
+    private func enqueue(_ snapshot: RawClipboardSnapshot, owner: SourceApplication,
+                         version: Int) -> Task<IngestResult?, Error>? {
+        let size = snapshot.bufferedBytes
+        guard pendingCount < 32, pendingCount == 0 || pendingBytes + size <= 64 * 1024 * 1024 else {
+            stack?.pause("请检查队列，可能有内容未加入")
+            return nil
+        }
+        let position = stack?.trackCapture(collecting: sampling != nil && stackBaseline != version)
+        let previous = ingestTail
+        let epoch = captureEpoch
+        pendingCount += 1
+        pendingBytes += size
+        let task = Task<IngestResult?, Error> { [weak self] in
+            _ = await previous?.result
+            guard let self else { return nil }
+            defer {
+                pendingCount -= 1
+                pendingBytes -= size
+                if pendingCount == 0 { ingestTail = nil }
+            }
+            return try await commit(snapshot, from: owner, epoch: epoch, position: position)
+        }
+        ingestTail = task
+        return task
+    }
+
+    private func commit(_ snapshot: RawClipboardSnapshot, from owner: SourceApplication,
+                        epoch: UInt64, position: UInt64?) async throws -> IngestResult? {
+        guard epoch == captureEpoch else { return nil }
+        do {
+            let result = try await Self.ingest(snapshot, with: engine)
+            guard epoch == captureEpoch else { return nil }
+            if let position { stack?.resolve(position, result: result) }
+            notifyCaptured(result, from: owner)
+            return result
+        } catch {
+            if let position { stack?.resolve(position, result: nil) }
+            throw error
+        }
     }
 
     private func stableSnapshot(from owner: SourceApplication, frontmost: SourceApplication, version: Int) -> RawClipboardSnapshot? {
         let value = board.changeCount == version ? snapshot(from: owner) : nil
         let after = source()
         let finalVersion = board.changeCount
-        guard finalVersion == version, after.id == frontmost.id, after.pid == frontmost.pid else {
+        guard finalVersion == version, after.sameProcess(as: frontmost) else {
             // Consume the ambiguous version even if its activation notification arrives after this poll.
-            lastChange = finalVersion
+            discardAmbiguousVersion(finalVersion)
             return nil
         }
         return value
@@ -172,6 +301,9 @@ public final class ClipboardMonitor {
         let types = Set(items.flatMap(\.types)).union(board.types ?? [])
         guard !types.contains(.pasteSelfOrigin) else { return nil }
         var value = RawClipboardSnapshot(sourceAppId: app.id, sourceAppName: app.name)
+        guard !settings.ignoredApps.contains(where: { $0.caseInsensitiveCompare(app.id) == .orderedSame }) else {
+            return value
+        }
         value.concealed = !types.isDisjoint(with: Self.concealedTypes)
         value.transient = types.contains(.init("org.nspasteboard.TransientType"))
         value.autoGenerated = types.contains(.init("org.nspasteboard.AutoGeneratedType"))
@@ -205,5 +337,18 @@ public final class ClipboardMonitor {
                                                          .init(UTType.gif.identifier), .init(UTType.webP.identifier)]
         if let type = board.availableType(from: imageTypes) { value.image = board.data(forType: type) }
         value.text = text.flatMap { $0.isEmpty ? nil : $0 } ?? board.string(forType: .URL)
+    }
+}
+
+private extension SourceApplication {
+    func sameProcess(as other: SourceApplication) -> Bool {
+        id == other.id && pid == other.pid
+    }
+}
+
+private extension RawClipboardSnapshot {
+    var bufferedBytes: Int {
+        let textBytes = (text?.utf8.count ?? 0) + (rich?.data.count ?? 0)
+        return files.reduce(textBytes + (image?.count ?? 0)) { $0 + $1.utf8.count }
     }
 }
