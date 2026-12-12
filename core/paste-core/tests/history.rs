@@ -986,50 +986,23 @@ fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
 }
 
 #[test]
-fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
+fn vacuum_preserves_fts_identity_after_deletions() {
     let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let insert = |text| inserted(e.ingest(snapshot(text, "Editor")).unwrap()).id;
+    let first = insert("first entry");
+    let second = insert("deleted second");
+    let third = insert("third entry");
+    e.delete_item(&second).unwrap();
     let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("fixtures/schema_v1.sql"))
+    db.execute("DELETE FROM items WHERE id=?", [&first])
         .unwrap();
-    db.execute(
-        "UPDATE config SET settings='{\"sound_enabled\":true}', paused_until=123",
-        [],
-    )
-    .unwrap();
-    for (n, text) in [
-        (5, "first entry"),
-        (17, "deleted second"),
-        (31, "third entry"),
-    ] {
-        db.execute("INSERT INTO items(rowid,id,kind,fingerprint,preview_text,search_text,meta_json,inline_text,source_app_id,source_app_name,byte_size,created_at,updated_at,deleted_at,origin_device_id)
-            VALUES (?1,?2,'text',randomblob(32),?2,?2,'{\"kind\":\"text\",\"characters\":11,\"lines\":1,\"rich_format\":null}',?2,'app','App',11,1,2,?3,'old')", rusqlite::params![n,text,(n == 17).then_some(3)]).unwrap();
-    }
-    let e = PasteEngine::open(dir.path(), "new", None).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        6
-    );
-    assert!(e.get_settings().unwrap().sound_enabled);
-    assert_eq!(
-        db.query_row("SELECT paused_until FROM config", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        123
-    );
-    assert_eq!(
-        db.query_row("SELECT seq FROM items WHERE deleted_at=3", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        17
-    );
-    db.execute("DELETE FROM items WHERE seq=5", []).unwrap();
     db.execute_batch("VACUUM").unwrap();
-    assert_eq!(search(&e, "third")[0].id, "third entry");
+    assert_eq!(search(&e, "third")[0].id, third);
     assert!(search(&e, "first").is_empty());
     assert!(search(&e, "second").is_empty());
     assert_eq!(
-        e.load_item_detail("third entry").unwrap(),
+        e.load_item_detail(&third).unwrap(),
         ItemDetail::Text {
             text: "third entry".into(),
             rich: None
@@ -1156,38 +1129,6 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
 }
 
 #[test]
-fn migrates_v2_search_text_to_exclude_source_app_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    // v2 and v3 share the table layout. v2 appended the source name to search_text.
-    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
-    db.execute_batch(r#"
-        PRAGMA user_version=2;
-        INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,
-            byte_size,created_at,updated_at,origin_device_id) VALUES
-        ('text','text',randomblob(32),'alpha payload','alpha payload'||char(10)||'t3 code',
-            '{"kind":"text","characters":13,"lines":1,"rich_format":null}','t3 code','T3 Code',13,1,1,'mac'),
-        ('link','link',randomblob(32),'https://example.org/guide',
-            'https://example.org/guide'||char(10)||'t3 code'||char(10)||'awesome title',
-            '{"kind":"link","domain":"example.org","path":"/guide","title":"Awesome Title","favicon_blob_hash":null}',
-            't3 code','T3 Code',25,2,2,'mac');
-    "#).unwrap();
-    drop(db);
-
-    let reopened = PasteEngine::open(dir.path(), "device", None).unwrap();
-    assert!(search(&reopened, "t3 code").is_empty());
-    assert_eq!(search(&reopened, "alpha").len(), 1);
-    assert_eq!(search(&reopened, "awesome title")[0].id, "link");
-    let by_app = reopened
-        .query_cards(QueryFilter {
-            source_app_ids: vec!["t3 code".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(by_app.items.len(), 2);
-}
-
-#[test]
 fn storage_stats_tracks_history_excludes_app_icons_and_compacts_on_clear() {
     let dir = tempfile::tempdir().unwrap();
     let e = PasteEngine::open(dir.path(), "device", None).unwrap();
@@ -1247,4 +1188,545 @@ fn storage_stats_tracks_history_excludes_app_icons_and_compacts_on_clear() {
         cleared.total_bytes,
         baseline.total_bytes
     );
+}
+
+#[test]
+fn pinned_content_survives_clear_and_paste_until_last_membership_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let card = inserted(engine.ingest(snapshot("payload", "Editor")).unwrap());
+    let board = engine
+        .create_pinboard(" Work ", PinboardColor::Blue)
+        .unwrap();
+    assert_eq!(board.name, "Work");
+    assert!(engine.pin_item(&board.id, &card.id).unwrap());
+    assert!(!engine.pin_item(&board.id, &card.id).unwrap());
+    engine
+        .rename_item(&card.id, Some(" 客户资料 ".into()))
+        .unwrap();
+    engine.clear_history().unwrap();
+    engine.record_item_pasted(&card.id).unwrap();
+    assert_eq!(engine.get_storage_stats().unwrap().item_count, 0);
+    for term in ["客", "资料", "户资料"] {
+        let page = engine
+            .query_cards(QueryFilter {
+                scope: QueryScope::Pinboard {
+                    id: board.id.clone(),
+                },
+                query: Some(term.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].pinboard_ids, std::slice::from_ref(&board.id));
+        assert!(!page.items[0].in_history);
+        assert_eq!(page.items[0].custom_title.as_deref(), Some("客户资料"));
+    }
+    engine.unpin_item(&board.id, &card.id).unwrap();
+    assert!(matches!(
+        engine.load_item_detail(&card.id),
+        Err(PasteError::NotFound)
+    ));
+}
+
+#[test]
+fn protected_removal_checks_the_last_reference_at_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let other = PasteEngine::open(dir.path(), "writer", None).unwrap();
+    let card = inserted(engine.ingest(snapshot("retained", "Editor")).unwrap());
+    let first = engine
+        .create_pinboard("原分组", PinboardColor::Teal)
+        .unwrap();
+    let second = engine
+        .create_pinboard("新分组", PinboardColor::Red)
+        .unwrap();
+    // The UI already showed a pin which could not be saved.
+    assert!(engine.remove_item_reference(&card.id, None, true).is_err());
+    assert_eq!(search(&engine, "retained").len(), 1);
+    engine.pin_item(&first.id, &card.id).unwrap();
+    engine.remove_item_reference(&card.id, None, true).unwrap();
+    engine.pin_item(&second.id, &card.id).unwrap();
+    other.unpin_item(&second.id, &card.id).unwrap();
+    assert!(
+        engine
+            .remove_item_reference(&card.id, Some(&first.id), true)
+            .is_err()
+    );
+    engine.run_maintenance_gc().unwrap();
+    let page = engine
+        .query_cards(QueryFilter {
+            scope: QueryScope::Pinboard {
+                id: first.id.clone(),
+            },
+            query: Some("retained".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].pinboard_ids, std::slice::from_ref(&first.id));
+    engine.pin_item(&second.id, &card.id).unwrap();
+    engine
+        .remove_item_reference(&card.id, Some(&first.id), true)
+        .unwrap();
+    engine
+        .remove_item_reference(&card.id, Some(&second.id), false)
+        .unwrap();
+    assert!(matches!(
+        engine.load_item_detail(&card.id),
+        Err(PasteError::NotFound)
+    ));
+}
+
+#[test]
+fn reopening_preserves_manual_order_hidden_items_and_normalized_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let a = inserted(e.ingest(snapshot("first", "Editor")).unwrap()).id;
+    let b = inserted(e.ingest(snapshot("second", "Editor")).unwrap()).id;
+    let order = [a, b];
+    let board = e
+        .create_pinboard_with_items("资料", PinboardColor::Blue, &order)
+        .unwrap();
+    for id in &order {
+        e.rename_item(id, Some("İx".into())).unwrap();
+    }
+    e.delete_item(&order[0]).unwrap();
+    drop(e);
+
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
+    let hits = search(&e, "İx");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, order[1]);
+    assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
+    let group = e
+        .query_cards(QueryFilter {
+            scope: QueryScope::Pinboard { id: board.id },
+            query: Some("İx".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        group.items.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+        order
+    );
+    e.rename_item(&order[1], None).unwrap();
+    assert!(search(&e, "İx").is_empty());
+    e.rename_item(&order[1], Some("İstanbul".into())).unwrap();
+    assert_eq!(search(&e, "İstanbul").len(), 1);
+}
+
+#[test]
+fn short_title_search_uses_the_same_unicode_case_as_the_body_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let card = inserted(engine.ingest(snapshot("original", "Editor")).unwrap());
+    let board = engine
+        .create_pinboard_with_item("收藏", PinboardColor::Purple, Some(&card.id))
+        .unwrap();
+    engine
+        .rename_item(&card.id, Some("ÉCOLE ДОМ".into()))
+        .unwrap();
+    engine.clear_history().unwrap();
+    drop(engine);
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    for term in ["é", "Éc", "éco", "до", "дом"] {
+        assert!(search(&engine, term).is_empty());
+        for scope in [
+            QueryScope::All,
+            QueryScope::Pinboard {
+                id: board.id.clone(),
+            },
+        ] {
+            let page = engine
+                .query_cards(QueryFilter {
+                    scope,
+                    query: Some(term.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.items.len(), 1, "{term}");
+            assert_eq!(page.items[0].custom_title.as_deref(), Some("ÉCOLE ДОМ"));
+        }
+    }
+    assert_eq!(
+        engine.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: "original".into(),
+            rich: None
+        }
+    );
+}
+
+#[test]
+fn board_order_membership_pagination_and_reingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    assert!(e.create_pinboard("  ", PinboardColor::Red).is_err());
+    assert!(
+        e.create_pinboard(&"蓝".repeat(25), PinboardColor::Red)
+            .is_err()
+    );
+    let a = e.create_pinboard("甲", PinboardColor::Red).unwrap();
+    let b = e.create_pinboard("乙", PinboardColor::Blue).unwrap();
+    let c = e.create_pinboard("丙", PinboardColor::Purple).unwrap();
+    assert!(e.update_pinboard(&b.id, Some(" ".into()), None).is_err());
+    let updated = e
+        .update_pinboard(&b.id, Some(" 测试 ".into()), Some(PinboardColor::Pink))
+        .unwrap();
+    assert_eq!(
+        (updated.name.as_str(), updated.color),
+        ("测试", PinboardColor::Pink)
+    );
+    e.reorder_pinboards(vec![b.id.clone(), "absent".into(), b.id.clone()])
+        .unwrap();
+    let boards = e.list_pinboards().unwrap();
+    assert_eq!(
+        boards
+            .iter()
+            .map(|b| (&b.id, b.position))
+            .collect::<Vec<_>>(),
+        [(&b.id, 0), (&a.id, 1), (&c.id, 2)]
+    );
+    let first = inserted(e.ingest(snapshot("one", "Editor")).unwrap());
+    let second = inserted(e.ingest(snapshot("two", "Editor")).unwrap());
+    assert!(e.pin_item("absent", &first.id).is_err());
+    assert!(e.pin_item(&a.id, "absent").is_err());
+    for id in [&first.id, &second.id] {
+        e.pin_item(&a.id, id).unwrap();
+    }
+    e.pin_item(&b.id, &first.id).unwrap();
+    let group = |cursor| {
+        e.query_cards(QueryFilter {
+            scope: QueryScope::Pinboard { id: a.id.clone() },
+            limit: 1,
+            cursor,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    assert_eq!(group(None).items[0].id, second.id);
+    e.move_pinboard_item(&a.id, &second.id, u32::MAX).unwrap();
+    let page = group(None);
+    assert_eq!(page.items[0].id, first.id);
+    assert_eq!(page.items[0].pinboard_ids, [b.id.clone(), a.id.clone()]);
+    assert!(matches!(
+        page.next_cursor,
+        Some(CardCursor::Pinboard { .. })
+    ));
+    let last = group(page.next_cursor);
+    assert_eq!(last.items[0].id, second.id);
+    assert!(last.next_cursor.is_none());
+    assert_eq!(
+        e.rename_item(&first.id, Some("名".repeat(130)))
+            .unwrap()
+            .custom_title,
+        Some("名".repeat(120))
+    );
+    e.delete_item(&first.id).unwrap();
+    assert_eq!(
+        e.query_cards(QueryFilter {
+            scope: QueryScope::All,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .len(),
+        2
+    );
+    let IngestResult::Bumped(back) = e.ingest(snapshot("one", "Notes")).unwrap() else {
+        panic!("expected bump")
+    };
+    assert_eq!(back.pinboard_ids, [b.id.clone(), a.id.clone()]);
+    assert!(back.in_history);
+    assert_eq!(back.custom_title, Some("名".repeat(120)));
+    assert_eq!(
+        e.query_cards(QueryFilter::default()).unwrap().items[0].id,
+        first.id
+    );
+    assert_eq!(
+        e.rename_item(&first.id, Some("  ".into()))
+            .unwrap()
+            .custom_title,
+        None
+    );
+    e.clear_history().unwrap();
+    e.delete_pinboard(&a.id).unwrap();
+    assert!(e.load_item_detail(&first.id).is_ok());
+    assert!(matches!(
+        e.load_item_detail(&second.id),
+        Err(PasteError::NotFound)
+    ));
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 1);
+    e.delete_item_permanently(&first.id).unwrap();
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 0);
+    assert!(
+        e.query_cards(QueryFilter {
+            scope: QueryScope::All,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .is_empty()
+    );
+}
+
+#[test]
+fn expiry_protects_pinned_blobs_until_the_last_membership_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    let data = "payload".repeat(25000);
+    let card = inserted(e.ingest(snapshot(&data, "Mail")).unwrap());
+    let b = e.create_pinboard("永久", PinboardColor::Green).unwrap();
+    e.pin_item(&b.id, &card.id).unwrap();
+    let hash: String = db
+        .query_row(
+            "SELECT payload_blob_hash FROM items WHERE id=?",
+            [&card.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let path = dir.path().join("blobs").join(&hash[..2]).join(&hash);
+    db.execute("UPDATE items SET updated_at=1", []).unwrap();
+    e.run_maintenance_gc().unwrap();
+    assert_eq!(e.get_storage_stats().unwrap().item_count, 0);
+    assert!(path.exists());
+    assert_eq!(e.list_source_apps().unwrap()[0].name, "Mail");
+    e.unpin_item(&b.id, &card.id).unwrap();
+    e.run_maintenance_gc().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn creating_a_board_with_a_missing_card_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    assert!(
+        e.create_pinboard_with_item("草稿", PinboardColor::Pink, Some("missing"))
+            .is_err()
+    );
+    assert!(e.list_pinboards().unwrap().is_empty());
+    let card = inserted(e.ingest(snapshot("draft", "Editor")).unwrap());
+    let board = e
+        .create_pinboard_with_item("草稿", PinboardColor::Pink, Some(&card.id))
+        .unwrap();
+    assert_eq!(board.item_count, 1);
+    assert_eq!(
+        e.query_cards(QueryFilter::default()).unwrap().items[0].pinboard_ids,
+        [board.id]
+    );
+}
+
+fn assert_tombstone_recapture_forgets_title(snap: RawClipboardSnapshot, remove_thumbnail: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "test", None).unwrap();
+    let card = inserted(e.ingest(snap.clone()).unwrap());
+    e.rename_item(&card.id, Some("旧收藏标题".into())).unwrap();
+    assert_eq!(search(&e, "收藏标").len(), 1);
+    e.delete_item_permanently(&card.id).unwrap();
+    if remove_thumbnail {
+        std::fs::remove_file(card.thumbnail_path.as_ref().unwrap()).unwrap();
+    }
+    let recaptured = inserted(e.ingest(snap).unwrap());
+    assert_eq!(recaptured.id, card.id);
+    assert_eq!(recaptured.custom_title, None);
+    assert!(search(&e, "收藏标").is_empty());
+    if let Some(path) = recaptured.thumbnail_path {
+        assert!(path.is_file());
+    }
+}
+
+fn tombstone_image() -> RawClipboardSnapshot {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(2, 3)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    RawClipboardSnapshot {
+        image: Some(png.into_inner()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn tombstone_recapture_text_forgets_title() {
+    assert_tombstone_recapture_forgets_title(snapshot("正文", "Editor"), false);
+}
+
+#[test]
+fn tombstone_recapture_reused_thumbnail_forgets_title() {
+    assert_tombstone_recapture_forgets_title(tombstone_image(), false);
+}
+
+#[test]
+fn tombstone_recapture_rebuilt_thumbnail_forgets_title() {
+    assert_tombstone_recapture_forgets_title(tombstone_image(), true);
+}
+
+#[test]
+fn delete_if_empty_observes_other_handle_and_preserves_pinned_only_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let reader = PasteEngine::open(dir.path(), "reader", None).unwrap();
+    let writer = PasteEngine::open(dir.path(), "writer", None).unwrap();
+    let target = reader.create_pinboard("目标", PinboardColor::Pink).unwrap();
+    let source = reader.create_pinboard("临时", PinboardColor::Red).unwrap();
+    assert_eq!(target.item_count, 0);
+    let card = inserted(writer.ingest(snapshot("原文", "Editor")).unwrap());
+    writer.pin_item(&source.id, &card.id).unwrap();
+    writer.delete_item(&card.id).unwrap();
+    writer.pin_item(&target.id, &card.id).unwrap();
+    writer.unpin_item(&source.id, &card.id).unwrap();
+
+    let result = reader.delete_pinboard_if_empty(&target.id).unwrap();
+    let expected = Pinboard {
+        item_count: 1,
+        ..target.clone()
+    };
+    assert_eq!(
+        result,
+        DeletePinboardResult::NotEmpty {
+            board: expected.clone()
+        }
+    );
+    assert_eq!(reader.list_pinboards().unwrap(), [expected, source.clone()]);
+    assert_eq!(
+        reader.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: "原文".into(),
+            rich: None
+        }
+    );
+    assert_eq!(
+        reader.delete_pinboard_if_empty(&source.id).unwrap(),
+        DeletePinboardResult::Deleted
+    );
+    assert!(matches!(
+        reader.delete_pinboard_if_empty(&source.id),
+        Err(PasteError::NotFound)
+    ));
+    reader.delete_pinboard(&target.id).unwrap();
+    assert!(matches!(
+        reader.load_item_detail(&card.id),
+        Err(PasteError::NotFound)
+    ));
+}
+
+#[test]
+fn batch_pins_preserve_selection_order_existing_positions_and_gray_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "batch", None).unwrap();
+    let ids = ["a", "b", "c", "d"]
+        .map(|value| inserted(engine.ingest(snapshot(value, "Editor")).unwrap()).id);
+    let a = engine
+        .create_pinboard_with_items("A", PinboardColor::Gray, &ids[2..])
+        .unwrap();
+    let b = engine.create_pinboard("B", PinboardColor::Green).unwrap();
+    let pin = || CardBatchAction::SetPinboards {
+        add_to: vec![a.id.clone(), b.id.clone()],
+        remove_from: vec![],
+        require_retained: vec![],
+    };
+    let ordered = |scope| {
+        engine
+            .query_cards(QueryFilter {
+                scope,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    let scope = |board: &Pinboard| QueryScope::Pinboard {
+        id: board.id.clone(),
+    };
+    assert!(engine.apply_card_batch(&ids, pin()).unwrap());
+    assert!(!engine.apply_card_batch(&ids, pin()).unwrap());
+    assert_eq!(ordered(scope(&a)), ids);
+    assert_eq!(ordered(scope(&b)), ids);
+    let moved = [ids[2].clone(), ids[0].clone()];
+    engine
+        .apply_card_batch(
+            &moved,
+            CardBatchAction::Move {
+                pinboard_id: a.id.clone(),
+                to_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(ordered(scope(&a)), [1, 2, 0, 3].map(|i| ids[i].clone()));
+    engine.record_items_pasted(&ids).unwrap();
+    assert_eq!(ordered(QueryScope::History), ids);
+    assert_eq!(ordered(scope(&a)), [1, 2, 0, 3].map(|i| ids[i].clone()));
+    assert_eq!(
+        engine.list_pinboards().unwrap()[0].color,
+        PinboardColor::Gray
+    );
+}
+
+#[test]
+fn batch_failures_roll_back_titles_references_and_permanent_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "batch", None).unwrap();
+    let ids = ["one", "two"].map(|value| inserted(e.ingest(snapshot(value, "App")).unwrap()).id);
+    let missing = ["gone".to_owned(), ids[0].clone()];
+    assert!(
+        e.create_pinboard_with_items("Bad", PinboardColor::Red, &missing)
+            .is_err()
+    );
+    assert!(e.list_pinboards().unwrap().is_empty());
+    let a = e.create_pinboard("A", PinboardColor::Blue).unwrap();
+    let pin = |to: Vec<String>, from: Vec<String>, protected: Vec<String>| {
+        CardBatchAction::SetPinboards {
+            add_to: to,
+            remove_from: from,
+            require_retained: protected,
+        }
+    };
+    assert!(
+        e.apply_card_batch(&missing, pin(vec![a.id.clone()], vec![], vec![]))
+            .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 0);
+    e.apply_card_batch(&ids, pin(vec![a.id.clone()], vec![], vec![]))
+        .unwrap();
+    e.apply_card_batch(
+        &ids,
+        CardBatchAction::RemoveFromHistory {
+            require_retained: ids.to_vec(),
+        },
+    )
+    .unwrap();
+    assert!(
+        e.query_cards(QueryFilter::default())
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        e.apply_card_batch(&ids, pin(vec![], vec![a.id.clone()], vec![ids[0].clone()]))
+            .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
+    let b = e.create_pinboard("B", PinboardColor::Orange).unwrap();
+    e.apply_card_batch(
+        &ids,
+        pin(vec![b.id.clone()], vec![a.id.clone()], ids.to_vec()),
+    )
+    .unwrap();
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 2);
+    assert!(
+        e.apply_card_batch(
+            &[ids[0].clone(), "gone".into()],
+            CardBatchAction::DeletePermanently
+        )
+        .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 2);
+    e.apply_card_batch(&ids, CardBatchAction::DeletePermanently)
+        .unwrap();
+    assert!(e.load_item_detail(&ids[0]).is_err());
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 0);
 }

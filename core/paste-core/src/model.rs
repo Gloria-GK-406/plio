@@ -108,6 +108,10 @@ impl CardMetadata {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardSummary {
+    pub custom_title: Option<String>,
+    pub pinboard_ids: Vec<String>,
+    /// An all-records view needs this to distinguish unpinning from losing the last reference.
+    pub in_history: bool,
     pub id: String,
     pub kind: ItemKind,
     pub preview_text: String,
@@ -172,13 +176,77 @@ pub enum IngestResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardCursor {
-    pub updated_at: i64,
+pub enum CardCursor {
+    Recent {
+        updated_at: i64,
+        id: String,
+    },
+    Pinboard {
+        position: i64,
+        added_at: i64,
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QueryScope {
+    #[default]
+    History,
+    Pinboard {
+        id: String,
+    },
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinboardColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+    Gray,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardBatchAction {
+    SetPinboards {
+        add_to: Vec<String>,
+        remove_from: Vec<String>,
+        require_retained: Vec<String>,
+    },
+    RemoveFromHistory {
+        require_retained: Vec<String>,
+    },
+    DeletePermanently,
+    Move {
+        pinboard_id: String,
+        to_index: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinboard {
     pub id: String,
+    pub name: String,
+    pub color: PinboardColor,
+    pub position: i64,
+    pub item_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletePinboardResult {
+    Deleted,
+    NotEmpty { board: Pinboard },
 }
 
 #[derive(Debug, Clone)]
 pub struct QueryFilter {
+    pub scope: QueryScope,
     pub query: Option<String>,
     pub kinds: Vec<ItemKind>,
     pub source_app_ids: Vec<String>,
@@ -188,6 +256,7 @@ pub struct QueryFilter {
 impl Default for QueryFilter {
     fn default() -> Self {
         Self {
+            scope: QueryScope::History,
             query: None,
             kinds: Vec::new(),
             source_app_ids: Vec::new(),
@@ -413,6 +482,8 @@ pub enum PasteError {
     Storage(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("unsupported database schema version {0}")]
+    UnsupportedSchema(i64),
 }
 impl From<rusqlite::Error> for PasteError {
     fn from(e: rusqlite::Error) -> Self {

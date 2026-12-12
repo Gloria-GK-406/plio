@@ -1,3 +1,5 @@
+mod support;
+
 use paste_core::*;
 use std::io::Cursor;
 
@@ -322,60 +324,22 @@ fn stale_results_cannot_cross_revocation_revival_or_clear_on_another_handle() {
 }
 
 #[test]
-fn version_five_requeues_the_old_contentless_index_without_losing_images() {
+fn reopening_keeps_indexed_images_searchable_across_the_fts_window() {
     let dir = tempfile::tempdir().unwrap();
-    let open = || PasteEngine::open(dir.path(), "mac", None).unwrap();
-    let engine = open();
+    let engine = support::seed_images(dir.path(), 300);
     enable(&engine, true);
-    engine.ingest(image(129)).unwrap();
-    let old = engine.next_image_text_job().unwrap().unwrap();
+    for _ in 0..300 {
+        let job = engine.next_image_text_job().unwrap().unwrap();
+        assert!(engine.finish_image_text(&job, Some("预算 report")).unwrap());
+    }
+    let revision = engine.monitor_state().unwrap().image_text_revision;
     drop(engine);
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(
-        "
-        UPDATE items SET image_text_state='indexed';
-        INSERT INTO image_text_fts(rowid,terms) SELECT seq,'65 78 61 6d 70 6c 65' FROM items;
-        PRAGMA user_version=5;",
-    )
-    .unwrap();
-    let engine = open();
-    assert!(engine.get_settings().unwrap().image_text_search);
-    let pending = engine.next_image_text_job().unwrap().unwrap();
-    assert_eq!(pending.id, old.id);
-    assert_eq!(pending.blob_hash, old.blob_hash);
-    assert!(!engine.finish_image_text(&old, Some("stale")).unwrap());
-    assert!(
-        engine
-            .finish_image_text(&pending, Some("example 例子"))
-            .unwrap()
-    );
-    drop(engine);
-    let engine = open();
-    assert_eq!(find(&engine, "example")[0].id, old.id);
-    assert_eq!(find(&engine, "例子")[0].id, old.id);
-    assert!(engine.next_image_text_job().unwrap().is_none());
-}
 
-#[test]
-fn version_four_keeps_indexed_images_searchable_across_the_fts_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
-    db.execute_batch(include_str!("../src/schema_v4.sql"))
-        .unwrap();
-    db.execute_batch(
-        r#"
-        UPDATE config SET settings='{"image_text_search":true}';
-        WITH RECURSIVE images(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM images WHERE n<300)
-        INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,
-            source_app_name,byte_size,created_at,updated_at,origin_device_id,image_text_state)
-        SELECT n,'image',randomblob(32),'10 × 10','10 × 10'||char(10)||'预算 report '||n,
-            '{"kind":"image","width":10,"height":10,"format":"png"}',
-            'camera','Camera',100,n,n,'mac','indexed' FROM images;
-    "#,
-    )
-    .unwrap();
     let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    assert_eq!(
+        engine.monitor_state().unwrap().image_text_revision,
+        revision
+    );
     let mut filter = QueryFilter {
         query: Some("预算".into()),
         limit: 47,
@@ -398,42 +362,38 @@ fn version_four_keeps_indexed_images_searchable_across_the_fts_window() {
     enable(&engine, false);
     assert!(find(&engine, "预算").is_empty());
     assert!(find(&engine, "report").is_empty());
-    assert_eq!(find(&engine, "10 × 10").len(), 50);
+    assert_eq!(find(&engine, "1440 × 900").len(), 50);
 }
 
 #[test]
-fn version_three_only_backfills_live_retained_images() {
+fn only_live_retained_images_are_scheduled() {
     let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    for (id, stamp, deleted) in [
-        ("live", now, None),
-        ("old", now - 365 * 86_400_000, None),
-        ("deleted", now, Some(now)),
-    ] {
-        db.execute("INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,
-            payload_blob_hash,source_app_id,source_app_name,byte_size,created_at,updated_at,deleted_at,origin_device_id)
-            VALUES (?1,'image',randomblob(32),'10 × 10','10 × 10',
-            '{\"kind\":\"image\",\"width\":10,\"height\":10,\"format\":\"png\"}',
-            ?2, 'camera','Camera',100,?3,?3,?4,'mac')", rusqlite::params![id, "1".repeat(64), stamp, deleted]).unwrap();
-    }
     let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let insert = |width| {
+        let IngestResult::Inserted(card) = engine.ingest(image(width)).unwrap() else {
+            panic!("expected image insertion")
+        };
+        card.id
+    };
+    let live = insert(10);
+    let expired = insert(11);
+    let deleted = insert(12);
+    engine.delete_item(&deleted).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute("UPDATE items SET updated_at=1 WHERE id=?", [&expired])
+        .unwrap();
     assert!(!engine.get_settings().unwrap().image_text_search);
     assert!(engine.next_image_text_job().unwrap().is_none());
     enable(&engine, true);
     let job = engine.next_image_text_job().unwrap().unwrap();
-    assert_eq!(job.id, "live");
+    assert_eq!(job.id, live);
     let long_text = format!("\0HELLO {}beyondlimit", "汉".repeat(12_000));
     assert!(engine.finish_image_text(&job, Some(&long_text)).unwrap());
-    assert_eq!(find(&engine, "hello")[0].id, "live");
+    assert_eq!(find(&engine, "hello")[0].id, live);
     assert!(find(&engine, "beyondlimit").is_empty());
     assert!(engine.next_image_text_job().unwrap().is_none());
     assert!(matches!(
-        engine.load_item_detail("deleted"),
+        engine.load_item_detail(&deleted),
         Err(PasteError::NotFound)
     ));
     engine
@@ -443,7 +403,7 @@ fn version_three_only_backfills_live_retained_images() {
         })
         .unwrap();
     let old = engine.next_image_text_job().unwrap().unwrap();
-    assert_eq!(old.id, "old");
+    assert_eq!(old.id, expired);
     engine
         .update_settings(SettingsPatch {
             retention_policy: Some(RetentionPolicy::Days30),
@@ -474,5 +434,40 @@ fn disabling_while_another_connection_commits_always_removes_matches() {
         });
         assert!(find(&writer, "竞").is_empty());
         assert!(find(&writer, "racing").is_empty());
+    }
+}
+
+#[test]
+fn pinned_ocr_survives_expiry_and_respects_clear_generation_and_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    enable(&e, true);
+    e.ingest(image(12)).unwrap();
+    let old = e.next_image_text_job().unwrap().unwrap();
+    let board = e
+        .create_pinboard_with_item("资料", PinboardColor::Blue, Some(&old.id))
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute("UPDATE items SET updated_at=1", []).unwrap();
+    e.clear_history().unwrap();
+    assert!(!e.finish_image_text(&old, Some("stale")).unwrap());
+    let job = e.next_image_text_job().unwrap().unwrap();
+    assert!(e.finish_image_text(&job, Some("预算 report")).unwrap());
+    assert!(find(&e, "预算").is_empty());
+    for scope in [QueryScope::All, QueryScope::Pinboard { id: board.id }] {
+        for term in ["预算", "report"] {
+            let page = e
+                .query_cards(QueryFilter {
+                    scope: scope.clone(),
+                    query: Some(term.into()),
+                    source_app_ids: vec!["camera".into()],
+                    kinds: vec![ItemKind::Image],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, old.id);
+            assert!(!page.items[0].in_history);
+        }
     }
 }

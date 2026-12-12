@@ -34,21 +34,6 @@ pub(crate) fn phrase(term: &str) -> String {
 
 const INSERT: &str = "INSERT INTO image_text_fts(rowid, terms) VALUES (?,?)";
 
-pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> Result<()> {
-    let mut read = tx.prepare(
-        "SELECT seq, substr(search_text,length(preview_text)+2) FROM items
-         WHERE kind='image' AND image_text_state='indexed' AND deleted_at IS NULL",
-    )?;
-    let mut insert = tx.prepare(INSERT)?;
-    let rows = read.query_map([], |row| <(i64, String)>::try_from(row))?;
-    for row in rows {
-        let (seq, body) = row?;
-        insert.execute((seq, tokens(&body)))?;
-    }
-    tx.execute("UPDATE items SET search_text=preview_text WHERE kind='image' AND image_text_state='indexed'", [])?;
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 pub struct ImageTextJob {
     pub id: String,
@@ -60,6 +45,17 @@ pub struct ImageTextJob {
 }
 
 impl ImageTextJob {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(ImageTextJob {
+            id: row.get(0)?,
+            blob_hash: row.get(1)?,
+            item_generation: row.get(2)?,
+            clear_generation: row.get(3)?,
+            settings_generation: row.get(4)?,
+            retry: row.get(5)?,
+        })
+    }
+
     fn update_if_current(
         &self,
         tx: &Transaction<'_>,
@@ -71,7 +67,7 @@ impl ImageTextJob {
         };
         let sql = "UPDATE items SET image_text_state=:state,
             image_text_retry_at=CASE WHEN :state='retry' THEN :retry_at ELSE 0 END
-            WHERE id=:id AND kind='image' AND deleted_at IS NULL AND updated_at>:cutoff
+            WHERE id=:id AND kind='image' AND deleted_at IS NULL AND (updated_at>:cutoff OR EXISTS(SELECT 1 FROM pinboard_items WHERE item_id=items.id))
             AND coalesce(payload_blob_hash, '')=:hash AND image_generation=:item AND image_text_state IS :expected
             AND EXISTS (SELECT 1 FROM config WHERE id=1
                 AND coalesce(json_extract(settings, '$.clear_generation'), 0)=:clear
@@ -146,6 +142,20 @@ fn cutoff(tx: &Transaction<'_>, now: i64) -> Result<Option<i64>> {
     )
 }
 
+pub(crate) const NEXT_JOB_SQL: &str = "SELECT i.id, coalesce(payload_blob_hash, ''), image_generation,
+            coalesce(json_extract(settings, '$.clear_generation'), 0),
+            coalesce(json_extract(settings, '$.image_text_generation'), 0), image_text_state IS 'retry'
+            FROM items i JOIN config ON config.id=1
+            WHERE i.seq=coalesce(
+                (SELECT seq FROM items INDEXED BY image_text_pending
+                 WHERE kind='image' AND deleted_at IS NULL AND image_text_state IS NULL AND (updated_at>?1 OR EXISTS(SELECT 1 FROM pinboard_items WHERE item_id=items.id))
+                 ORDER BY updated_at DESC, id DESC LIMIT 1),
+                (SELECT seq FROM items INDEXED BY image_text_retries
+                 WHERE kind='image' AND deleted_at IS NULL AND image_text_state='retry'
+                    AND (updated_at>?1 OR EXISTS(SELECT 1 FROM pinboard_items WHERE item_id=items.id)) AND image_text_retry_at<=?2
+                 ORDER BY image_text_retry_at, updated_at DESC, id DESC LIMIT 1)
+            )";
+
 impl PasteEngine {
     /// Peeks at the newest eligible image. Leaving it pending makes interruption recoverable.
     pub fn next_image_text_job(&self) -> Result<Option<ImageTextJob>> {
@@ -155,30 +165,8 @@ impl PasteEngine {
         let Some(cutoff) = cutoff(&tx, now)? else {
             return Ok(None);
         };
-        let sql = "SELECT i.id, coalesce(payload_blob_hash, ''), image_generation,
-            coalesce(json_extract(settings, '$.clear_generation'), 0),
-            coalesce(json_extract(settings, '$.image_text_generation'), 0), image_text_state IS 'retry'
-            FROM items i JOIN config ON config.id=1
-            WHERE i.seq=coalesce(
-                (SELECT seq FROM items INDEXED BY image_text_pending
-                 WHERE kind='image' AND deleted_at IS NULL AND image_text_state IS NULL AND updated_at>?1
-                 ORDER BY updated_at DESC, id DESC LIMIT 1),
-                (SELECT seq FROM items INDEXED BY image_text_retries
-                 WHERE kind='image' AND deleted_at IS NULL AND image_text_state='retry'
-                    AND updated_at>?1 AND image_text_retry_at<=?2
-                 ORDER BY image_text_retry_at, updated_at DESC, id DESC LIMIT 1)
-            )";
         let job = tx
-            .query_row(sql, [cutoff, now], |row| {
-                Ok(ImageTextJob {
-                    id: row.get(0)?,
-                    blob_hash: row.get(1)?,
-                    item_generation: row.get(2)?,
-                    clear_generation: row.get(3)?,
-                    settings_generation: row.get(4)?,
-                    retry: row.get(5)?,
-                })
-            })
+            .query_row(NEXT_JOB_SQL, [cutoff, now], ImageTextJob::from_row)
             .optional()?;
         tx.commit()?;
         Ok(job)
@@ -205,7 +193,7 @@ impl PasteEngine {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queries_remain_compatible_with_version_six_tokens() {
+    fn queries_match_persisted_ocr_terms() {
         // Persisted terms must remain readable even when both encoder and query change.
         assert_eq!(super::phrase("a"), "\"62 \"");
         assert_eq!(

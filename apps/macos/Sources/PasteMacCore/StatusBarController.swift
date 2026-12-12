@@ -90,7 +90,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "清空全部剪贴板历史？"
-        alert.informativeText = "此操作会删除所有历史记录，无法撤销。"
+        alert.informativeText = SettingsViewModel.clearHistoryAlertMessage(for: nil)
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清空全部历史").hasDestructiveAction = true
         NSApp.activate()

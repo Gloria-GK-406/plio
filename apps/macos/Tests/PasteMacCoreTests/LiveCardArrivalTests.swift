@@ -276,7 +276,7 @@ struct LiveCardArrivalTests {
     func paginationResumesFromNewCursorWhenCaptureInterruptsIt(captureFirst: Bool) async throws {
         let original = (0..<40).map { makeCard(id: "item-\($0)", updatedAt: Int64(40 - $0)) }
         let tail = try #require(original.last)
-        source.enqueue(CardPage(items: original, nextCursor: CardCursor(updatedAt: tail.updatedAt, id: tail.id)))
+        source.enqueue(CardPage(items: original, nextCursor: CardCursor.recent(updatedAt: tail.updatedAt, id: tail.id)))
         let vm = PanelViewModel(dataSource: source, appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) { _, _, _ in .pasted }
         vm.openPanel()
         await vm.queryTask?.value
@@ -290,8 +290,8 @@ struct LiveCardArrivalTests {
         try await waitUntil { source.hasWaitingQuery }
 
         let previous = original[38]
-        let cursor = CardCursor(updatedAt: previous.updatedAt, id: previous.id)
-        let refreshed = CardPage(items: [shot] + original, nextCursor: CardCursor(updatedAt: tail.updatedAt, id: tail.id))
+        let cursor = CardCursor.recent(updatedAt: previous.updatedAt, id: previous.id)
+        let refreshed = CardPage(items: [shot] + original, nextCursor: CardCursor.recent(updatedAt: tail.updatedAt, id: tail.id))
         let last = makeCard(id: "last", updatedAt: 0)
         source.holdQueries.withLock { $0 = false }
         if captureFirst {
@@ -482,7 +482,7 @@ struct LiveCardArrivalTests {
         #expect(vm.focusState.selectedCardID == card.id)
     }
 
-    @Test func metadataDeletionAndClearDoNotReplayArrivals() async {
+    @Test func metadataDeletionAndClearDoNotReplayArrivals() async throws {
         let vm = await open([head])
         var link = makeCard(id: "link", kind: .link, updatedAt: 11)
         await update(vm, event: link, page: [link, head])
@@ -495,7 +495,10 @@ struct LiveCardArrivalTests {
         #expect(vm.arrivals.revision == revision)
         vm.dispatch(.deleteCard(cardID: link.id))
         #expect(vm.arrivals.active.isEmpty)
-        await update(vm, event: older, page: [head, older])
+        // This capture races the queued removal. Its refresh must wait for the write.
+        enqueue([head, older])
+        vm.engineDidUpdateItem(older, cause: .capture)
+        try await waitUntil { vm.cards == [head, older] }
         #expect(vm.arrivals.active[older.id]?.kind == .inserted)
         enqueue([])
         vm.engineDidChangeHistory()

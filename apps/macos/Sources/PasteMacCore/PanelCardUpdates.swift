@@ -82,7 +82,9 @@ private extension CardSummary {
 extension CardPage {
     /// Discard unused lookahead so non-matching events don't cause implicit
     /// pagination. A row that's still being read can extend the window.
-    func keepingWindow(limit: Int, retaining ids: @autoclosure () -> Set<String>) -> CardPage {
+    func keepingWindow(scope: QueryScope, limit: Int, retaining ids: @autoclosure () -> Set<String>) -> CardPage {
+        // A summary has no manual position. Keep SQLite’s pinboard cursor intact.
+        if case .pinboard = scope { return self }
         guard items.count > limit else { return self }
         let retained = ids()
         let last = items[limit...].lastIndex { retained.contains($0.id) } ?? (limit - 1)
@@ -90,7 +92,20 @@ extension CardPage {
         let tail = items[last]
         let prefix = Array(items[...last])
         let titleOnly = Set(titleOnlyHitIds)
-        return CardPage(items: prefix, nextCursor: CardCursor(updatedAt: tail.updatedAt, id: tail.id),
+        return CardPage(items: prefix, nextCursor: .recent(updatedAt: tail.updatedAt, id: tail.id),
                         titleOnlyHitIds: prefix.compactMap { titleOnly.contains($0.id) ? $0.id : nil })
+    }
+}
+
+extension CardCursor {
+    func mayPrecede(_ card: CardSummary) -> Bool {
+        switch self {
+        case let .recent(updatedAt, id):
+            (card.updatedAt, card.id) < (updatedAt, id)
+        case .pinboard:
+            // Only SQLite knows the manual position. A newly matching image
+            // can displace a selected row regardless of its timestamp.
+            true
+        }
     }
 }

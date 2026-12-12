@@ -48,6 +48,13 @@ import SwiftUI
         return true
     }
 
+    func synchronizeText(_ text: String) {
+        let editor = field.currentEditor() as? NSTextView
+        guard editor?.hasMarkedText() != true, field.stringValue != text else { return }
+        field.stringValue = text
+        editor?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+    }
+
     func resignFocus(in window: NSWindow) {
         field.wantsFocus = false
         field.isSearchInteractive = false
@@ -67,6 +74,7 @@ final class FocusableSearchTextField: NSTextField {
         }
     }
     var wantsFocus = false
+    var selectsAllOnFocus = false
 
     override var acceptsFirstResponder: Bool {
         isSearchInteractive && super.acceptsFirstResponder
@@ -98,7 +106,7 @@ final class FocusableSearchTextField: NSTextField {
         let currentlyFocused = isCurrentlyFocused(in: window)
         let shouldFocus = wantsFocus && isSearchInteractive
         if shouldFocus, !currentlyFocused {
-            focusAndMoveCaretToEnd(in: window)
+            focusEditor(in: window)
         } else if !shouldFocus, currentlyFocused {
             window.makeFirstResponder(nil)
         }
@@ -110,11 +118,13 @@ final class FocusableSearchTextField: NSTextField {
         return window.firstResponder === editor
     }
 
-    private func focusAndMoveCaretToEnd(in window: NSWindow) {
+    private func focusEditor(in window: NSWindow) {
         window.makeFirstResponder(self)
         guard let activeEditor = currentEditor() else { return }
         let end = (stringValue as NSString).length
-        activeEditor.selectedRange = NSRange(location: end, length: 0)
+        activeEditor.selectedRange = selectsAllOnFocus
+            ? NSRange(location: 0, length: end)
+            : NSRange(location: end, length: 0)
     }
 }
 
@@ -123,10 +133,9 @@ final class FocusableSearchTextField: NSTextField {
 /// are left to AppKit's input manager so candidate selection never triggers paste or token actions.
 struct SearchTokenField: NSViewRepresentable {
     let bridge: SearchFieldBridge
-    let text: String
+    let currentText: () -> String
     let isFocused: Bool
     let hasHighlightedSuggestion: Bool
-    let placeholder: String
     let onTextChange: (String) -> Void
     let onMoveSuggestion: (Int) -> Void
     let onMoveSelection: (Int) -> Void
@@ -141,7 +150,6 @@ struct SearchTokenField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> FocusableSearchTextField {
         let field = bridge.field
-        field.placeholderString = placeholder
         field.delegate = context.coordinator
         field.isSearchInteractive = isFocused
         field.wantsFocus = isFocused
@@ -151,18 +159,14 @@ struct SearchTokenField: NSViewRepresentable {
     func updateNSView(_ nsView: FocusableSearchTextField, context: Context) {
         context.coordinator.parent = self
         nsView.delegate = context.coordinator
-        nsView.placeholderString = placeholder
         nsView.isSearchInteractive = isFocused
         nsView.wantsFocus = isFocused
 
-        let editor = nsView.currentEditor() as? NSTextView
-        let isComposing = editor?.hasMarkedText() == true
-        if !isComposing, nsView.stringValue != text {
-            nsView.stringValue = text
-            if let editor, isFocused {
-                let end = (text as NSString).length
-                editor.selectedRange = NSRange(location: end, length: 0)
-            }
+        // AppKit owns the live buffer, including the interval before the
+        // delegate publishes an edit. Only explicit search commands may replace
+        // it. When mounting, read the current query instead of the render snapshot.
+        if nsView.currentEditor() == nil {
+            bridge.synchronizeText(currentText())
         }
         nsView.syncFocusIfNeeded()
         context.coordinator.observeEditor(nsView.currentEditor())

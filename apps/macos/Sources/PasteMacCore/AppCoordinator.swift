@@ -4,11 +4,18 @@ import PasteCoreBridge
 
 @MainActor @Observable
 final class HistoryClearAction {
+    struct PinFailure: LocalizedError {
+        var errorDescription: String? { "有卡片未能固定到分组，已取消清空历史记录。请检查分组后再试。" }
+    }
+
     private(set) var isRunning = false
+    private let panel: PanelViewModel?
     private let clear: @Sendable () async throws -> Void
     private let onError: @MainActor (any Error) -> Void
 
-    init(clear: @escaping @Sendable () async throws -> Void, onError: @escaping @MainActor (any Error) -> Void) {
+    init(panel: PanelViewModel? = nil, clear: @escaping @Sendable () async throws -> Void,
+         onError: @escaping @MainActor (any Error) -> Void) {
+        self.panel = panel
         self.clear = clear
         self.onError = onError
     }
@@ -16,10 +23,16 @@ final class HistoryClearAction {
     func run() {
         guard !isRunning else { return }
         isRunning = true
+        let pending = panel?.beginHistoryClear()
         Task {
-            defer { isRunning = false }
-            do { try await clear() }
-            catch { onError(error) }
+            defer {
+                panel?.endHistoryClear()
+                isRunning = false
+            }
+            do {
+                if let pending, await !pending.value { throw PinFailure() }
+                try await clear()
+            } catch { onError(error) }
         }
     }
 }
@@ -70,9 +83,9 @@ public final class AppCoordinator {
     public let executor: PasteExecutor
     public let panelViewModel: PanelViewModel
     public private(set) var panel: PastePanelController?
-    lazy var clearHistory = HistoryClearAction(clear: { [engine] in
+    lazy var clearHistory = HistoryClearAction(panel: panelViewModel, clear: { [engine] in
         try await engine.clearHistoryOffMain()
-    }, onError: Self.presentError)
+    }, onError: { Self.presentError($0, during: .clearHistory) })
     private let imageTextWorker: ImageTextWorker
     private let monitor: ClipboardMonitor
     private let eventForwarder: EngineEventForwarder
@@ -103,8 +116,10 @@ public final class AppCoordinator {
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
         let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
         let pasteExecutor = executor
-        panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) { id, plainText, target, isCurrent, dismiss in
-            try await pasteExecutor.paste(id: id, asPlainText: plainText, target: target, isCurrent: isCurrent, dismiss: dismiss)
+        panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) {
+            ids, plainText, copyOnly, target, isCurrent, dismiss in
+            try await pasteExecutor.paste(ids: ids, asPlainText: plainText, copyOnly: copyOnly,
+                                          target: target, isCurrent: isCurrent, dismiss: dismiss)
         }
         imageTextWorker = ImageTextWorker(initialRevision: initial.imageTextRevision, indexBatch: backend.indexImageTextBatch,
                                           onIndexChanged: panelViewModel.imageTextIndexChanged)
@@ -190,16 +205,26 @@ public final class AppCoordinator {
         settingsWindow?.show()
     }
 
-    static func presentError(_ error: any Error) {
+    public static func reportStartupFailure(_ error: any Error) {
+        guard error is PasteError else {
+            FileHandle.standardError.write(Data("Paste 启动失败：\(error)\n".utf8))
+            return
+        }
+        presentError(error, during: .openDatabase)
+    }
+
+    static func presentError(_ error: any Error, during operation: PresentationError.Operation) {
+        guard !(error is CancellationError) else { return }
+        let presented = PresentationError(error, during: operation)
         NSApp.activate()
-        NSApp.presentError(error)
+        NSApp.presentError(presented)
     }
 
     public func setPaused(until: Int64?) {
         do {
             try engine.setCapturePaused(untilEpochMs: until)
             reflectPause(try engine.isCapturePaused())
-        } catch { Self.presentError(error) }
+        } catch { Self.presentError(error, during: .capture) }
     }
 
     private func reflectPause(_ paused: Bool) {

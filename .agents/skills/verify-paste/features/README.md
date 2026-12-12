@@ -23,4 +23,5 @@
 - [链接和网络开关](links.md) E2E-05
 - [暂停、辅助功能与设置](settings.md) E2E-08/09/11
 - [资源、清理与硬件体验](resources.md) E2E-12
-- [搜索图片中的文字](image-text.md) E2E-13
+- [分组、手工排序、标题、清理与多选](pinboards.md) E2E-13 至 E2E-17、E2E-19
+- [搜索图片中的文字](image-text.md) E2E-18

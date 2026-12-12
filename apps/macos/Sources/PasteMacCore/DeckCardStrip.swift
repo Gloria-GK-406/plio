@@ -31,12 +31,17 @@ struct DeckCardStrip: View {
     nonisolated static let inset: CGFloat = 16
 
     let viewModel: PanelViewModel
+    let page: DeckPage
+    @State private var geometryOwner = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollPosition = ScrollPosition()
     @State private var contentX: CGFloat = 0
 
     var body: some View {
-        let cards = viewModel.deckCards
+        let current = page.deck == viewModel.activeDeck
+        let snapshot = current ? viewModel.deckCards : page.cards
+        let reordering = current && viewModel.canReorderActivePinboard
+        let cards = reordering ? viewModel.dragCoordinator.displayedCards(snapshot, id: \.id) : snapshot
         let position = StripPosition(
             rows: cards.map { .init(id: $0.id, updatedAt: $0.updatedAt) },
             target: viewModel.scrollTarget
@@ -45,18 +50,22 @@ struct DeckCardStrip: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Self.spacing) {
                     ForEach(cards.enumerated(), id: \.element.id) { index, card in
-                        cardView(card, at: index)
-                            .id(card.id)
+                        cardRow(card: card, index: index)
                             .transition(transition(for: card.id))
                             .zIndex(viewModel.arrivals.active[card.id].map { Double($0.nonce) } ?? 0)
-                            .onAppear { viewModel.loadMoreIfNeeded(nearCardID: card.id) }
-                            .onDisappear { viewModel.cardDisappeared(id: card.id) }
                     }
                 }
                 .animation(reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.14), value: viewModel.arrivals.revision)
+                .animation(
+                    reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.10),
+                    value: viewModel.dragCoordinator.reorderTargetIndex
+                )
                 .padding(.horizontal, Self.inset)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { rect in
+                viewModel.dragCoordinator.updateCardStripViewport(rect, owner: geometryOwner)
             }
             .scrollPosition($scrollPosition)
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
@@ -65,22 +74,33 @@ struct DeckCardStrip: View {
                 contentX = x
             }
             .onChange(of: position) { previous, next in
-                if previous.target != next.target, let target = next.target {
-                    if target.cardID == next.rows.first?.id {
-                        // The first card may still be outside the lazy stack's
-                        // mounted range. Its leading offset is always known.
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.30)) {
-                            scrollPosition.scrollTo(x: 0)
-                        }
-                    } else {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                            proxy.scrollTo(target.cardID, anchor: .center)
-                        }
-                    }
-                } else if let x = next.restoringOffset(from: previous, x: contentX) {
-                    scrollPosition.scrollTo(x: x)
+                restoreScroll(from: previous, to: next, proxy: proxy, reordering: reordering)
+            }
+        }
+        .onAppear {
+            viewModel.dragCoordinator.activateCardOwner(geometryOwner)
+        }
+        .onDisappear {
+            viewModel.dragCoordinator.clearCardOwner(geometryOwner)
+        }
+    }
+
+    private func restoreScroll(from previous: StripPosition, to next: StripPosition,
+                               proxy: ScrollViewProxy, reordering: Bool) {
+        if previous.target != next.target, let target = next.target {
+            if target.cardID == next.rows.first?.id {
+                // The first card may still be outside the lazy stack's
+                // mounted range. Its leading offset is always known.
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.30)) {
+                    scrollPosition.scrollTo(x: 0)
+                }
+            } else {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                    proxy.scrollTo(target.cardID, anchor: .center)
                 }
             }
+        } else if !reordering, let x = next.restoringOffset(from: previous, x: contentX) {
+            scrollPosition.scrollTo(x: x)
         }
     }
 
@@ -90,33 +110,32 @@ struct DeckCardStrip: View {
                            removal: .identity)
     }
 
-    private func cardView(_ card: CardSummary, at index: Int) -> some View {
+    private func cardRow(card: CardSummary, index: Int) -> some View {
         let staggerDelay = Double(min(index, 10)) * 0.018
         return GlassCardView(
             card: card,
+            pageVersion: page.version,
+            model: viewModel,
             arrival: viewModel.arrivals.active[card.id],
             shortcutNumber: index < 9 ? index + 1 : nil,
-            showShortcutNumber: viewModel.isCommandPressed,
-            isPlainTextMode: viewModel.isPlainTextModifierPressed,
-            isPlainTextShortcut: viewModel.isPlainTextShortcut,
-            isSelected: viewModel.focusState.selectedCardID == card.id,
-            dataSource: viewModel.dataSource,
-            appIcons: viewModel.appIcons,
-            imageCache: viewModel.imageCache,
-            iconRevision: viewModel.iconRevision,
-            onSelect: { viewModel.dispatch(.selectCard(id: card.id)) },
-            onPaste: { plain in viewModel.pasteCard(id: card.id, plainText: plain) },
-            onPreview: { viewModel.dispatch(.requestPreview(cardID: card.id)) },
-            onOpenLink: { viewModel.openLink(cardID: card.id) },
-            onRevealInFinder: { viewModel.revealInFinder(cardID: card.id) },
-            onDelete: { viewModel.dispatch(.deleteCard(cardID: card.id)) },
-            visible: viewModel.focusState.isVisible,
-            isRevealed: viewModel.isDeckRevealed,
             revealDelay: staggerDelay,
-            onDragOutside: viewModel.onDragOutside,
-            onMissing: { viewModel.presentHUD(HUDNotice(message: card.kind == .files ? "文件已失效" : "无法读取该条记录")) },
-            onNoPlainText: { viewModel.presentHUD(.noPlainText) },
             fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
         )
+        .modalAnchor(.card(card.id))
+        .onGeometryChange(for: CardSlotGeometry.self) { [index] proxy in
+            CardSlotGeometry(slotIndex: index, frame: proxy.frame(in: .named("deck")))
+        } action: { slot in
+            viewModel.dragCoordinator.updateCardSlot(slot, for: card.id, owner: geometryOwner)
+        }
+        .id(card.id)
+        .onAppear {
+            if page.version == viewModel.displayedPage?.version {
+                viewModel.loadMoreIfNeeded(nearCardID: card.id)
+            }
+        }
+        .onDisappear {
+            viewModel.cardDisappeared(id: card.id)
+            viewModel.dragCoordinator.updateCardSlot(nil, for: card.id, owner: geometryOwner)
+        }
     }
 }

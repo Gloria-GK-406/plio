@@ -20,12 +20,12 @@ import Testing
     let status = FileAvailability(id: card.id, source: source)
     try await status.refresh()
     #expect(!status.hasMissingFiles)
-    let payload = try await source.dragItems(id: card.id)
+    let payload = try await source.dragPayload(id: card.id).items
     #expect(payload.first?.string(forType: .fileURL) == file.absoluteString)
     try FileManager.default.removeItem(at: file)
     try await status.refresh(maxAge: .zero)
     #expect(status.hasMissingFiles)
-    #expect(try await source.dragItems(id: card.id).isEmpty)
+    #expect(try await source.dragPayload(id: card.id).items.isEmpty)
 }
 
 @MainActor @Test func settingsPersistAndApplyAcceptedShortcutOnly() throws {
@@ -70,7 +70,7 @@ import Testing
             Issue.record("缺少卡片")
             return
         }
-        let items = try await source.dragItems(id: card.id)
+        let items = try await source.dragPayload(id: card.id).items
         #expect(items.count == 1)
         #expect(items[0].string(forType: .string) == string)
         if card.kind == .link { #expect(items[0].string(forType: .URL) == string) }
@@ -81,10 +81,21 @@ import Testing
         Issue.record("缺少图片")
         return
     }
-    let items = try await source.dragItems(id: card.id)
-    #expect(items.first?.data(forType: .png) == pixel)
-    let path = try #require(items.first?.string(forType: .fileURL).flatMap(URL.init(string:)))
-    #expect(try Data(contentsOf: path) == pixel)
+    let path: URL
+    do {
+        let prepared = try await source.dragPayload(id: card.id)
+        defer { withExtendedLifetime(prepared) {} }
+        #expect(prepared.items.first?.data(forType: .png) == pixel)
+        path = try #require(prepared.items.first?.string(forType: .fileURL).flatMap(URL.init(string:)))
+        #expect(try Data(contentsOf: path) == pixel)
+    }
+    // A cancelled preparation never reached an external receiver.
+    try await waitUntil { !FileManager.default.fileExists(atPath: path.path) }
+    guard case let .image(original, _, _, _) = try engine.loadItemDetail(id: card.id) else {
+        Issue.record("缺少原图")
+        return
+    }
+    #expect(try Data(contentsOf: URL(fileURLWithPath: original)) == pixel)
 }
 
 @MainActor @Test func settingsEntryOpensAndReusesNativeWindow() async throws {
@@ -183,7 +194,9 @@ import Testing
           case let .image(path, _, _, _) = try store.engine.loadItemDetail(id: card.id)
     else { Issue.record("缺少原图"); return }
     let hash = URL(fileURLWithPath: path).lastPathComponent
-    let items = try await source.dragItems(id: card.id)
+    let payload = try await source.dragPayload(id: card.id)
+    let items = payload.items
+    payload.handedToReceiver()
     let export = try #require(items.first?.string(forType: .fileURL).flatMap(URL.init(string:)))
     try #require(!export.resolvingSymlinksInPath().path.hasPrefix(store.dir.resolvingSymlinksInPath().appendingPathComponent("blobs").path + "/"))
     defer { try? FileManager.default.removeItem(at: export) }
@@ -222,7 +235,7 @@ import Testing
     let deadline = ContinuousClock.now + .seconds(1)
     while preview.detail == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
     #expect(preview.detail == .files(files: missing))
-    #expect(try await source.dragItems(id: card.id).count == 1)
+    #expect(try await source.dragPayload(id: card.id).items.count == 1)
     try store.engine.deleteItem(id: card.id)
     #expect(try await status.refresh(maxAge: .zero) == missing)
     #expect(model.fileStatus(for: card.id).hasMissingFiles)
@@ -266,8 +279,15 @@ import Testing
             try change()
             Issue.record("应报告保存及回滚错误")
         } catch {
-            #expect(error.localizedDescription.contains(original.localizedDescription))
-            #expect(error.localizedDescription.contains(rollback.localizedDescription))
+            guard case let SettingsFailure.rollback(save, restore) = error else {
+                Issue.record("应保留保存和回滚错误供诊断")
+                return
+            }
+            #expect(save as NSError == original)
+            #expect(restore as NSError == rollback)
+            #expect(!error.localizedDescription.contains(original.localizedDescription))
+            #expect(!error.localizedDescription.contains(rollback.localizedDescription))
+            #expect(error.localizedDescription.contains("无法恢复"))
         }
     }
     #expect(model.shortcutDraft == "cmd+b")
@@ -632,7 +652,7 @@ import Testing
 
     #expect(model.storageStats == nil)
     #expect(!model.isHistoryEmpty)
-    #expect(model.clearHistorySubtitle == "永久删除本地保存的全部剪贴板条目")
+    #expect(model.clearHistorySubtitle == "清空本地剪贴板历史")
 
     await model.refreshStorageStats()
     #expect(model.storageStats?.itemCount == 0)
@@ -648,6 +668,7 @@ import Testing
     #expect(!model.isHistoryEmpty)
     #expect(model.clearHistorySubtitle == "共 2 条历史记录 · 已占用 \(SettingsViewModel.formattedStorageSize(populated.totalBytes))")
     #expect(model.clearHistoryAlertMessage.contains("2 条历史记录"))
+    #expect(model.clearHistoryAlertMessage.contains("已固定到分组的内容不会被删除"))
 
     try await store.engine.clearHistoryOffMain()
     await model.refreshStorageStats()

@@ -60,7 +60,8 @@ echo "==> 3/5 Build macOS UniFFI bindings"
 ./scripts/build-macos-ffi.sh
 
 echo "==> 4/5 Swift build & tests"
-(cd apps/macos && swift build && swift test)
+# AppKit fixtures share the process's event loop and keyboard focus.
+(cd apps/macos && swift build && swift test --no-parallel)
 
 if [ "$run_native_drop" -eq 1 ]; then
     echo "==> 4b/5 Native desktop drag-drop test"

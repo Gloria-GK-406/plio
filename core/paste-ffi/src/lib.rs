@@ -1,7 +1,8 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, ImageTextJob, IngestResult, ItemDetail, ItemUpdateCause, MonitorState,
-    PasteMode, PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
+    CardBatchAction, CardPage, CardSummary, DeletePinboardResult, ImageTextJob, IngestResult,
+    ItemDetail, ItemUpdateCause, MonitorState, PasteMode, Pinboard, PinboardColor,
+    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
     RetentionPolicy, Settings, SourceAppSummary, StorageStats,
 };
 use paste_core as core;
@@ -102,6 +103,81 @@ impl PasteEngine {
     }
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
         self.0.query_cards(filter)
+    }
+    pub fn list_pinboards(&self) -> Result<Vec<Pinboard>> {
+        self.0.list_pinboards()
+    }
+    pub fn create_pinboard(&self, name: String, color: PinboardColor) -> Result<Pinboard> {
+        self.0.create_pinboard(&name, color)
+    }
+    pub fn create_pinboard_with_item(
+        &self,
+        name: String,
+        color: PinboardColor,
+        item_id: String,
+    ) -> Result<Pinboard> {
+        self.0
+            .create_pinboard_with_item(&name, color, Some(&item_id))
+    }
+    pub fn create_pinboard_with_items(
+        &self,
+        name: String,
+        color: PinboardColor,
+        item_ids: Vec<String>,
+    ) -> Result<Pinboard> {
+        self.0.create_pinboard_with_items(&name, color, &item_ids)
+    }
+    pub fn apply_card_batch(&self, item_ids: Vec<String>, action: CardBatchAction) -> Result<bool> {
+        self.0.apply_card_batch(&item_ids, action)
+    }
+    pub fn record_items_pasted(&self, ids: Vec<String>) -> Result<()> {
+        self.0.record_items_pasted(&ids)
+    }
+    pub fn update_pinboard(
+        &self,
+        id: String,
+        name: Option<String>,
+        color: Option<PinboardColor>,
+    ) -> Result<Pinboard> {
+        self.0.update_pinboard(&id, name, color)
+    }
+    pub fn delete_pinboard_if_empty(&self, id: String) -> Result<DeletePinboardResult> {
+        self.0.delete_pinboard_if_empty(&id)
+    }
+    pub fn delete_pinboard(&self, id: String) -> Result<()> {
+        self.0.delete_pinboard(&id)
+    }
+    pub fn reorder_pinboards(&self, ids: Vec<String>) -> Result<()> {
+        self.0.reorder_pinboards(ids)
+    }
+    pub fn pin_item(&self, pinboard_id: String, item_id: String) -> Result<bool> {
+        self.0.pin_item(&pinboard_id, &item_id)
+    }
+    pub fn unpin_item(&self, pinboard_id: String, item_id: String) -> Result<()> {
+        self.0.unpin_item(&pinboard_id, &item_id)
+    }
+    pub fn remove_item_reference(
+        &self,
+        item_id: String,
+        pinboard_id: Option<String>,
+        require_retained: bool,
+    ) -> Result<()> {
+        self.0
+            .remove_item_reference(&item_id, pinboard_id.as_deref(), require_retained)
+    }
+    pub fn move_pinboard_item(
+        &self,
+        pinboard_id: String,
+        item_id: String,
+        to_index: u32,
+    ) -> Result<()> {
+        self.0.move_pinboard_item(&pinboard_id, &item_id, to_index)
+    }
+    pub fn rename_item(&self, id: String, title: Option<String>) -> Result<CardSummary> {
+        self.0.rename_item(&id, title)
+    }
+    pub fn delete_item_permanently(&self, id: String) -> Result<()> {
+        self.0.delete_item_permanently(&id)
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         self.0.list_source_apps()

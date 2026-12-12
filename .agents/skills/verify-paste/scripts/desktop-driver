@@ -6,8 +6,8 @@ repo=$(cd "$scripts/../../../.." && pwd)
 app="$repo/dist/PasteVerifyDriver.app"
 command=${1:-}
 case "$command" in
-    prepare|request|doctor|gate|capture|paste|fallback|journeys) ;;
-    *) echo "Usage: $0 {prepare|request|doctor|gate|capture|paste|fallback|journeys}" >&2; exit 2 ;;
+    prepare|request|doctor|gate|capture|paste|fallback|journeys|pinboards) ;;
+    *) echo "Usage: $0 {prepare|request|doctor|gate|capture|paste|fallback|journeys|pinboards}" >&2; exit 2 ;;
 esac
 if [[ "$command" == prepare ]]; then
     mkdir -p "$repo/dist"
@@ -40,8 +40,12 @@ fi
 out=$(mktemp -d /tmp/verify-paste-driver.XXXXXXXX)
 printf 'driver_evidence=%s\n' "$out"
 environment=()
-if [[ "$command" == journeys ]]; then
-    environment=(--env PASTE_VERIFY_JOURNEYS=1)
+if [[ "$command" == journeys || "$command" == pinboards ]]; then
+    if [[ "$command" == pinboards ]]; then
+        environment=(--env PASTE_VERIFY_PINBOARDS=1)
+    else
+        environment=(--env PASTE_VERIFY_JOURNEYS=1)
+    fi
     if [[ -n "${2:-}" ]]; then environment+=(--env "PASTE_VERIFY_CASE=$2"); fi
     command=paste
 fi

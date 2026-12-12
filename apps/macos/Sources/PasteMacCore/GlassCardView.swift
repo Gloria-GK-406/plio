@@ -7,34 +7,27 @@ struct GlassCardView: View {
     nonisolated static let size: CGFloat = 222
     static let selectedLift: CGFloat = 4
     let card: CardSummary
+    let pageVersion: UInt64
+    let model: PanelViewModel
     let arrival: LiveCardArrival?
     let shortcutNumber: Int?
-    let showShortcutNumber: Bool
-    let isPlainTextMode: Bool
-    let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
-    let isSelected: Bool
-    let dataSource: any PanelDataSource
-    let appIcons: AppIconCache
-    let imageCache: ImageMemoryCache
-    let iconRevision: UInt64
-    let onSelect: () -> Void
-    let onPaste: (_ plainText: Bool) -> Void
-    let onPreview: () -> Void
-    let onOpenLink: () -> Void
-    let onRevealInFinder: () -> Void
-    let onDelete: () -> Void
-    let visible: Bool
-    let isRevealed: Bool
     let revealDelay: Double
-    let onDragOutside: () -> Void
-    let onMissing: () -> Void
-    let onNoPlainText: () -> Void
     let fileStatus: FileAvailability?
+
+    private var isSelected: Bool { model.isSelected(card.id) }
+    private var isDragging: Bool { model.dragCoordinator.draggingCardIDs.contains(card.id) }
+    private var isPlainTextMode: Bool { model.isPlainTextModifierPressed }
+    private var isRevealed: Bool { model.isDeckRevealed }
+    private var visible: Bool { model.focusState.isVisible }
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
     @State private var faviconImage: NSImage?
-    @State private var isHovered = false
+    private var isHovered: Bool { model.membershipHover == .card(card.id) }
+    private var isDimmed: Bool {
+        guard case let .board(id) = model.membershipFocus else { return false }
+        return !card.pinboardIds.contains(id)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -55,13 +48,14 @@ struct GlassCardView: View {
                 CubicKeyframe(0.96, duration: 0.055)
                 SpringKeyframe(1, duration: 0.30, spring: .snappy)
             }
-            .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                CardDragSource(card: card, source: dataSource, isPlainTextShortcut: isPlainTextShortcut,
-                               onSelect: onSelect, onDoubleClick: onPaste,
-                               onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
+                CardDragSource(card: card, model: model, pageVersion: pageVersion, menu: contextMenu)
             }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .onHover { model.trackMembership(.card(card.id), inside: $0) }
+            .opacity(isDimmed ? 0.52 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDimmed)
             .task(id: visible && card.kind == .files ? card.id : nil) {
                 guard visible, let fileStatus else { return }
                 while !Task.isCancelled {
@@ -69,8 +63,8 @@ struct GlassCardView: View {
                     do { try await Task.sleep(for: FileAvailability.freshness) } catch { return }
                 }
             }
-            .task(id: "\(card.sourceAppId)-\(iconRevision)") {
-                appIcon = await imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: appIcons)
+            .task(id: "\(card.sourceAppId)-\(model.iconRevision)") {
+                appIcon = await model.imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: model.appIcons)
             }
             .task(id: card.thumbnailPath) {
                 await loadThumbnail()
@@ -114,7 +108,9 @@ struct GlassCardView: View {
         .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
         .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
         .offset(y: isCardRevealed ? 0 : 24)
-        .opacity(isCardRevealed ? 1 : 0)
+        .scaleEffect(isDragging && !reduceMotion ? 0.94 : 1.0)
+        .opacity(isCardRevealed ? (isDragging ? 0.34 : 1) : 0)
+        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.10), value: isDragging)
         .animation(revealAnimation, value: isRevealed)
     }
 
@@ -149,22 +145,22 @@ struct GlassCardView: View {
             thumbnailImage = nil
             return
         }
-        thumbnailImage = await imageCache.loadImage(at: URL(fileURLWithPath: path))
+        thumbnailImage = await model.imageCache.loadImage(at: URL(fileURLWithPath: path))
     }
 
     private func loadFavicon() async {
-        guard let hash = linkFaviconHash, let url = dataSource.blobURL(for: hash) else {
+        guard let hash = linkFaviconHash, let url = model.dataSource.blobURL(for: hash) else {
             faviconImage = nil
             return
         }
-        faviconImage = await imageCache.loadImage(at: url)
+        faviconImage = await model.imageCache.loadImage(at: url)
     }
 
     private var headerBand: some View {
         let palette = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(card.kind.localizedLabel)
+                Text(card.customTitle ?? card.kind.localizedLabel)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -407,17 +403,19 @@ struct GlassCardView: View {
 
     private var footerBar: some View {
         let showsPlainTextIcon = isPlainTextMode && card.kind != .image
-        let number = showShortcutNumber ? shortcutNumber : nil
+        let number = model.isCommandPressed ? shortcutNumber : nil
         let showsShortcut = number != nil
         let showsCornerBadge = showsPlainTextIcon || showsShortcut
         let isMergedBadge = showsPlainTextIcon && showsShortcut
         let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.12)
         return ZStack {
-            Text(footerSummaryText)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .padding(.horizontal, isMergedBadge ? 44 : 28)
+            CardMembershipFooter(
+                boards: model.memberships(for: card),
+                expanded: model.membershipFocus == .card(card.id),
+                summary: footerSummaryText,
+                badgeWidth: isMergedBadge ? 44 : (showsCornerBadge ? 26 : 0),
+                surface: cardSurfaceColor
+            )
             if showsCornerBadge {
                 HStack {
                     Spacer()
@@ -464,17 +462,57 @@ struct GlassCardView: View {
             )
     }
 
+    private func menuItem(_ title: String, action: @escaping () -> Void) -> NSMenuItem {
+        let isCurrent = model.cardInteractionCheck(id: card.id, version: pageVersion)
+        return CardMenuItem(title) { if isCurrent() { action() } }
+    }
+
+    private func pinMenuItem() -> NSMenuItem {
+        let pinMenu = NSMenu()
+        for board in model.pinboards {
+            let pinned = card.pinboardIds.contains(board.id)
+            let action = menuItem(board.name) { model.setPinned(!pinned, boardID: board.id, cardID: card.id) }
+            action.state = pinned ? .on : .off
+            pinMenu.addItem(action)
+        }
+        if !model.pinboards.isEmpty { pinMenu.addItem(.separator()) }
+        pinMenu.addItem(menuItem("新建分组并固定…") {
+            model.dispatch(.openModal(.createPinboard(pinCardID: card.id)))
+        })
+        let pin = NSMenuItem(title: "固定到", action: nil, keyEquivalent: "")
+        pin.submenu = pinMenu
+        return pin
+    }
+
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(CardMenuItem("粘贴") { onPaste(false) })
-        if card.kind != .image {
-            menu.addItem(CardMenuItem("粘贴为纯文本") { onPaste(true) })
+        if let selection = model.multipleSelection, selection.members.contains(card.id) {
+            for actions in model.batchActionGroups {
+                if menu.items.count > 0 { menu.addItem(.separator()) }
+                for action in actions { menu.addItem(menuItem(action.title, action: action.perform)) }
+            }
+            return menu
         }
-        menu.addItem(CardMenuItem("预览", action: onPreview))
-        if card.kind == .link { menu.addItem(CardMenuItem("在浏览器中打开", action: onOpenLink)) }
-        if card.kind == .files { menu.addItem(CardMenuItem("在 Finder 中显示", action: onRevealInFinder)) }
+        menu.addItem(menuItem("粘贴") { model.pasteCard(id: card.id) })
+        if card.kind != .image {
+            menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })
+        }
+        menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
+        if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
+        if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }
         menu.addItem(.separator())
-        menu.addItem(CardMenuItem("删除", action: onDelete))
+        menu.addItem(pinMenuItem())
+        menu.addItem(menuItem("重命名…") {
+            model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))
+        })
+        switch model.currentQueryFilter.scope {
+        case .history: menu.addItem(menuItem("从历史移除") { model.dispatch(.deleteCard(cardID: card.id)) })
+        case .pinboard: menu.addItem(menuItem("从分组移出") { model.dispatch(.deleteCard(cardID: card.id)) })
+        case .all: break
+        }
+        if model.currentQueryFilter.scope != .history {
+            menu.addItem(menuItem("彻底删除") { model.dispatch(.deletePermanently(id: card.id)) })
+        }
         return menu
     }
 

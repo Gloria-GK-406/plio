@@ -1,8 +1,9 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
-    CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, FileReference, IgnoreReason,
-    ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause, MonitorState, PasteError,
-    PasteMode, PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot,
+    CardBatchAction, CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata,
+    DeletePinboardResult, FileReference, IgnoreReason, ImageTextJob, IngestResult, ItemDetail,
+    ItemKind, ItemUpdateCause, MonitorState, PasteError, PasteMode, Pinboard, PinboardColor,
+    PlainTextModifier, QueryFilter, QueryScope, QuickPasteModifier, RawClipboardSnapshot,
     RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
@@ -117,6 +118,12 @@ enum CardMetadata {
 
 #[uniffi::remote(Record)]
 struct CardSummary {
+    #[uniffi(default = None)]
+    custom_title: Option<String>,
+    #[uniffi(default = [])]
+    pinboard_ids: Vec<String>,
+    #[uniffi(default = true)]
+    in_history: bool,
     id: String,
     kind: ItemKind,
     preview_text: String,
@@ -180,14 +187,74 @@ enum IngestResult {
     Ignored(IgnoreReason),
 }
 
+#[uniffi::remote(Enum)]
+enum CardCursor {
+    Recent {
+        updated_at: i64,
+        id: String,
+    },
+    Pinboard {
+        position: i64,
+        added_at: i64,
+        id: String,
+    },
+}
+
+#[uniffi::remote(Enum)]
+enum QueryScope {
+    History,
+    Pinboard { id: String },
+    All,
+}
+
+#[uniffi::remote(Enum)]
+enum PinboardColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+    Gray,
+}
+
+#[uniffi::remote(Enum)]
+enum CardBatchAction {
+    SetPinboards {
+        add_to: Vec<String>,
+        remove_from: Vec<String>,
+        require_retained: Vec<String>,
+    },
+    RemoveFromHistory {
+        require_retained: Vec<String>,
+    },
+    DeletePermanently,
+    Move {
+        pinboard_id: String,
+        to_index: u32,
+    },
+}
+
+#[uniffi::remote(Enum)]
+enum DeletePinboardResult {
+    Deleted,
+    NotEmpty { board: Pinboard },
+}
+
 #[uniffi::remote(Record)]
-struct CardCursor {
-    updated_at: i64,
+struct Pinboard {
     id: String,
+    name: String,
+    color: PinboardColor,
+    position: i64,
+    item_count: u64,
 }
 
 #[uniffi::remote(Record)]
 struct QueryFilter {
+    scope: QueryScope,
     #[uniffi(default = None)]
     query: Option<String>,
     #[uniffi(default = [])]
@@ -281,4 +348,5 @@ enum PasteError {
     InvalidInput(String),
     Storage(String),
     Io(std::io::Error),
+    UnsupportedSchema(i64),
 }

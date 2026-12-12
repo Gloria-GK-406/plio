@@ -191,21 +191,37 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         events.try_recv().expect("ingest must emit an item update"),
         (card.clone(), ItemUpdateCause::Capture)
     );
-    // A second engine/GC owns the SQLite writer slot while the network finishes.
-    // Publishing the CAS file before acquiring that slot would expose it to sweep.
+    // The icon is staged while another handle owns SQLite's writer slot. The CAS
+    // lease must keep even a concurrent sweep from removing it before commit.
     let hash = blake3::hash(&bytes).to_hex().to_string();
     let blob_path = dir.path().join("blobs").join(&hash[..2]).join(&hash);
     let other = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     gate.notify_one();
     let start = std::time::Instant::now();
-    while requests.lock().unwrap().len() < 2 && start.elapsed() < Duration::from_secs(1) {
+    while !blob_path.exists() && start.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(requests.lock().unwrap().len(), 2);
-    assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
-    assert!(!blob_path.exists());
-    other.execute_batch("COMMIT").unwrap();
+    assert_eq!(std::fs::read(&blob_path).unwrap(), bytes);
+    assert!(events.try_recv().is_err());
+    let sweeper = crate::Blobs::open(dir.path()).unwrap();
+    let (started, snapshots) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let path = dir.path();
+        let gc = scope.spawn(move || {
+            sweeper.sweep(|| {
+                started.send(()).unwrap();
+                let db = rusqlite::Connection::open(path.join("paste.sqlite3"))?;
+                crate::storage::live_blob_hashes(&db)
+            })
+        });
+        let premature_snapshot = snapshots.recv_timeout(Duration::from_millis(100));
+        other.execute_batch("COMMIT").unwrap();
+        gc.join().unwrap().unwrap();
+        assert_eq!(premature_snapshot, Err(mpsc::RecvTimeoutError::Timeout));
+        snapshots.recv().unwrap();
+    });
     let (update, cause) = events.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(cause, ItemUpdateCause::LinkMetadata);
     assert_eq!(update.id, card.id);
@@ -227,6 +243,58 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         engine.query_cards(Default::default()).unwrap().items,
         vec![update]
     );
+}
+
+#[test]
+fn clear_revokes_pending_preview_even_when_the_link_survives_in_a_pinboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = fixture();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.icon_gate = Some(gate.clone());
+    net.responses
+        .lock()
+        .unwrap()
+        .push_back(response(b"<title>late title</title>".to_vec()));
+    let requests = net.requests.clone();
+    let (sender, events) = mpsc::channel();
+    let engine = PasteEngine::open_with_network(
+        dir.path(),
+        "capture".into(),
+        Some(Arc::new(Events(sender))),
+        net,
+    )
+    .unwrap();
+    let other = PasteEngine::open(dir.path(), "settings", None).unwrap();
+    engine
+        .ingest(RawClipboardSnapshot {
+            text: Some(url().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (card, cause) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::Capture);
+    let board = engine
+        .create_pinboard_with_item("保留", crate::PinboardColor::Teal, Some(&card.id))
+        .unwrap();
+    let mut renamed = engine
+        .rename_item(&card.id, Some("我的标题".into()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while requests.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    other.clear_history().unwrap();
+    renamed.in_history = false;
+    gate.notify_one();
+    assert!(events.recv_timeout(Duration::from_millis(150)).is_err());
+    let page = engine
+        .query_cards(crate::QueryFilter {
+            scope: crate::QueryScope::Pinboard { id: board.id },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items, [renamed]);
 }
 
 #[test]

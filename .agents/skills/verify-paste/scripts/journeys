@@ -23,6 +23,7 @@ click_element() {
     local pid="$1" role="$2" title="$3" behavior="${4:-}" xy x y
     xy=$("$helper" point "$pid" "$role" "$title") || return
     read -r x y <<< "$xy"
+    echo "click $role $title ($x,$y) $behavior" >&2
     if [[ -n "$behavior" ]]; then
         "$helper" click "$x" "$y" "$behavior"
     else
@@ -71,6 +72,12 @@ run_case() {
     status=$?
     set -e
     printf '%s\t%d\n' "$name" "$status" | tee -a "$evidence/journeys.tsv"
+}
+
+check_case_count() {
+    local expected="$1"
+    [[ -z "${PASTE_VERIFY_CASE:-}" ]] || expected=1
+    awk -v expected="$expected" '$2 != 0 { fail=1 } END { exit (NR != expected || fail) }' "$evidence/journeys.tsv"
 }
 
 render_cards() {
@@ -135,8 +142,8 @@ no_results() {
     "$helper" key 36
     sleep 0.24
     snapshot_ax type-token
-    grep -Eq '^      AXStaticText \| (文本|Text)$' "$evidence/type-token.ax.txt"
-    grep -Fqx '      AXButton | 关闭' "$evidence/type-token.ax.txt"
+    grep -Eq '^[[:space:]]+AXStaticText \| (文本|Text)$' "$evidence/type-token.ax.txt"
+    grep -Eq '^[[:space:]]+AXButton \| 关闭$' "$evidence/type-token.ax.txt"
     for code in 35 0 1 17 14 17 0 15 5 14 17; do "$helper" key "$code"; done
     sleep 0.28
     snapshot_ax source-suggestion
@@ -152,16 +159,54 @@ no_results() {
     sleep 0.3
     snapshot_panel no-results
     grep -Fq '没有找到匹配记录' "$evidence/no-results.ax.txt"
+    grep -Fq 'AXButton | 清空筛选' "$evidence/no-results.ax.txt"
     # Backspace removes the query first, then the last token. The type token stays active.
     for _ in 1 2 3 4 5; do "$helper" key 51; done
     sleep 0.25
     snapshot_ax restored-results 'paste verify beta'
-    grep -Fqx '      AXButton | 关闭' "$evidence/restored-results.ax.txt"
+    grep -Eq '^[[:space:]]+AXButton \| 关闭$' "$evidence/restored-results.ax.txt"
     "$helper" key 53
     sleep 0.25
     snapshot_ax after-search-escape
-    grep -Fq 'AXButton | 搜索剪贴板历史' "$evidence/after-search-escape.ax.txt"
+    grep -Fq 'AXButton | 搜索全部记录，当前为剪贴板历史' "$evidence/after-search-escape.ax.txt"
     "$helper" visible "$paste_pid" yes
+    "$helper" key 53
+    sleep 0.25
+    "$helper" visible "$paste_pid" no
+    filter_picker
+}
+
+filter_picker() {
+    local code text button_y choice_y
+    show_for_target filter-check
+    for code in 11 14 17 0; do "$helper" key "$code"; done
+    snapshot_ax filter-global 'paste verify beta'
+    click_element "$paste_pid" AXButton 搜索筛选
+    snapshot_ax filter-open 'AXButton | 应用 PasteTarget'
+    # In screen coordinates the last application row must be above the search field.
+    read -r _ button_y < <("$helper" point "$paste_pid" AXButton 搜索筛选)
+    read -r _ choice_y < <("$helper" point "$paste_pid" AXButton '应用 PasteTarget')
+    awk -v button="$button_y" -v choice="$choice_y" 'BEGIN { exit !(choice < button) }'
+    if grep -Fq 'AXButton | 类型 文本' "$evidence/filter-open.ax.txt"; then
+        text=文本
+    else
+        grep -Fq 'AXButton | 类型 Text' "$evidence/filter-open.ax.txt"
+        text=Text
+    fi
+    click_element "$paste_pid" AXButton '应用 PasteTarget'
+    snapshot_ax filter-app '没有找到匹配记录'
+    click_element "$paste_pid" AXButton '应用 CopySource'
+    snapshot_ax filter-union 'paste verify beta'
+    "$helper" frontmost | grep -F "pid=$target_b"
+    click_element "$paste_pid" AXButton "类型 $text"
+    snapshot_ax filter-type "AXStaticText | $text"
+    "$helper" key 53
+    sleep 0.25
+    snapshot_ax filter-closed 'AXTextField | beta'
+    "$helper" frontmost | grep -F "pid=$target_b"
+    if grep -Fq 'AXButton | 应用 PasteTarget' "$evidence/filter-closed.ax.txt"; then return 1; fi
+    "$helper" key 53
+    snapshot_ax filter-exit 'AXButton | 搜索全部记录，当前为剪贴板历史'
     "$helper" key 53
     sleep 0.25
     "$helper" visible "$paste_pid" no
@@ -214,7 +259,9 @@ PY
 }
 
 menu_item() {
-    local title="$1"
+    local title="$1" status='Paste · 正在记录'
+    if [[ "$title" == '恢复记录' ]]; then status='Paste · 已暂停记录'; fi
+    click_element "$paste_pid" AXMenuBarItem "$status" right
     "$helper" press "$paste_pid" AXMenuItem "$title"
     sleep 0.35
 }
@@ -242,8 +289,7 @@ pause_menu() {
 
 settings_clear() {
     menu_item '打开设置…'
-    snapshot_ax settings-general
-    grep -Fq '提示音' "$evidence/settings-general.ax.txt"
+    snapshot_ax settings-general '提示音'
     "$helper" press "$paste_pid" AXCheckBox '提示音'
     expect_sql "SELECT json_extract(settings,'$.sound_enabled') FROM config" 1
     click_element "$paste_pid" AXButton '隐私'
@@ -253,14 +299,19 @@ settings_clear() {
     "$helper" close-window "$paste_pid" 'Paste 设置'
     disabled_network
     menu_item '打开设置…'
+    snapshot_ax settings-reopened 'AXButton | 通用'
     click_element "$paste_pid" AXButton '通用'
-    click_element "$paste_pid" AXButton '清空全部历史…'
+    # This button can be below the visible part of the General scroll view.
+    snapshot_ax settings-before-clear '条历史记录 · 已占用'
+    "$helper" press "$paste_pid" AXButton '清空全部历史…'
     snapshot_ax clear-confirmation 清空全部剪贴板历史
     grep -Fq '清空全部剪贴板历史？' "$evidence/clear-confirmation.ax.txt"
+    grep -Fq '已固定到分组的内容不会被删除' "$evidence/clear-confirmation.ax.txt"
     click_element "$paste_pid" AXButton '取消'
     [[ $(sql 'SELECT count(*) FROM items') -gt 0 ]]
-    click_element "$paste_pid" AXButton '清空全部历史…'
-    click_element "$paste_pid" AXButton '清空全部历史'
+    "$helper" press "$paste_pid" AXButton '清空全部历史…'
+    snapshot_ax clear-confirmed '清空全部剪贴板历史？'
+    "$helper" press "$paste_pid" AXButton '清空全部历史'
     expect_sql 'SELECT count(*) FROM items WHERE deleted_at IS NULL' 0
     show_for_target empty
     snapshot_panel empty
@@ -279,7 +330,7 @@ import sys
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         print("request=" + self.path + " client=" + str(self.client_address), flush=True)
-        subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:" + str(self.server.server_port)], check=False)
+        subprocess.run(["/usr/sbin/lsof", "+c", "0", "-nP", "-iTCP:" + str(self.server.server_port)], check=False)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -304,7 +355,7 @@ PY
     expect_sql "SELECT count(*) FROM items WHERE preview_text='http://127.0.0.1:$port/paste' AND json_extract(meta_json,'$.title') IS NULL" 1
     grep -Fq 'GET /control ' "$evidence/loopback-http.log"
     if grep -Fq 'GET /paste ' "$evidence/loopback-http.log"; then
-        echo 'FAIL: 本轮 Paste 请求到达回环 HTTP 监听器'
+        echo 'FAIL: 回环监听器收到 /paste 请求，核对 loopback-http.log 中的客户端 PID'
         return 1
     fi
 }
@@ -407,6 +458,7 @@ soft_delete() {
 
 paste_preferences() {
     menu_item '打开设置…'
+    snapshot_ax preferences-window 'AXButton | 通用'
     click_element "$paste_pid" AXButton '通用'
     "$helper" press "$paste_pid" AXRadioButton '复制到剪贴板'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
@@ -416,7 +468,7 @@ paste_preferences() {
     snapshot_ax shortcut-settings '纯文本模式'
     grep -Fq 'Shift' "$evidence/shortcut-settings.ax.txt"
     click_element "$paste_pid" AXButton '权限'
-    snapshot_ax granted-settings '已授权'
+    snapshot_ax granted-settings '辅助功能'
     "$helper" close-window "$paste_pid" 'Paste 设置'
     target B plain 'paste verify copy-only'
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify copy-only'" 1
@@ -431,10 +483,13 @@ events = [json.loads(line)["event"] for line in Path(sys.argv[1]).read_text().sp
 assert "paste" not in events[len(events) - events[::-1].index("focus"):]
 NORECEIPT
     menu_item '打开设置…'
+    snapshot_ax preferences-reopened 'AXButton | 通用'
     click_element "$paste_pid" AXButton '通用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
     expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
     "$helper" press "$paste_pid" AXRadioButton '粘贴到当前应用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" paste_to_active_app
     "$helper" close-window "$paste_pid" 'Paste 设置'
+    # Collect the copy-only evidence even when automatic paste is unavailable.
+    grep -Fq '已授权' "$evidence/granted-settings.ax.txt"
 }

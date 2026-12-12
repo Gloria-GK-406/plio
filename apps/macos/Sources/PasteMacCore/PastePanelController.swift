@@ -138,6 +138,9 @@ public final class PastePanelController {
     var panelFrame: CGRect { panel.frame }
     var hudFrame: CGRect { hudController.frame }
     var searchField: FocusableSearchTextField { searchFieldBridge.field }
+    var dropContainerForTesting: DeckDropContainerView? {
+        (panel.contentView as? NSGlassEffectView)?.contentView as? DeckDropContainerView
+    }
 
     func applySettings(_ settings: PasteCoreBridge.Settings) {
         let sharingType: NSWindow.SharingType = settings.showDuringScreenSharing ? .readOnly : .none
@@ -179,13 +182,21 @@ public final class PastePanelController {
         let glassView = NSGlassEffectView()
         glassView.style = .regular
         glassView.cornerRadius = PanelLayoutGeometry.panelCornerRadius
+        let dropContainer = DeckDropContainerView(viewModel: viewModel)
         let hosting = NSHostingView(rootView: GlassDeckView(viewModel: viewModel, fieldBridge: fieldBridge))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         hosting.wantsLayer = true
         hosting.layer?.cornerRadius = PanelLayoutGeometry.panelCornerRadius
         hosting.layer?.masksToBounds = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        glassView.contentView = hosting
+        dropContainer.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: dropContainer.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: dropContainer.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: dropContainer.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: dropContainer.bottomAnchor)
+        ])
+        glassView.contentView = dropContainer
         panel.contentView = glassView
         // Resolve the initial SwiftUI layout while the panel is still offscreen.
         glassView.layoutSubtreeIfNeeded()
@@ -195,7 +206,7 @@ public final class PastePanelController {
     private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
         target.interceptKey = { [weak self] event in
             guard let self else { return false }
-            return self.handleQuickPasteKey(event) || self.handlePlainTextSearchReturn(event)
+            return self.handleShortcut(event) || self.handlePlainTextSearchReturn(event)
         }
         target.onCommandKey = { [weak self] event in
             self?.handleCommandKey(event) ?? false
@@ -405,7 +416,7 @@ public final class PastePanelController {
                     self.viewModel.dispatch(.closePreview)
                     return
                 }
-                if event.window?.level == .normal { self.hide() }
+                if event.window?.level == .normal { self.dismissForOutsideClick() }
             }
             return event
         }
@@ -424,7 +435,13 @@ public final class PastePanelController {
               let window = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
               let level = window[kCGWindowLayer as String] as? Int,
               level <= NSWindow.Level.modalPanel.rawValue else { return }
-        hide()
+        dismissForOutsideClick()
+    }
+
+    private func dismissForOutsideClick() {
+        if viewModel.focusState.pinboardDraft != nil { viewModel.submitPinboardDraft() }
+        else if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
+        else { hide() }
     }
 
     private func removeOutsideClickMonitor() {
@@ -435,6 +452,70 @@ public final class PastePanelController {
         localClickMonitor = nil
         globalFlagsMonitor = nil
         localFlagsMonitor = nil
+    }
+
+    func shouldCopyCards(in editor: NSTextView?) -> Bool {
+        guard viewModel.focusState.acceptsDeckSwitch, editor?.hasMarkedText() != true else { return false }
+        if case .browsing = viewModel.focusState { return true }
+        return viewModel.multipleSelection != nil && (editor?.selectedRange().length ?? 0) == 0
+    }
+
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        if event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_C),
+           shouldCopyCards(in: panel.firstResponder as? NSTextView) {
+            viewModel.pasteSelection(copyOnly: true)
+            return true
+        }
+        if handleFieldEditing(event) { return true }
+        // A key the modal declines belongs to its field editor (e.g. ⌥2).
+        if case .modal = viewModel.focusState { return handleModalKey(event) }
+        return handleDeckShortcut(event) || handleQuickPasteKey(event)
+    }
+
+    // The nonactivating panel has no Edit menu to route these equivalents.
+    // Restrict them to our own first responder and leave composition to the IME.
+    private func handleFieldEditing(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.shortcutFlags
+        guard flags.contains(.command),
+              let editor = panel.firstResponder as? NSTextView,
+              editor.isFieldEditor, editor.isEditable, !editor.hasMarkedText(),
+              let character = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        switch (flags, character) {
+        case (.command, "a"): editor.selectAll(nil)
+        case (.command, "c"): editor.copy(nil)
+        case (.command, "x"): editor.cut(nil)
+        case (.command, "v"): editor.paste(nil)
+        case (.command, "z"): editor.undoManager?.undo()
+        case ([.command, .shift], "z"): editor.undoManager?.redo()
+        default: return false
+        }
+        return true
+    }
+
+    private func handleDeckShortcut(_ event: NSEvent) -> Bool {
+        guard viewModel.focusState.acceptsDeckSwitch else { return false }
+        let flags = event.modifierFlags.shortcutFlags
+        switch (Int(event.keyCode), flags) {
+        case (kVK_ANSI_A, .command):
+            guard case .browsing = viewModel.focusState else { return false }
+            viewModel.selectAllCards()
+        case (kVK_ANSI_LeftBracket, .command): viewModel.stepDeck(-1, wraps: false)
+        case (kVK_ANSI_RightBracket, .command): viewModel.stepDeck(1, wraps: false)
+        case (kVK_Tab, .control): viewModel.stepDeck(1, wraps: true)
+        case (kVK_Tab, [.control, .shift]): viewModel.stepDeck(-1, wraps: true)
+        default: return false
+        }
+        return true
+    }
+
+    private func handleModalKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == UInt16(kVK_Escape) {
+            guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+            viewModel.dispatch(.closeModal)
+            return true
+        }
+        return event.modifierFlags.shortcutFlags == .command &&
+            (event.keyCode == UInt16(kVK_ANSI_F) || Self.quickPasteSlot(for: event.keyCode) != nil)
     }
 
     private func handleQuickPasteKey(_ event: NSEvent) -> Bool {
@@ -465,7 +546,7 @@ public final class PastePanelController {
     }
 
     private func handleCommandKey(_ event: NSEvent) -> Bool {
-        if handleQuickPasteKey(event) { return true }
+        if handleShortcut(event) { return true }
         guard event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
         if case .browsing = viewModel.focusState {
             viewModel.dispatch(.activateSearch(initialText: nil))
@@ -475,7 +556,7 @@ public final class PastePanelController {
     }
 
     private func handlePanelKeyDown(_ event: NSEvent) -> Bool {
-        if handleQuickPasteKey(event) { return true }
+        if handleShortcut(event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch viewModel.focusState {
         case .previewing:
@@ -492,18 +573,17 @@ public final class PastePanelController {
                 return true
             }
             return false
-        case .hidden:
+        case .hidden, .modal:
             return false
         }
     }
 
     private func handleBrowsingKey(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> Bool {
         switch event.keyCode {
-        case UInt16(kVK_LeftArrow):
-            viewModel.dispatch(.moveSelection(delta: -1))
-            return true
-        case UInt16(kVK_RightArrow):
-            viewModel.dispatch(.moveSelection(delta: 1))
+        case UInt16(kVK_LeftArrow), UInt16(kVK_RightArrow):
+            let delta = event.keyCode == UInt16(kVK_LeftArrow) ? -1 : 1
+            if flags.shortcutFlags == .shift { viewModel.extendSelection(delta: delta) }
+            else { viewModel.dispatch(.moveSelection(delta: delta)) }
             return true
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             let plain = viewModel.isPlainTextShortcut(flags)
@@ -516,7 +596,8 @@ public final class PastePanelController {
             viewModel.dispatch(.deleteCard(cardID: nil))
             return true
         case UInt16(kVK_Escape):
-            hide(animated: true)
+            if viewModel.multipleSelection != nil { viewModel.collapseSelection() }
+            else { hide(animated: true) }
             return true
         default:
             if Self.printableSearchCharacter(from: event, flags: flags) != nil {
@@ -754,11 +835,22 @@ private struct HUDToastView: View {
     let notice: HUDNotice
     let onAction: () -> Void
 
+    private var hudIconName: String {
+        if notice.actionURL != nil { return "hand.raised.circle.fill" }
+        if notice == .alreadyInPinboard { return "pin.circle.fill" }
+        return "exclamationmark.triangle.fill"
+    }
+
+    private var hudIconColor: Color {
+        if notice.actionURL != nil || notice == .alreadyInPinboard { return Color.accentColor }
+        return .orange
+    }
+
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: notice.actionURL != nil ? "hand.raised.circle.fill" : "exclamationmark.triangle.fill")
+            Image(systemName: hudIconName)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(notice.actionURL != nil ? Color.accentColor : .orange)
+                .foregroundStyle(hudIconColor)
 
             Text(notice.message)
                 .font(.system(size: 12.5, weight: .medium))

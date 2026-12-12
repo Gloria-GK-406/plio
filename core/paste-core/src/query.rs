@@ -3,20 +3,10 @@ use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
 const CARD_FIELDS: &str = "i.id, i.preview_text,
     CASE WHEN i.kind='files' THEN json_remove(i.meta_json,'$.paths') ELSE i.meta_json END,
-    i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at";
+    i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at,i.custom_title,
+    i.history_removed_at IS NULL";
 
 fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
-    type CardRow = (
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-    );
     let (
         id,
         preview_text,
@@ -27,12 +17,14 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         bytes,
         created_at,
         updated_at,
-    ): CardRow = row.try_into()?;
+        custom_title,
+        in_history,
+    ): (_, _, String, Option<String>, _, _, i64, _, _, _, _) = row.try_into()?;
     let metadata: CardMetadata = serde_json::from_str(&json)?;
     Ok(CardSummary {
         id,
-        kind: metadata.kind(),
         preview_text,
+        kind: metadata.kind(),
         metadata,
         thumbnail_path: thumb.map(|hash| blobs.path(&hash)).transpose()?,
         source_app_id,
@@ -40,6 +32,9 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         byte_size: bytes as u64,
         created_at,
         updated_at,
+        custom_title,
+        in_history,
+        pinboard_ids: Vec::new(),
     })
 }
 
@@ -48,7 +43,9 @@ pub(crate) fn by_id(db: &Connection, blobs: &Blobs, id: &str) -> Result<CardSumm
         "SELECT {CARD_FIELDS} FROM items i WHERE id=? AND deleted_at IS NULL"
     ))?;
     let mut rows = stmt.query([id])?;
-    card(rows.next()?.ok_or(PasteError::NotFound)?, blobs)
+    let mut item = card(rows.next()?.ok_or(PasteError::NotFound)?, blobs)?;
+    fill_memberships(db, std::slice::from_mut(&mut item))?;
+    Ok(item)
 }
 
 fn in_clause(
@@ -83,8 +80,8 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter, 
     }
     sql.push_str(" AND (");
     if term.chars().nth(2).is_none() {
-        sql.push_str("instr(i.search_text,?)>0");
-        args.push(term.into());
+        sql.push_str("instr(i.search_text,?)>0 OR (i.custom_title IS NOT NULL AND instr(paste_normalize(i.custom_title),?)>0)");
+        args.extend([term.clone().into(), term.into()]);
     } else {
         // Unary + keeps the outer loop on the chronological index.
         sql.push_str("+i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
@@ -101,7 +98,23 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter, 
     sql.push(')');
 }
 
-fn page_query(f: QueryFilter) -> (String, Vec<Value>) {
+fn scoped_select(scope: &QueryScope, args: &mut Vec<Value>, title_only: &str) -> String {
+    match scope {
+        QueryScope::History => format!(
+            "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL AND i.history_removed_at IS NULL"
+        ),
+        QueryScope::All => format!(
+            "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL"
+        ),
+        QueryScope::Pinboard { id } => {
+            args.push(id.clone().into());
+            format!("SELECT {CARD_FIELDS},{title_only} AS title_only,pi.position,pi.added_at FROM pinboard_items pi JOIN items i ON i.id=pi.item_id
+                WHERE pi.pinboard_id=? AND i.deleted_at IS NULL")
+        }
+    }
+}
+
+fn page_query(f: QueryFilter) -> Result<(String, Vec<Value>)> {
     let term = normalize(f.query.as_deref().unwrap_or_default());
     let mut args = Vec::new();
     // Links contain no whitespace. searchable() appends a newline before
@@ -110,14 +123,13 @@ fn page_query(f: QueryFilter) -> (String, Vec<Value>) {
     let title_only = if term.is_empty() {
         "0"
     } else {
-        args.push(term.clone().into());
+        args.extend([term.clone().into(), term.clone().into()]);
         "CASE WHEN i.kind='link' AND instr(i.search_text, char(10))>0
+         AND (i.custom_title IS NULL OR instr(paste_normalize(i.custom_title), ?)=0)
          THEN instr(substr(i.search_text, 1, instr(i.search_text, char(10))-1), ?)=0
          ELSE 0 END"
     };
-    let mut sql = format!(
-        "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL"
-    );
+    let mut sql = scoped_select(&f.scope, &mut args, title_only);
     search_clause(&mut sql, &mut args, &f, term);
     in_clause(
         &mut sql,
@@ -131,40 +143,126 @@ fn page_query(f: QueryFilter) -> (String, Vec<Value>) {
         "i.source_app_id",
         f.source_app_ids.into_iter(),
     );
-    if let Some(c) = f.cursor {
-        sql.push_str(" AND (i.updated_at,i.id)<(?,?)");
-        args.extend([c.updated_at.into(), c.id.into()]);
-    }
-    sql.push_str(" ORDER BY i.updated_at DESC,i.id DESC LIMIT ?");
+    let group = matches!(f.scope, QueryScope::Pinboard { .. });
+    cursor_clause(&mut sql, &mut args, group, f.cursor)?;
+    sql.push_str(if group {
+        " ORDER BY pi.position,pi.added_at DESC,pi.item_id DESC LIMIT ?"
+    } else {
+        " ORDER BY i.updated_at DESC,i.id DESC LIMIT ?"
+    });
     args.push((i64::from(f.limit) + 1).into());
-    (sql, args)
+    Ok((sql, args))
 }
 
 pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
     let limit = f.limit as usize;
-    let (sql, args) = page_query(f);
+    let group = matches!(f.scope, QueryScope::Pinboard { .. });
+    let (sql, args) = page_query(f)?;
     let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(args))?;
-    let mut page = CardPage {
-        items: Vec::new(),
-        next_cursor: None,
-        title_only_hit_ids: Vec::new(),
-    };
+    let mut page = read_page(&mut rows, blobs, group, limit)?;
+    fill_memberships(db, &mut page.items)?;
+    Ok(page)
+}
+
+fn cursor_clause(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    group: bool,
+    cursor: Option<CardCursor>,
+) -> Result<()> {
+    match (group, cursor) {
+        (_, None) => (),
+        (false, Some(CardCursor::Recent { updated_at, id })) => {
+            sql.push_str(" AND (i.updated_at,i.id)<(?,?)");
+            args.extend([updated_at.into(), id.into()]);
+        }
+        (
+            true,
+            Some(CardCursor::Pinboard {
+                position,
+                added_at,
+                id,
+            }),
+        ) => {
+            sql.push_str(" AND (pi.position>? OR (pi.position=? AND (pi.added_at,i.id)<(?,?)))");
+            args.extend([position.into(), position.into(), added_at.into(), id.into()]);
+        }
+        _ => {
+            return Err(PasteError::InvalidInput(
+                "cursor does not match query scope".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn page_cursor(group: bool, row: &Row<'_>, item: &CardSummary) -> Result<CardCursor> {
+    let id = item.id.clone();
+    Ok(if group {
+        CardCursor::Pinboard {
+            position: row.get("position")?,
+            added_at: row.get("added_at")?,
+            id,
+        }
+    } else {
+        CardCursor::Recent {
+            updated_at: item.updated_at,
+            id,
+        }
+    })
+}
+
+fn read_page(
+    rows: &mut rusqlite::Rows<'_>,
+    blobs: &Blobs,
+    group: bool,
+    limit: usize,
+) -> Result<CardPage> {
+    let mut items = Vec::new();
+    let mut title_only_hit_ids = Vec::new();
+    let mut cursor = None;
+    let mut has_more = false;
     while let Some(row) = rows.next()? {
-        if page.items.len() == limit {
-            page.next_cursor = page.items.last().map(|c| CardCursor {
-                updated_at: c.updated_at,
-                id: c.id.clone(),
-            });
+        if items.len() == limit {
+            has_more = true;
             break;
         }
         let item = card(row, blobs)?;
-        if row.get::<_, bool>("title_only")? {
-            page.title_only_hit_ids.push(item.id.clone());
+        if items.len() + 1 == limit {
+            cursor = Some(page_cursor(group, row, &item)?);
         }
-        page.items.push(item);
+        if row.get::<_, bool>("title_only")? {
+            title_only_hit_ids.push(item.id.clone());
+        }
+        items.push(item);
     }
-    Ok(page)
+    Ok(CardPage {
+        items,
+        title_only_hit_ids,
+        next_cursor: cursor.filter(|_| has_more),
+    })
+}
+
+fn fill_memberships(db: &Connection, items: &mut [CardSummary]) -> Result<()> {
+    let mut lookup: std::collections::HashMap<_, _> = items
+        .iter_mut()
+        .map(|card| (card.id.as_str(), &mut card.pinboard_ids))
+        .collect();
+    let ids = serde_json::to_string(&lookup.keys().collect::<Vec<_>>())?;
+    let mut stmt = db.prepare_cached(
+        "SELECT pi.item_id,b.id FROM pinboard_items pi
+        JOIN pinboards b ON b.id=pi.pinboard_id WHERE pi.item_id IN (SELECT value FROM json_each(?))
+        ORDER BY b.position,b.created_at,b.id",
+    )?;
+    let mut rows = stmt.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if let Some(groups) = lookup.get_mut(id.as_str()) {
+            groups.push(row.get(1)?);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn apps(db: &Connection) -> Result<Vec<SourceAppSummary>> {
@@ -227,7 +325,7 @@ mod tests {
                 kinds,
                 ..Default::default()
             };
-            let (sql, _) = page_query(filter);
+            let (sql, _) = page_query(filter).unwrap();
             sql.contains("image_text_fts")
         };
         assert!(uses_image_index(vec![], capture::INDEXED_BODY_BYTES));

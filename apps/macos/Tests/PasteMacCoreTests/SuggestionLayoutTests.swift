@@ -55,3 +55,55 @@ final class SuggestionLayoutTests: XCTestCase {
         try await waitUntil { scroll.contentView.bounds.minY >= (scroll.documentView?.bounds.height ?? .infinity) - scroll.contentView.bounds.height - 8 }
     }
 }
+
+@Test func choosingBoardSuggestionAddsRemovableFilter() {
+    let board = Pinboard(id: "draft", name: "产品草稿", color: .teal, position: 0, itemCount: 0)
+    var state = PanelFocusState.searching(SearchState(tokens: [.kind(.text)], query: "草"))
+    func send(_ input: PanelInput) {
+        _ = PanelFocusMachine.reduce(state: &state, input: input, cards: [], sourceApps: [], pinboards: [board])
+    }
+    send(.moveSuggestion(delta: 1))
+    #expect(state.searchState?.highlightedSuggestionID == SearchToken.pinboard(id: board.id, name: board.name).id)
+    send(.commitHighlightedSuggestion(hasMarkedText: false))
+    #expect(state.searchState?.queryFilter() == QueryFilter(scope: .pinboard(id: board.id), kinds: [.text], limit: 40))
+    #expect(state.searchState?.tokens == [.kind(.text), .pinboard(id: board.id, name: board.name)])
+    let selected = state.searchState?.tokens ?? []
+    #expect(SuggestionMatcher.match(query: "草", excluding: selected, sourceApps: [], pinboards: [board]).isEmpty)
+    send(.backspaceInSearch(hasMarkedText: false))
+    #expect(state.searchState?.tokens == [.kind(.text)])
+    #expect(state.searchState?.queryFilter().scope == .all)
+}
+
+@Test(arguments: [DeckSelection.history, .pinboard(id: "a")])
+func searchesStartGloballyAndPickerPreservesQuery(deck: DeckSelection) {
+    var state = PanelFocusState.browsing(selectedCardID: nil)
+    @discardableResult func send(_ input: PanelInput) -> [PanelEffect] {
+        PanelFocusMachine.reduce(state: &state, input: input, cards: [], sourceApps: [], activeDeck: deck)
+    }
+    #expect(send(.activateSearch(initialText: nil)) == [.reloadCards(.resetToFirst)])
+    #expect(state.searchState?.scope == .all)
+    #expect(state.searchState?.tokens == [])
+    send(.updateSearchQuery("doc"))
+    #expect(state.searchState?.hasActiveFilters == true)
+    let app = SearchToken.sourceApp(id: "app", name: "Notes")
+    let first = SearchToken.pinboard(id: "a", name: "Work")
+    let second = SearchToken.pinboard(id: "b", name: "Home")
+    for token in [app, .kind(.text), first, .kind(.image)] { send(.toggleFilter(token)) }
+    #expect(state.searchState?.scope == .pinboard(id: "a"))
+    send(.toggleFilter(second))
+    #expect(state.searchState?.queryFilter() == QueryFilter(scope: .pinboard(id: "b"), query: "doc",
+            kinds: [.text, .image], sourceAppIds: ["app"], limit: 40))
+    send(.toggleFilter(.pinboard(id: "b", name: "Renamed")))
+    #expect(state.searchState?.scope == .all)
+    #expect(state.searchState?.query == "doc")
+    send(.toggleFilter(app))
+    #expect(state.searchState?.tokens == [.kind(.text), .kind(.image)])
+    send(.clearSearch)
+    #expect(state.searchState == SearchState())
+    #expect(send(.escape(hasMarkedText: false)) == [.reloadCards(.resetToFirst)])
+    #expect(state == .browsing(selectedCardID: nil))
+    send(.activateSearch(initialText: "new"))
+    #expect(state.searchState?.scope == .all)
+    #expect(send(.selectDeck(.history)) == [.switchDeck(.history)])
+    #expect(state == .browsing(selectedCardID: nil))
+}

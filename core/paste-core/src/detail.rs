@@ -2,13 +2,18 @@ use crate::{blob::Blobs, *};
 use rusqlite::Connection;
 use std::{fs, path::Path};
 
-struct Stored {
+pub(crate) struct Stored {
     meta: String,
     inline: Option<String>,
     payload: Option<String>,
     rich: Option<String>,
 }
 impl Stored {
+    /// Resolve immutable blob references only after dropping the SQLite guard.
+    pub(crate) fn decode(&self, blobs: &Blobs) -> Result<Snapshot> {
+        decode(self, serde_json::from_str(&self.meta)?, blobs)
+    }
+
     fn payload_path(&self, blobs: &Blobs) -> Result<std::path::PathBuf> {
         let hash = self
             .payload
@@ -49,33 +54,43 @@ pub(crate) enum Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn resolve(self, probe: impl Fn(&Path) -> std::io::Result<bool>) -> ItemDetail {
+    pub(crate) fn resolve(
+        self,
+        probe: impl Fn(&Path) -> std::io::Result<bool>,
+    ) -> Result<ItemDetail> {
         match self {
-            Self::Ready(item) => item,
-            Self::Paths(paths) => ItemDetail::Files {
+            Self::Ready(item) => Ok(item),
+            Self::Paths(paths) => Ok(ItemDetail::Files {
                 files: paths
                     .into_iter()
                     .map(|path| {
-                        let exists = probe(Path::new(&path)).unwrap_or(false);
-                        FileReference { path, exists }
+                        // An unresolvable path only invalidates that entry. A denied
+                        // or interrupted read tells us nothing about its existence.
+                        let exists = match probe(Path::new(&path)) {
+                            Ok(exists) => exists,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => false,
+                            #[cfg(unix)]
+                            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => false,
+                            Err(e) => return Err(e),
+                        };
+                        Ok(FileReference { path, exists })
                     })
-                    .collect(),
-            },
+                    .collect::<std::io::Result<_>>()?,
+            }),
         }
     }
 }
 
-pub(crate) fn load(db: &Connection, blobs: &Blobs, id: &str) -> Result<Snapshot> {
+pub(crate) fn load(db: &Connection, id: &str) -> Result<Stored> {
     let sql = "SELECT meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash
                FROM items WHERE id = ? AND deleted_at IS NULL";
     let (meta, inline, payload, rich) = db.query_row(sql, [id], |row| row.try_into())?;
-    let data = Stored {
+    Ok(Stored {
         meta,
         inline,
         payload,
         rich,
-    };
-    decode(&data, serde_json::from_str(&data.meta)?, blobs)
+    })
 }
 
 fn decode(data: &Stored, meta: CardMetadata, blobs: &Blobs) -> Result<Snapshot> {
@@ -134,6 +149,15 @@ fn link_detail(
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_denied_probe_is_not_a_missing_file() {
+        let paths = Snapshot::Paths(vec!["/restricted/report".into()]);
+        let result = paths.resolve(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(
+            matches!(result, Err(PasteError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
 
     #[test]
     fn slow_file_probe_allows_capture_and_query_on_same_handle() {

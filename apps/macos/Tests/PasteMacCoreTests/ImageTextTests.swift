@@ -94,7 +94,8 @@ func imageTextWorkerCancelsInFlightBatchWhenPausedOrDisabled(pause: Bool) async 
     }
     panel.openPanel()
     panel.dispatch(.activateSearch(initialText: "quarterly"))
-    try await waitUntil { panel.isCurrentPageReady && panel.cards.count == 40 }
+    await panel.queryTask?.value
+    try #require(panel.isCurrentPageReady && panel.cards.count == 40)
     let tail = try #require(panel.cards.last?.id)
     #expect(panel.nextCursor == nil)
     panel.loadMoreIfNeeded(nearCardID: tail)
@@ -104,7 +105,11 @@ func imageTextWorkerCancelsInFlightBatchWhenPausedOrDisabled(pause: Bool) async 
     let job = try #require(pendingJob)
     #expect(try engine.finishImageText(job: job, text: "quarterly"))
     panel.imageTextIndexChanged()
-    try await waitUntil { panel.cards.count == 41 }
+    // The refresh schedules pagination before it returns. Await both operations
+    // so unrelated main-actor tests cannot consume a polling deadline.
+    await panel.queryTask?.value
+    await panel.loadMoreTask?.value
+    try #require(panel.cards.count == 41)
     #expect(panel.cards.last?.kind == .image)
     #expect(panel.cards[39].id == tail)
 }
@@ -171,8 +176,8 @@ func imageTextWorkerCancelsInFlightBatchWhenPausedOrDisabled(pause: Bool) async 
     #expect(Set(panel.cards.map(\.id)).count == 80)
 }
 
-@MainActor @Test(arguments: [false, true])
-func refreshingSearchPreservesSelectionMadeInFlightOrUnderPreview(preview: Bool) async throws {
+@MainActor @Test(arguments: [false, true], [false, true])
+func refreshingSearchPreservesSelectionMadeInFlightOrUnderPreview(preview: Bool, grouped: Bool) async throws {
     let store = try TestStore()
     defer { try? store.remove() }
     let engine = store.engine
@@ -182,17 +187,28 @@ func refreshingSearchPreservesSelectionMadeInFlightOrUnderPreview(preview: Bool)
         pasted = id
         return .pasted
     }
-    for number in 1...40 {
-        _ = try engine.ingest(snapshot: .init(sourceAppId: "notes", sourceAppName: "Notes", text: "Agenda \(number)"))
+    let board = grouped ? try engine.createPinboard(name: "Work", color: .blue) : nil
+    for number in 1...(grouped ? 81 : 40) {
+        let result = try engine.ingest(snapshot: .init(sourceAppId: "notes", sourceAppName: "Notes", text: "Agenda \(number)"))
+        if let board, case let .inserted(card) = result {
+            _ = try engine.pinItem(pinboardId: board.id, itemId: card.id)
+        }
     }
     panel.openPanel()
+    if let board {
+        try await waitUntil { panel.pinboards.count == 1 }
+        panel.dispatch(.selectDeck(.pinboard(id: board.id)))
+    }
     panel.dispatch(.activateSearch(initialText: "agenda"))
+    #expect(panel.currentQueryFilter.scope == .all)
+    if let board { panel.dispatch(.toggleFilter(.pinboard(id: board.id, name: board.name))) }
     await panel.queryTask?.value
     try #require(panel.cards.count == 40)
     let tail = panel.cards[39].id
     _ = try engine.updateSettings(patch: .init(imageTextSearch: true))
     _ = try engine.ingest(snapshot: .init(sourceAppId: "camera", sourceAppName: "Camera", image: screenshot()))
     let job = try #require(try engine.nextImageTextJob())
+    if let board { _ = try engine.pinItem(pinboardId: board.id, itemId: job.id) }
     _ = try engine.finishImageText(job: job, text: "agenda")
     if preview {
         panel.dispatch(.selectCard(id: tail))
@@ -207,7 +223,12 @@ func refreshingSearchPreservesSelectionMadeInFlightOrUnderPreview(preview: Bool)
     await panel.queryTask?.value
     if preview { panel.dispatch(.closePreview) }
     #expect(panel.cards.first?.id == job.id)
-    #expect(panel.cards.last?.id == tail)
+    #expect(panel.cards.dropFirst(40).first?.id == tail)
+    if grouped {
+        guard case .pinboard = panel.nextCursor else { Issue.record("Lost pinboard cursor"); return }
+    } else {
+        #expect(panel.cards.last?.id == tail)
+    }
     #expect(panel.focusState.selectedCardID == tail)
     panel.dispatch(.confirmPrimary(plainText: false, hasMarkedText: false))
     try await waitUntil { pasted != nil }

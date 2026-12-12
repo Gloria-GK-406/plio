@@ -12,6 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 "$lib/uniffi_bindgen" generate --library "$lib/libpaste_ffi.dylib" --language swift --no-format --out-dir "$tmp"
 app=apps/macos
 mkdir -p "$app"/{Generated/{PasteCoreBridge,paste_ffiFFI},Libraries}
+install -m 644 "$app/BridgeSupport/HistoryQuery.swift" "$app/Generated/PasteCoreBridge/"
 install -m 644 "$tmp/paste_ffi.swift" "$app/Generated/PasteCoreBridge/"
 install -m 644 "$tmp/paste_ffiFFI.h" "$app/Generated/paste_ffiFFI/"
 install -m 644 "$tmp/paste_ffiFFI.modulemap" "$app/Generated/paste_ffiFFI/module.modulemap"

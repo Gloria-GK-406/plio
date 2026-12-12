@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try app.start()
             coordinator = app
         } catch {
-            FileHandle.standardError.write(Data("Paste 启动失败：\(error)\n".utf8))
+            AppCoordinator.reportStartupFailure(error)
             NSApp.terminate(nil)
         }
     }

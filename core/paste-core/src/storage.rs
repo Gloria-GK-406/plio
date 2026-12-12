@@ -4,131 +4,88 @@ use crate::{
     query, *,
 };
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, named_params,
-    params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    functions::FunctionFlags, named_params, params,
 };
 use std::{collections::HashSet, path::Path};
 
 const DATABASE: &str = "paste.sqlite3";
+const SCHEMA_VERSION: i64 = 7;
 
 pub(crate) fn open_reader(dir: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
-        dir.join(DATABASE),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
+    let db = Connection::open_with_flags(dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    register_functions(&db)?;
+    Ok(db)
 }
 
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
     let mut db = Connection::open(dir.join(DATABASE))?;
-    db.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
-    )?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
     db.set_transaction_behavior(TransactionBehavior::Immediate);
+    register_functions(&db)?;
     initialize_schema(&mut db)?;
+    // WAL changes the database header, so only enable it after accepting the schema.
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     Ok(db)
+}
+
+// Used by both the writer's FTS triggers and the reader's short-title searches.
+fn register_functions(db: &Connection) -> Result<()> {
+    db.create_scalar_function(
+        "paste_normalize",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .as_deref()
+                .map(capture::normalize))
+        },
+    )?;
+    Ok(())
 }
 
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 6 {
-        migrate_schema(&tx, version)?;
-        tx.execute_batch("PRAGMA user_version=6;")?;
+    let empty = "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)";
+    match version {
+        SCHEMA_VERSION => (),
+        // A zero version alone cannot distinguish a new file from unversioned data.
+        0 if tx.query_row(empty, [], |r| r.get(0))? => {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        _ => return Err(PasteError::UnsupportedSchema(version)),
     }
+    validate_schema(&tx)?;
     Ok(tx.commit()?)
 }
 
-fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    match version {
-        0..=4 => migrate_image_text(tx, version),
-        // v5 stored individual scalars without the original text. Let the normal
-        // background queue rebuild its derived index using the new token format.
-        5 => image_text::reset_index(tx),
-        _ => Err(PasteError::Storage(format!(
-            "unsupported schema version {version}"
-        ))),
-    }
-}
-
-fn migrate_image_text(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    if version < 4 {
-        migrate_to_v3(tx, version)?;
-        tx.execute_batch(include_str!("schema_v4.sql"))?;
-    }
-    tx.execute_batch(include_str!("schema_v5.sql"))?;
-    if version == 4 {
-        image_text::migrate_v4(tx)?;
-    }
-    Ok(())
-}
-
-fn migrate_to_v3(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    match version {
-        0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => {
-            migrate_v1(tx)?;
-            migrate_v2(tx)?;
-        }
-        2 => migrate_v2(tx)?,
-        _ => (),
-    }
-    Ok(())
-}
-
-fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "DROP TRIGGER items_insert; DROP TRIGGER items_update;
-                DROP TRIGGER items_delete; DROP TABLE items_fts;
-                DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
-                ALTER TABLE items RENAME TO items_v1;",
+fn validate_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.prepare(
+        "SELECT p.id,p.name,p.color,p.position,p.created_at,p.updated_at,
+                pi.item_id,pi.position,pi.added_at,i.history_removed_at,i.custom_title
+         FROM pinboards p JOIN pinboard_items pi ON p.id=pi.pinboard_id
+         JOIN items i ON i.id=pi.item_id",
     )?;
-    tx.execute_batch(include_str!("schema.sql"))?;
-    // Preserve all v1 columns, including tombstones. The insert trigger rebuilds live FTS rows.
-    tx.execute_batch("INSERT INTO items (seq, id, kind, fingerprint, preview_text, search_text,
-                meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash,
-                source_app_id, source_app_name, byte_size, created_at, updated_at, deleted_at, origin_device_id)
-                SELECT rowid, id, kind, fingerprint, preview_text, search_text, meta_json, inline_text,
-                payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name,
-                byte_size, created_at, updated_at, deleted_at, origin_device_id FROM items_v1;
-                DROP TABLE items_v1;")?;
+    tx.prepare("SELECT search_text,custom_title FROM items_fts WHERE items_fts MATCH ?")?;
+    tx.prepare("SELECT terms FROM image_text_fts WHERE image_text_fts MATCH ?")?;
+    tx.prepare(image_text::NEXT_JOB_SQL)?;
+    monitor_state(tx, now()?)?;
+    // Missing triggers would silently leave stale entries in the search indexes.
+    let triggers_present: bool = tx.query_row(
+        "SELECT count(*)=5 FROM sqlite_schema WHERE type='trigger' AND tbl_name='items'
+         AND name IN ('items_insert','items_update','items_delete','image_text_delete','image_text_purge')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !triggers_present {
+        return Err(PasteError::Storage("missing search triggers".into()));
+    }
     Ok(())
-}
-
-/// Remove legacy `source_app_name` segments from `search_text` so free-text queries
-/// match item content only, while source app filtering uses explicit `source_app_ids`.
-fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
-    let rows: Vec<(i64, String, String, Option<String>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT seq, search_text, source_app_name, json_extract(meta_json, '$.title') FROM items",
-        )?;
-        stmt.query_map([], |row| row.try_into())?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let mut update = tx.prepare("UPDATE items SET search_text = ? WHERE seq = ?")?;
-    for (seq, search_text, app_name, title) in rows {
-        let cleaned = strip_legacy_app_from_search(&search_text, &app_name, title.as_deref());
-        if cleaned != search_text {
-            update.execute(params![cleaned, seq])?;
-        }
-    }
-    tx.execute_batch("PRAGMA user_version=3;")?;
-    Ok(())
-}
-
-fn strip_legacy_app_from_search(search_text: &str, app_name: &str, title: Option<&str>) -> String {
-    let normalized_app = capture::normalize(app_name);
-    if let Some(title) = title {
-        let normalized_title = capture::normalize(title);
-        let legacy_suffix = format!("\n{normalized_app}\n{normalized_title}");
-        if let Some(prefix) = search_text.strip_suffix(&legacy_suffix) {
-            return searchable(prefix.to_string(), Some(title));
-        }
-    }
-    let legacy_tail = format!("\n{normalized_app}");
-    if let Some(prefix) = search_text.strip_suffix(&legacy_tail) {
-        return prefix.to_string();
-    }
-    search_text.to_string()
 }
 
 pub(crate) fn settings(db: &Connection) -> Result<Settings> {
@@ -178,6 +135,16 @@ pub(crate) struct CapturePolicy {
     pub link_previews: bool,
 }
 
+impl CapturePolicy {
+    pub(crate) fn rejection_since(&self, generation: i64) -> Option<IgnoreReason> {
+        if self.clear_generation == generation {
+            self.ignored
+        } else {
+            Some(IgnoreReason::Empty)
+        }
+    }
+}
+
 pub(crate) fn capture_policy(
     db: &Connection,
     snapshot: &RawClipboardSnapshot,
@@ -204,7 +171,7 @@ pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
         coalesce(json_extract(settings, '$.clear_generation'), 0) + 1) WHERE id=1",
         [],
     )?;
-    Ok(tx.execute("DELETE FROM items", [])?)
+    collect_items(tx, None, now()?)
 }
 
 struct Previous {
@@ -261,30 +228,42 @@ impl Previous {
     ) -> Result<IngestResult> {
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
-            "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?, deleted_at=NULL WHERE id=?",
+            "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
+             custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
+             history_removed_at=NULL, deleted_at=NULL WHERE id=?",
             params![stamp, s.source_app_id, s.source_app_name, self.id],
         )?;
-        Ok(self.result(query::by_id(tx, blobs, &self.id)?))
+        Ok(Previous::result(
+            Some(self),
+            query::by_id(tx, blobs, &self.id)?,
+        ))
     }
 
-    fn result(&self, card: CardSummary) -> IngestResult {
-        if self.deleted {
-            IngestResult::Inserted(card)
-        } else {
+    fn result(previous: Option<&Self>, card: CardSummary) -> IngestResult {
+        if previous.is_some_and(|item| !item.deleted) {
             IngestResult::Bumped(card)
+        } else {
+            IngestResult::Inserted(card)
         }
     }
 }
 
 pub(crate) enum CaptureData<'a> {
-    ExistingImage(String),
-    Prepared(Prepared<'a>),
+    ExistingThumbnail(String),
+    Prepared(&'a Prepared<'a>, BlobHashes),
+}
+
+#[derive(Default)]
+pub(crate) struct BlobHashes {
+    pub payload: Option<String>,
+    pub rich: Option<String>,
+    pub thumb: Option<String>,
 }
 
 pub(crate) fn thumbnail_hash(db: &Connection, hash: &blake3::Hash) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT thumb_blob_hash FROM items WHERE fingerprint=?",
+            "SELECT thumb_blob_hash FROM items WHERE fingerprint=? AND kind='image'",
             [hash.as_bytes()],
             |row| row.get(0),
         )
@@ -302,36 +281,39 @@ pub(crate) fn save(
     now: i64,
 ) -> Result<Option<IngestResult>> {
     let old = previous(tx, hash)?;
-    if let Some(old) = &old
-        && (!old.image
-            || matches!(&data, CaptureData::ExistingImage(hash) if old.thumb.as_ref() == Some(hash)))
-    {
-        return old.bump(tx, blobs, s, now).map(Some);
-    }
-    let CaptureData::Prepared(item) = data else {
-        return Ok(None);
+    let (item, hashes) = match data {
+        CaptureData::ExistingThumbnail(hash) => {
+            let Some(prior) = old.filter(|prior| prior.thumb.as_ref() == Some(&hash)) else {
+                return Ok(None);
+            };
+            return prior.bump(tx, blobs, s, now).map(Some);
+        }
+        CaptureData::Prepared(item, hashes) => (item, hashes),
     };
+    if let Some(prior) = &old
+        && !prior.image
+    {
+        return prior.bump(tx, blobs, s, now).map(Some);
+    }
     let id = old
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
     let stamp = newest_time(tx, &id, now)?;
-    let card = item.write(tx, blobs, device, s, hash, (stamp, &id))?;
-    Ok(Some(match old {
-        Some(previous) => previous.result(card),
-        None => IngestResult::Inserted(card),
-    }))
+    item.write(tx, hashes, device, s, hash, (stamp, &id))?;
+    let card = query::by_id(tx, blobs, &id)?;
+    Ok(Some(Previous::result(old.as_ref(), card)))
 }
 
 impl Prepared<'_> {
     fn write(
         &self,
         tx: &Transaction<'_>,
-        blobs: &Blobs,
+        blobs: BlobHashes,
         device: &str,
         s: &RawClipboardSnapshot,
         hash: &blake3::Hash,
         sort_key: (i64, &str),
-    ) -> Result<CardSummary> {
+    ) -> Result<()> {
         let (stamp, id) = sort_key;
         let sql = "INSERT INTO items (
         id, kind, fingerprint, preview_text, search_text, meta_json, inline_text, payload_blob_hash,
@@ -343,7 +325,9 @@ impl Prepared<'_> {
     ) ON CONFLICT(fingerprint) DO UPDATE SET
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
         source_app_name = excluded.source_app_name,
-        thumb_blob_hash = excluded.thumb_blob_hash, deleted_at = NULL";
+        thumb_blob_hash = excluded.thumb_blob_hash,
+        custom_title = CASE WHEN items.deleted_at IS NULL THEN items.custom_title END,
+        history_removed_at = NULL, deleted_at = NULL";
         tx.execute(
             sql,
             named_params! {
@@ -354,9 +338,9 @@ impl Prepared<'_> {
                 ":search": self.search,
                 ":meta": self.meta.to_string(),
                 ":inline": self.inline,
-                ":payload": blobs.put_optional(self.payload)?,
-                ":rich": blobs.put_optional(self.rich)?,
-                ":thumb": blobs.put_optional(self.thumb.as_deref())?,
+                ":payload": blobs.payload,
+                ":rich": blobs.rich,
+                ":thumb": blobs.thumb,
                 ":app": s.source_app_id,
                 ":name": s.source_app_name,
                 ":bytes": self.byte_size as i64,
@@ -364,7 +348,7 @@ impl Prepared<'_> {
                 ":device": device,
             },
         )?;
-        query::by_id(tx, blobs, id)
+        Ok(())
     }
 }
 
@@ -372,36 +356,42 @@ pub(crate) fn update_link(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     id: &str,
+    body: String,
     title: Option<String>,
     favicon: Option<String>,
 ) -> Result<CardSummary> {
-    let card = query::by_id(tx, blobs, id)?;
-    if card.kind != ItemKind::Link {
-        return Err(PasteError::InvalidInput("expected a link".into()));
-    }
-    if let Some(hash) = &favicon
-        && !blobs.path(hash)?.is_file()
-    {
-        return Err(PasteError::InvalidInput("favicon blob is missing".into()));
-    }
-    let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) = detail::load(tx, blobs, id)? else {
-        unreachable!("link metadata")
-    };
     let title = title.as_deref().map(capture::preview);
-    let search = searchable(capture::indexed_body(&url), title.as_deref());
+    let search = searchable(body, title.as_deref());
     let sql =
         "UPDATE items SET meta_json = json_set(meta_json, '$.title', ?, '$.favicon_blob_hash', ?),
-               search_text = ? WHERE id = ?";
-    tx.execute(sql, params![title, favicon, search, id])?;
+               search_text = ? WHERE id = ? AND kind='link' AND deleted_at IS NULL";
+    if tx.execute(sql, params![title, favicon, search, id])? == 0 {
+        return Err(PasteError::NotFound);
+    }
     query::by_id(tx, blobs, id)
 }
 
 pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<usize> {
     let cutoff = settings(tx)?.retention_policy.millis().map(|ttl| now - ttl);
-    Ok(tx.execute(
-        "DELETE FROM items WHERE deleted_at IS NOT NULL OR updated_at<=?",
+    match cutoff {
+        Some(cutoff) => collect_items(tx, Some(cutoff), now),
+        None => Ok(tx.execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])?),
+    }
+}
+
+fn collect_items(tx: &Transaction<'_>, cutoff: Option<i64>, now: i64) -> Result<usize> {
+    let removed = tx.execute(
+        "DELETE FROM items WHERE deleted_at IS NOT NULL OR
+        ((?1 IS NULL OR updated_at<=?1) AND NOT EXISTS
+         (SELECT 1 FROM pinboard_items WHERE item_id=items.id))",
         [cutoff],
-    )?)
+    )?;
+    let hidden = tx.execute(
+        "UPDATE items SET history_removed_at=?2 WHERE
+        history_removed_at IS NULL AND (?1 IS NULL OR updated_at<=?1)",
+        params![cutoff, now],
+    )?;
+    Ok(removed + hidden)
 }
 
 pub(crate) fn with_durable_deletes(
@@ -424,7 +414,7 @@ pub(crate) fn with_durable_deletes(
 
 pub(crate) fn item_count(db: &Connection) -> Result<u64> {
     let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL",
+        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL AND history_removed_at IS NULL",
         [],
         |row| row.get(0),
     )?;
@@ -451,27 +441,149 @@ pub(crate) fn compact(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Take the SQLite writer lock *after* committing deletions, so rollbacks cannot
-/// restore references to removed files and other handles cannot race the sweep.
-pub(crate) fn sweep(db: &mut Connection, blobs: &Blobs) -> Result<()> {
-    let tx = db.transaction()?;
+pub(crate) fn live_blob_hashes(db: &Connection) -> Result<HashSet<String>> {
     let sql = "SELECT payload_blob_hash FROM items WHERE payload_blob_hash IS NOT NULL
         UNION ALL SELECT rich_payload_blob_hash FROM items WHERE rich_payload_blob_hash IS NOT NULL
         UNION ALL SELECT thumb_blob_hash FROM items WHERE thumb_blob_hash IS NOT NULL
         UNION ALL SELECT json_extract(meta_json, '$.favicon_blob_hash') FROM items
             WHERE kind = 'link' AND json_extract(meta_json, '$.favicon_blob_hash') IS NOT NULL";
-    let hashes: HashSet<String> = tx
+    let hashes = db
         .prepare(sql)?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    blobs.sweep(&hashes)?;
-    tx.commit()?;
-    Ok(())
+    Ok(hashes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_database_starts_at_v7_and_reopens_without_rebuilding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE);
+        let db = open(dir.path()).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        db.execute("UPDATE config SET paused_until=123 WHERE id=1", [])
+            .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let reopened = open(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("SELECT paused_until FROM config", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            123
+        );
+        drop(reopened);
+        assert!(std::fs::read(path).unwrap() == before);
+    }
+
+    #[test]
+    fn unversioned_data_and_unsupported_versions_are_rejected_without_writes() {
+        for version in [0, 1, 2, 3, 4, 5, 6, 8, -1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE);
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE existing(data TEXT); INSERT INTO existing VALUES('keep');",
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                matches!(open(dir.path()), Err(PasteError::UnsupportedSchema(found)) if found == version),
+                "unexpected result for version {version}"
+            );
+            assert!(
+                std::fs::read(path).unwrap() == before,
+                "modified version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_v7_is_rejected_without_repairing_or_resetting_it() {
+        for ddl in [
+            "DROP TABLE pinboard_items",
+            "DROP TABLE items_fts",
+            "DROP TABLE image_text_fts",
+            "DROP INDEX image_text_pending",
+            "DROP INDEX image_text_retries",
+            "DROP TRIGGER items_insert",
+            "DROP TRIGGER image_text_purge",
+            "DELETE FROM config",
+            "UPDATE config SET settings='invalid'",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE);
+            let db = open(dir.path()).unwrap();
+            db.execute_batch(ddl).unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                open(dir.path()).is_err(),
+                "accepted incomplete schema after {ddl}"
+            );
+            assert!(
+                std::fs::read(path).unwrap() == before,
+                "modified schema after {ddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_compaction_still_sweeps_orphans_and_notifies_after_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Events(AtomicUsize);
+        impl EngineEventListener for Events {
+            fn on_item_updated(&self, _: CardSummary, _: ItemUpdateCause) {}
+            fn on_history_changed(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Events::default());
+        let engine = PasteEngine::open(dir.path(), "test", Some(events.clone())).unwrap();
+        let insert = |text: String| {
+            let path = engine
+                .blobs
+                .path(&blake3::hash(text.as_bytes()).to_hex())
+                .unwrap();
+            let IngestResult::Inserted(card) = engine
+                .ingest(RawClipboardSnapshot {
+                    text: Some(text),
+                    ..Default::default()
+                })
+                .unwrap()
+            else {
+                panic!("expected a new card")
+            };
+            assert!(path.exists());
+            (card, path)
+        };
+        let (saved, retained) = insert("保留".repeat(8_000));
+        let (_, orphan) = insert("清理".repeat(8_000));
+        engine
+            .create_pinboard_with_item("资料", PinboardColor::Green, Some(&saved.id))
+            .unwrap();
+        let before = events.0.load(Ordering::SeqCst);
+        let result = engine.collect_history(true, || {
+            assert!(!orphan.exists());
+            assert!(retained.exists());
+            Err(PasteError::Storage("disk full".into()))
+        });
+        assert!(matches!(result, Err(PasteError::Storage(message)) if message == "disk full"));
+        assert_eq!(events.0.load(Ordering::SeqCst), before + 1);
+        assert!(engine.load_item_detail(&saved.id).is_ok());
+    }
 
     #[test]
     fn delete_sync_settings_are_restored_after_sweep_error() {

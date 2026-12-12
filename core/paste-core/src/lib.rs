@@ -5,6 +5,7 @@ mod detail;
 mod image_text;
 mod link;
 mod model;
+mod pinboard;
 mod query;
 mod storage;
 
@@ -89,7 +90,7 @@ impl PasteEngine {
     fn capture_snapshot(
         &self,
         snapshot: &RawClipboardSnapshot,
-    ) -> Result<(IngestResult, Option<u64>)> {
+    ) -> Result<(IngestResult, Option<link::CaptureEpoch>)> {
         let policy = self.capture_policy(snapshot)?;
         if let Some(reason) = policy.ignored {
             return Ok((IngestResult::Ignored(reason), None));
@@ -104,7 +105,7 @@ impl PasteEngine {
                 snapshot,
                 policy.clear_generation,
                 &hash,
-                storage::CaptureData::ExistingImage(thumb),
+                storage::CaptureData::ExistingThumbnail(thumb),
             )?
         {
             return Ok(saved);
@@ -113,22 +114,37 @@ impl PasteEngine {
             Ok(prepared) => prepared,
             Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
         };
+        // Skip the filesystem entirely for inline captures. A clear during decode
+        // must not even recreate unreferenced files after the sweep has finished.
+        let has_blobs = item.payload.is_some() || item.rich.is_some() || item.thumb.is_some();
+        let access = has_blobs.then(|| self.blobs.access()).transpose()?;
+        let hashes = if let Some(access) = &access {
+            let current = self.capture_policy(snapshot)?;
+            if let Some(reason) = current.rejection_since(policy.clear_generation) {
+                return Ok((IngestResult::Ignored(reason), None));
+            }
+            storage::BlobHashes {
+                payload: access.put_optional(item.payload)?,
+                rich: access.put_optional(item.rich)?,
+                thumb: access.put_optional(item.thumb.as_deref())?,
+            }
+        } else {
+            storage::BlobHashes::default()
+        };
         Ok(self
             .write_capture(
                 snapshot,
                 policy.clear_generation,
                 &hash,
-                storage::CaptureData::Prepared(item),
+                storage::CaptureData::Prepared(&item, hashes),
             )?
             .expect("prepared capture is complete"))
     }
 
-    fn existing_thumbnail(&self, hash: &blake3::Hash) -> Result<Option<String>> {
-        let thumb = storage::thumbnail_hash(&*self.db()?, hash)?;
-        match thumb {
-            Some(hash) if self.blobs.path(&hash)?.try_exists()? => Ok(Some(hash)),
-            _ => Ok(None),
-        }
+    fn existing_thumbnail(&self, fingerprint: &blake3::Hash) -> Result<Option<String>> {
+        let hash = { storage::thumbnail_hash(&*self.db()?, fingerprint)? };
+        let Some(hash) = hash else { return Ok(None) };
+        Ok(self.blobs.path(&hash)?.try_exists()?.then_some(hash))
     }
 
     fn capture_policy(&self, snapshot: &RawClipboardSnapshot) -> Result<storage::CapturePolicy> {
@@ -141,29 +157,32 @@ impl PasteEngine {
         clear_generation: i64,
         hash: &blake3::Hash,
         item: storage::CaptureData<'_>,
-    ) -> Result<Option<(IngestResult, Option<u64>)>> {
+    ) -> Result<Option<(IngestResult, Option<link::CaptureEpoch>)>> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let now = now()?;
         let policy = storage::capture_policy(&tx, snapshot, now)?;
-        if policy.clear_generation != clear_generation {
-            return Ok(Some((IngestResult::Ignored(IgnoreReason::Empty), None)));
-        }
-        if let Some(reason) = policy.ignored {
+        if let Some(reason) = policy.rejection_since(clear_generation) {
             return Ok(Some((IngestResult::Ignored(reason), None)));
         }
         let result = storage::save(&tx, &self.blobs, &self.device_id, snapshot, hash, item, now)?;
-        let epoch = policy.link_previews.then(|| self.worker.epoch());
+        let epoch = policy
+            .link_previews
+            .then(|| self.worker.epoch(policy.clear_generation));
         tx.commit()?;
         Ok(result.map(|result| (result, epoch)))
     }
 
     pub fn query_cards(&self, filter: QueryFilter) -> Result<CardPage> {
-        let reader = self
+        let mut reader = self
             .reader
             .lock()
             .map_err(|_| PasteError::Storage("query lock poisoned".into()))?;
-        query::page(&reader, &self.blobs, filter)
+        // Keep page rows and their memberships in the same committed snapshot.
+        let tx = reader.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let page = query::page(&tx, &self.blobs, filter)?;
+        tx.commit()?;
+        Ok(page)
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         query::apps(&*self.db()?)
@@ -183,14 +202,22 @@ impl PasteEngine {
 
     /// Moves a pasted item to the front and refreshes its retention timestamp.
     pub fn record_item_pasted(&self, id: &str) -> Result<()> {
+        self.record_items_pasted(&[id.to_owned()])
+    }
+
+    pub fn record_items_pasted(&self, ids: &[String]) -> Result<()> {
         let changed = {
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let stamp = storage::newest_time(&tx, id, now()?)?;
-            let changed = tx.execute(
-                "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
-                params![stamp, id],
-            )?;
+            let now = now()?;
+            let mut changed = 0;
+            for id in ids.iter().rev() {
+                let stamp = storage::newest_time(&tx, id, now)?;
+                changed += tx.execute(
+                    "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
+                    params![stamp, id],
+                )?;
+            }
             tx.commit()?;
             changed
         };
@@ -211,52 +238,42 @@ impl PasteEngine {
         probe: impl Fn(&Path) -> std::io::Result<bool>,
     ) -> Result<ItemDetail> {
         let snapshot = {
-            let mut db = self.db()?;
-            let tx = db.transaction()?;
-            let snapshot = detail::load(&tx, &self.blobs, id)?;
-            tx.commit()?;
-            snapshot
+            let _access = self.blobs.access()?;
+            let stored = detail::load(&*self.db()?, id)?;
+            stored.decode(&self.blobs)?
         };
-        Ok(snapshot.resolve(probe))
+        snapshot.resolve(probe)
     }
     pub fn delete_item(&self, id: &str) -> Result<()> {
-        let changed = self.db()?.execute(
-            "UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
-            params![now()?, id],
-        )?;
-        if changed == 0 {
-            return Err(PasteError::NotFound);
-        }
-        self.notify_history();
-        Ok(())
+        self.remove_item_reference(id, None, false)
     }
     pub fn clear_history(&self) -> Result<()> {
-        self.collect_history(true)
+        self.collect_history(true, || storage::compact(&*self.db()?))
     }
     pub fn run_maintenance_gc(&self) -> Result<()> {
-        self.collect_history(false)
+        self.collect_history(false, || Ok(()))
     }
-    fn collect_history(&self, clear: bool) -> Result<()> {
+    fn collect_history(&self, clear: bool, finish: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut notify = false;
         let result = {
             let mut db = self.db()?;
-            let result = storage::with_durable_deletes(&mut db, |db| {
+            storage::with_durable_deletes(&mut db, |db| {
                 let tx = db.transaction()?;
                 let changes = if clear {
+                    self.worker.invalidate();
                     storage::clear(&tx)?
                 } else {
                     storage::expire(&tx, now()?)?
                 };
                 tx.commit()?;
                 notify = clear || changes > 0;
-                storage::sweep(db, &self.blobs)
-            });
-            if clear {
-                result.and_then(|()| storage::compact(&db))
-            } else {
-                result
-            }
-        };
+                Ok(())
+            })
+        }
+        // Release disk space before VACUUM needs room for a second copy. A
+        // failed compaction must not strand all the blobs we just unreferenced.
+        .and_then(|()| self.blobs.sweep(|| storage::live_blob_hashes(&*self.db()?)))
+        .and_then(|()| finish());
         if notify {
             self.notify_history();
         }
@@ -310,9 +327,20 @@ impl PasteEngine {
         favicon_blob_hash: Option<String>,
     ) -> Result<()> {
         let card = {
+            let access = self.blobs.access()?;
+            let stored = detail::load(&*self.db()?, id)?;
+            let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) =
+                stored.decode(&self.blobs)?
+            else {
+                return Err(PasteError::InvalidInput("expected a link".into()));
+            };
+            let body = capture::indexed_body(&url);
+            if let Some(hash) = &favicon_blob_hash {
+                access.require_file(hash)?;
+            }
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let card = storage::update_link(&tx, &self.blobs, id, title, favicon_blob_hash)?;
+            let card = storage::update_link(&tx, &self.blobs, id, body, title, favicon_blob_hash)?;
             tx.commit()?;
             card
         };

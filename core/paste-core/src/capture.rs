@@ -388,6 +388,47 @@ mod tests {
     }
 
     #[test]
+    fn clear_between_blob_publication_and_commit_revokes_the_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "capture", None).unwrap();
+        let mut other = crate::storage::open(dir.path()).unwrap();
+        let text = "待提交".repeat(4_000);
+        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        let path = engine.blobs.path(&hash).unwrap();
+        // WAL readers can see the old policy until this second writer commits.
+        let tx = other.transaction().unwrap();
+        crate::storage::clear(&tx).unwrap();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                engine.ingest(RawClipboardSnapshot {
+                    text: Some(text),
+                    ..Default::default()
+                })
+            });
+            let start = std::time::Instant::now();
+            while !path.exists() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let published_outside_sqlite = path.exists();
+            tx.commit().unwrap();
+            assert!(published_outside_sqlite);
+            assert_eq!(
+                writer.join().unwrap().unwrap(),
+                IngestResult::Ignored(IgnoreReason::Empty)
+            );
+        });
+        engine.run_maintenance_gc().unwrap();
+        assert!(!path.exists());
+        assert!(
+            engine
+                .query_cards(Default::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn duplicate_legacy_image_bumps_without_decoding_again() {
         let dir = tempfile::tempdir().unwrap();
         let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
@@ -411,11 +452,12 @@ mod tests {
             .unwrap();
         let hash = Content::select(&snap).unwrap().fingerprint();
         {
+            let access = engine.blobs.access().unwrap();
+            let bytes = snap.image.as_deref().unwrap();
+            let payload = access.put(bytes).unwrap();
+            let thumb = access.put(thumbnail.get_ref()).unwrap();
             let mut db = engine.db().unwrap();
             let tx = db.transaction().unwrap();
-            let bytes = snap.image.as_deref().unwrap();
-            let payload = engine.blobs.put(bytes).unwrap();
-            let thumb = engine.blobs.put(thumbnail.get_ref()).unwrap();
             tx.execute("INSERT INTO items (id,kind,fingerprint,preview_text,search_text,meta_json,
                 payload_blob_hash,thumb_blob_hash,source_app_id,source_app_name,byte_size,created_at,updated_at,origin_device_id)
                 VALUES ('legacy','image',?,'16385 × 1','16385 × 1','{\"kind\":\"image\",\"width\":16385,\"height\":1,\"format\":\"png\"}',

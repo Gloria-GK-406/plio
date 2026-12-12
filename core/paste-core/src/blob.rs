@@ -9,6 +9,13 @@ use std::{
 #[derive(Clone)]
 pub(crate) struct Blobs(PathBuf);
 
+/// A reader or publisher holds this through the last read or reference commit.
+/// Always acquire it before the database mutex, never inside a transaction.
+pub(crate) struct BlobAccess<'a> {
+    store: &'a Blobs,
+    _lock: fs::File,
+}
+
 impl Blobs {
     pub fn open(dir: &Path) -> Result<Self> {
         let root = dir.join("blobs");
@@ -21,24 +28,31 @@ impl Blobs {
         }
         Ok(self.0.join(&hash[..2]).join(hash))
     }
-    /// The caller holds SQLite's IMMEDIATE write transaction through commit.
-    pub fn put(&self, data: &[u8]) -> Result<String> {
-        let hash = blake3::hash(data).to_hex().to_string();
-        let path = self.path(&hash)?;
-        if path.try_exists()? {
-            return Ok(hash);
-        }
-        fs::create_dir_all(path.parent().expect("CAS shard"))?;
-        #[cfg(unix)]
-        fs::File::open(&self.0)?.sync_all()?;
-        write_atomic(&path, data)?;
-        Ok(hash)
+    // A separate open file description per operation also coordinates concurrent
+    // engines and processes. The lock file is never part of a CAS sweep.
+    fn lock_file(&self) -> Result<fs::File> {
+        Ok(fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.0.with_file_name("blobs.lock"))?)
     }
-    pub fn put_optional(&self, data: Option<&[u8]>) -> Result<Option<String>> {
-        data.map(|bytes| self.put(bytes)).transpose()
+    pub fn access(&self) -> Result<BlobAccess<'_>> {
+        let file = self.lock_file()?;
+        file.lock_shared()?;
+        Ok(BlobAccess {
+            store: self,
+            _lock: file,
+        })
     }
 
-    pub fn sweep(&self, live: &HashSet<String>) -> Result<()> {
+    pub fn sweep(&self, live: impl FnOnce() -> Result<HashSet<String>>) -> Result<()> {
+        let file = self.lock_file()?;
+        file.lock()?;
+        // No publisher can create a reference between this snapshot and unlink.
+        // The caller drops its database guard before returning the set.
+        let live = live()?;
         visit_entries(&self.0, |shard| {
             let name = shard.file_name();
             let name = name.to_string_lossy();
@@ -46,7 +60,7 @@ impl Blobs {
                 && name.bytes().all(|b| b.is_ascii_hexdigit())
                 && shard.file_type()?.is_dir()
             {
-                sweep_shard(&shard.path(), live)?;
+                sweep_shard(&shard.path(), &live)?;
             }
             Ok(())
         })?;
@@ -79,6 +93,32 @@ impl Blobs {
             }
         }
         Ok(total)
+    }
+}
+
+impl BlobAccess<'_> {
+    pub fn put(&self, data: &[u8]) -> Result<String> {
+        let hash = blake3::hash(data).to_hex().to_string();
+        let path = self.store.path(&hash)?;
+        if path.try_exists()? {
+            return Ok(hash);
+        }
+        fs::create_dir_all(path.parent().expect("CAS shard"))?;
+        #[cfg(unix)]
+        fs::File::open(&self.store.0)?.sync_all()?;
+        write_atomic(&path, data)?;
+        Ok(hash)
+    }
+
+    pub fn put_optional(&self, data: Option<&[u8]>) -> Result<Option<String>> {
+        data.map(|bytes| self.put(bytes)).transpose()
+    }
+
+    pub fn require_file(&self, hash: &str) -> Result<()> {
+        if !self.store.path(hash)?.is_file() {
+            return Err(PasteError::InvalidInput("favicon blob is missing".into()));
+        }
+        Ok(())
     }
 }
 
@@ -187,7 +227,7 @@ mod tests {
                 .success()
         };
         assert!(flags("uchg"));
-        let result = blobs.sweep(&HashSet::new());
+        let result = blobs.sweep(|| Ok(HashSet::new()));
         assert!(flags("nouchg"));
         assert!(matches!(result, Err(PasteError::Io(_))));
         assert_eq!(
