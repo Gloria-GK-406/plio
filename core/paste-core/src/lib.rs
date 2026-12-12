@@ -79,7 +79,7 @@ impl PasteEngine {
         if let (Some(l), IngestResult::Inserted(card) | IngestResult::Bumped(card)) =
             (&self.listener, &result)
         {
-            l.on_item_updated(card.clone());
+            l.on_item_updated(card.clone(), ItemUpdateCause::Capture);
         }
         if let Some(epoch) = epoch {
             self.worker.submit(&result, epoch);
@@ -317,7 +317,7 @@ impl PasteEngine {
             card
         };
         if let Some(l) = &self.listener {
-            l.on_item_updated(card);
+            l.on_item_updated(card, ItemUpdateCause::LinkMetadata);
         }
         Ok(())
     }

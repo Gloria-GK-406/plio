@@ -4,8 +4,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct GlassCardView: View {
+    nonisolated static let size: CGFloat = 222
     static let selectedLift: CGFloat = 4
     let card: CardSummary
+    let arrival: LiveCardArrival?
     let shortcutNumber: Int?
     let showShortcutNumber: Bool
     let isPlainTextMode: Bool
@@ -45,7 +47,14 @@ struct GlassCardView: View {
     }
 
     var body: some View {
+        let pulses = !reduceMotion && arrival?.kind == .bumped
         cardSurface
+            .keyframeAnimator(initialValue: CGFloat(1), trigger: card.updatedAt) { content, scale in
+                content.scaleEffect(pulses ? scale : 1)
+            } keyframes: { _ in
+                CubicKeyframe(0.96, duration: 0.055)
+                SpringKeyframe(1, duration: 0.30, spring: .snappy)
+            }
             .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
@@ -79,7 +88,7 @@ struct GlassCardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 footerBar
             }
-            .frame(width: 222, height: 222)
+            .frame(width: Self.size, height: Self.size)
             HStack {
                 Spacer()
                 appIconBadge
@@ -88,9 +97,17 @@ struct GlassCardView: View {
             .padding(.trailing, 8)
             .allowsHitTesting(false)
         }
-        .frame(width: 222, height: 222)
+        .frame(width: Self.size, height: Self.size)
         .background(cardSurfaceColor)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            if !reduceMotion, let arrival {
+                CardArrivalSheenOverlay(arrival: arrival)
+                    .transition(.identity)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .overlay(selectionOverlay)
         .shadow(color: cardShadowColor, radius: cardShadowRadius, y: cardShadowOffset)
         .offset(y: cardVerticalOffset)
@@ -228,12 +245,14 @@ struct GlassCardView: View {
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
+                        .transition(.opacity)
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 24))
                         .foregroundStyle(.secondary)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: thumbnailImage != nil)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -462,6 +481,41 @@ struct GlassCardView: View {
     private var linkFaviconHash: String? {
         guard case let .link(_, _, _, hash) = card.metadata else { return nil }
         return hash
+    }
+}
+
+private struct CardArrivalSheenOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let arrival: LiveCardArrival
+
+    var body: some View {
+        TimelineView(.animation) { _ in
+            let progress = arrival.progress(at: .now)
+            sheen(progress: progress)
+        }
+    }
+
+    private func sheen(progress: Double) -> some View {
+        let remaining = 1 - progress
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return GeometryReader { geometry in
+            let size = geometry.size
+            LinearGradient(colors: [.clear, .accentColor.opacity(0.08),
+                                    .white.opacity(colorScheme == .dark ? 0.22 : 0.36), .clear],
+                           startPoint: .leading, endPoint: .trailing)
+                .frame(width: size.width * 0.45, height: size.height * 1.5)
+                .rotationEffect(.degrees(22))
+                .position(x: size.width / 2, y: size.height / 2)
+                .offset(x: size.width * (2 * progress - 1))
+                .opacity(remaining)
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.inset(by: 3)
+                .strokeBorder(LinearGradient(colors: [.white, .accentColor.opacity(0.55)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.5)
+                .opacity(0.5 * remaining * remaining)
+        }
     }
 }
 

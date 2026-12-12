@@ -320,73 +320,21 @@ struct GlassDeckView: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
     private var deckContent: some View {
-        switch viewModel.emptyState {
-        case .noHistory:
-            emptyHistoryView
-        case .noSearchResults:
-            noSearchResultsView
-        case .none:
-            cardStrip
-        }
-    }
-
-    private var cardStrip: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
-                    ForEach(Array(viewModel.cards.enumerated()), id: \.element.id) { index, card in
-                        let staggerDelay = Double(min(index, 10)) * 0.018
-                        GlassCardView(
-                            card: card,
-                            shortcutNumber: index < 9 ? index + 1 : nil,
-                            showShortcutNumber: viewModel.isCommandPressed,
-                            isPlainTextMode: viewModel.isPlainTextModifierPressed,
-                            isPlainTextShortcut: viewModel.isPlainTextShortcut,
-                            isSelected: viewModel.focusState.selectedCardID == card.id,
-                            dataSource: viewModel.dataSource,
-                            appIcons: viewModel.appIcons,
-                            imageCache: viewModel.imageCache,
-                            iconRevision: viewModel.iconRevision,
-                            onSelect: { viewModel.dispatch(.selectCard(id: card.id)) },
-                            onPaste: { plain in viewModel.pasteCard(id: card.id, plainText: plain) },
-                            onPreview: { viewModel.dispatch(.requestPreview(cardID: card.id)) },
-                            onOpenLink: { viewModel.openLink(cardID: card.id) },
-                            onRevealInFinder: { viewModel.revealInFinder(cardID: card.id) },
-                            onDelete: { viewModel.dispatch(.deleteCard(cardID: card.id)) },
-                            visible: viewModel.focusState.isVisible,
-                            isRevealed: viewModel.isDeckRevealed,
-                            revealDelay: staggerDelay,
-                            onDragOutside: viewModel.onDragOutside,
-                            onMissing: { viewModel.presentHUD(HUDNotice(message: card.kind == .files ? "文件已失效" : "无法读取该条记录")) },
-                            onNoPlainText: { viewModel.presentHUD(.noPlainText) },
-                            fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
-                        )
-                        .id(card.id)
-                        .onAppear {
-                            viewModel.loadMoreIfNeeded(nearCardID: card.id)
-                        }
-                        .onDisappear {
-                            viewModel.cardDisappeared(id: card.id)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-            }
-            .onChange(of: viewModel.scrollTarget) { _, target in
-                guard let target else { return }
-                if reduceMotion {
-                    proxy.scrollTo(target.cardID, anchor: .center)
-                } else {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        proxy.scrollTo(target.cardID, anchor: .center)
-                    }
-                }
+        ZStack {
+            DeckCardStrip(viewModel: viewModel)
+                .allowsHitTesting(viewModel.emptyState == .none)
+                .accessibilityHidden(viewModel.emptyState != .none)
+            switch viewModel.emptyState {
+            case .noHistory:
+                emptyHistoryView.transition(.opacity).zIndex(1)
+            case .noSearchResults:
+                noSearchResultsView.transition(.opacity).zIndex(1)
+            case .none:
+                EmptyView()
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: viewModel.arrivals.revision)
     }
 
     private var emptyHistoryView: some View {

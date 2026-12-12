@@ -4,7 +4,7 @@ import Synchronization
 
 @MainActor
 public protocol EngineEventReceiver: AnyObject {
-    func engineDidUpdateItem(_ card: CardSummary)
+    func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause)
     func engineDidChangeHistory()
 }
 
@@ -27,11 +27,11 @@ public final class EngineEventForwarder: EngineEventListener, @unchecked Sendabl
         box.withLock { $0.receiver = receiver }
     }
 
-    public func onItemUpdated(card: CardSummary) {
-        passthrough?.onItemUpdated(card: card)
+    public func onItemUpdated(card: CardSummary, cause: ItemUpdateCause) {
+        passthrough?.onItemUpdated(card: card, cause: cause)
         guard let target = box.withLock({ $0.receiver }) else { return }
         Task { @MainActor [weak target] in
-            target?.engineDidUpdateItem(card)
+            target?.engineDidUpdateItem(card, cause: cause)
         }
     }
 

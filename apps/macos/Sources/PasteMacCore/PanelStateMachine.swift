@@ -283,7 +283,7 @@ public enum PanelInput: Equatable, Sendable {
     case closePreview
     case deleteCard(cardID: String?)
     case escape(hasMarkedText: Bool)
-    case reconcileCards(resetToFirst: Bool)
+    case reconcileCards(resetToFirst: Bool, capturedID: String? = nil)
 }
 
 public enum PanelEffect: Equatable, Sendable {
@@ -329,8 +329,8 @@ public enum PanelFocusMachine {
         case let .selectCard(id):
             setSelection(state: &state, id: id)
             return []
-        case let .reconcileCards(resetToFirst):
-            return reconcileSelection(state: &state, cards: cards, resetToFirst: resetToFirst)
+        case let .reconcileCards(resetToFirst, capturedID):
+            return reconcileSelection(state: &state, cards: cards, resetToFirst: resetToFirst, capturedID: capturedID)
         default:
             return nil
         }
@@ -549,11 +549,13 @@ public enum PanelFocusMachine {
         if !plainText, let effects = commitHighlightedIfActive(state: &state, sourceApps: sourceApps) {
             return effects
         }
-        guard case .browsing = state else {
-            return pasteFromSearchIfPresent(state: state, plainText: plainText, cards: cards)
+        switch state {
+        case .browsing, .searching:
+            guard let id = exactTargetID(explicit: nil, selected: state.selectedCardID, cards: cards) else { return [] }
+            return [.paste(id: id, plainText: plainText)]
+        case .hidden, .previewing:
+            return []
         }
-        guard let id = resolvedSelection(state.selectedCardID, cards: cards) else { return [] }
-        return [.paste(id: id, plainText: plainText)]
     }
 
     private static func commitHighlightedIfActive(
@@ -565,16 +567,6 @@ public enum PanelFocusMachine {
         let hits = SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps)
         guard let hit = hits.first(where: { $0.id == id }) else { return nil }
         return addToken(state: &state, token: hit.token)
-    }
-
-    private static func pasteFromSearchIfPresent(
-        state: PanelFocusState,
-        plainText: Bool,
-        cards: [CardSummary]
-    ) -> [PanelEffect] {
-        guard case let .searching(search) = state,
-              let id = resolvedSelection(search.selectedCardID, cards: cards) else { return [] }
-        return [.paste(id: id, plainText: plainText)]
     }
 
     private static func quickPaste(
@@ -665,36 +657,26 @@ public enum PanelFocusMachine {
     private static func reconcileSelection(
         state: inout PanelFocusState,
         cards: [CardSummary],
-        resetToFirst: Bool
+        resetToFirst: Bool,
+        capturedID: String?
     ) -> [PanelEffect] {
+        // A deferred capture may have disappeared while previewing. A passive
+        // refresh must never assign Return to an unrelated result.
+        let capture = exactTargetID(explicit: capturedID, selected: nil, cards: cards)
+        let scrollTo = capture ?? (resetToFirst ? cards.first?.id : nil)
+        let next = scrollTo ?? exactTargetID(explicit: nil, selected: state.selectedCardID, cards: cards)
         switch state {
-        case let .browsing(selected):
-            let next = resetToFirst ? cards.first?.id : resolvedSelection(selected, cards: cards)
+        case .browsing:
             state = .browsing(selectedCardID: next)
-            return scrollEffectsForReconcile(next: next, previous: selected, resetToFirst: resetToFirst)
         case var .searching(search):
-            let previous = search.selectedCardID
-            let next = resetToFirst ? cards.first?.id : resolvedSelection(previous, cards: cards)
             search.selectedCardID = next
+            if capture != nil { search.highlightedSuggestionID = nil }
             state = .searching(search)
-            return scrollEffectsForReconcile(next: next, previous: previous, resetToFirst: resetToFirst)
         case .hidden, .previewing:
             return []
         }
-    }
-
-    private static func scrollEffectsForReconcile(
-        next: String?,
-        previous: String?,
-        resetToFirst: Bool
-    ) -> [PanelEffect] {
-        guard let next, resetToFirst || next != previous else { return [] }
-        return [.scrollToCard(id: next)]
-    }
-
-    private static func resolvedSelection(_ candidate: String?, cards: [CardSummary]) -> String? {
-        if let candidate, cards.contains(where: { $0.id == candidate }) { return candidate }
-        return cards.first?.id
+        guard let scrollTo else { return [] }
+        return [.scrollToCard(id: scrollTo)]
     }
 
     private static func restore(_ returnState: PanelReturnState) -> PanelFocusState {

@@ -306,7 +306,8 @@ mod tests {
 
     struct Updates(mpsc::Sender<String>);
     impl EngineEventListener for Updates {
-        fn on_item_updated(&self, card: CardSummary) {
+        fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause) {
+            assert_eq!(cause, ItemUpdateCause::Capture);
             self.0.send(card.id).unwrap();
         }
         fn on_history_changed(&self) {}
