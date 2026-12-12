@@ -202,14 +202,22 @@ impl PasteEngine {
 
     /// Moves a pasted item to the front and refreshes its retention timestamp.
     pub fn record_item_pasted(&self, id: &str) -> Result<()> {
+        self.record_items_pasted(&[id.to_owned()])
+    }
+
+    pub fn record_items_pasted(&self, ids: &[String]) -> Result<()> {
         let changed = {
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let stamp = storage::newest_time(&tx, id, now()?)?;
-            let changed = tx.execute(
-                "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
-                params![stamp, id],
-            )?;
+            let now = now()?;
+            let mut changed = 0;
+            for id in ids.iter().rev() {
+                let stamp = storage::newest_time(&tx, id, now)?;
+                changed += tx.execute(
+                    "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
+                    params![stamp, id],
+                )?;
+            }
             tx.commit()?;
             changed
         };

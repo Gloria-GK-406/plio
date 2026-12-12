@@ -1,9 +1,8 @@
+import AppKit
 import PasteCoreBridge
 import SwiftUI
 
 extension PinboardColor {
-    static let palette: [Self] = [.red, .orange, .yellow, .green, .teal, .blue, .purple, .pink]
-
     var tint: Color {
         switch self {
         case .red: .red
@@ -14,6 +13,7 @@ extension PinboardColor {
         case .blue: .blue
         case .purple: .purple
         case .pink: .pink
+        case .gray: .gray
         }
     }
 
@@ -27,22 +27,31 @@ extension PinboardColor {
         case .blue: "蓝色"
         case .purple: "紫色"
         case .pink: "粉色"
+        case .gray: "灰色"
         }
-    }
-
-    static func next(in boards: [Pinboard]) -> Self {
-        palette.first { color in !boards.contains { $0.color == color } } ?? palette[boards.count % palette.count]
     }
 }
 
-private struct TabBarScrollMetrics: Equatable {
-    static let empty = Self(contentWidth: 0, containerWidth: 0, offsetX: 0)
-    let contentWidth: CGFloat
-    let containerWidth: CGFloat
-    let offsetX: CGFloat
+struct PinboardDot: View {
+    let color: PinboardColor
+    var highlighted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var canScrollLeading: Bool { offsetX > 1 }
-    var canScrollTrailing: Bool { contentWidth - containerWidth - offsetX > 1 }
+    var body: some View {
+        Circle().fill(color.tint)
+            .overlay { Circle().strokeBorder(.black.opacity(0.15), lineWidth: 0.5) }
+            .frame(width: 12, height: 12)
+            // Only the drawing grows. Keep tab layout and drag targets fixed.
+            .scaleEffect(highlighted ? 14.0 / 12 : 1)
+            .background {
+                Circle().fill(color.tint.opacity(0.20))
+                    .frame(width: 22, height: 22)
+                    .opacity(highlighted ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: highlighted)
+            .accessibilityHidden(true)
+    }
 }
 
 private enum TabEmphasis: Equatable {
@@ -75,15 +84,16 @@ private enum TabEmphasis: Equatable {
 }
 
 struct PinboardTabBarView: View {
-    private static let tabHeight: CGFloat = 27
-    private static let tabSpacing: CGFloat = 4
-    private static let edgeFadeWidth: CGFloat = 18
+    private static let tabHeight: CGFloat = 28
+    private static let tabSpacing: CGFloat = 6
+    private static let controlSpacing: CGFloat = 18
+    private static let edgeFadeWidth: CGFloat = 8
 
     let model: PanelViewModel
 
     @Namespace private var activePillNamespace
     @State private var geometryOwner = UUID()
-    @State private var scrollMetrics = TabBarScrollMetrics.empty
+    @State private var tabStripWidth: CGFloat?
     @State private var hoveredDeck: DeckSelection?
     @State private var isPlusHovered = false
     @State private var tabFramesInStrip: [String: CGRect] = [:]
@@ -96,10 +106,15 @@ struct PinboardTabBarView: View {
     private var tabDrag: TabDragSnapshot? { tabDragPhase.activeDrag }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Self.controlSpacing) {
             tabScroller
+            if let draft = model.focusState.pinboardDraft {
+                draftTab(draft)
+                    .transition(reduceMotion ? .identity : .scale(scale: 0.9).combined(with: .opacity))
+            }
             addPinboardButton
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: model.focusState.pinboardDraft != nil)
         .onAppear {
             dragCoordinator.activatePinboardOwner(geometryOwner)
         }
@@ -119,25 +134,45 @@ struct PinboardTabBarView: View {
         }
     }
 
+    private func draftTab(_ draft: PinboardDraft) -> some View {
+        let width = (draft.name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13)]).width
+        return HStack(spacing: 4) {
+            PinboardDot(color: draft.color)
+            ModalTextField(
+                text: Binding(get: { draft.name }, set: { model.dispatch(.updatePinboardDraft($0)) }),
+                placeholder: "", submit: model.submitPinboardDraft,
+                cancel: { model.dispatch(.closeModal) }, inline: true
+            )
+            .frame(width: min(144, max(44, ceil(width) + 5)), height: 18)
+        }
+        .padding(.horizontal, 11)
+        .frame(height: Self.tabHeight)
+        .background(.primary.opacity(0.06), in: Capsule())
+        .overlay {
+            Capsule().stroke(draft.exceedsLimit ? Color.red : Color.accentColor.opacity(0.5), lineWidth: 3)
+                .padding(-1.5).allowsHitTesting(false)
+        }
+        .fixedSize()
+        .modalAnchor(.create)
+    }
+
     private var tabScroller: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 tabs
                     .padding(.vertical, 2)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabStripWidth = $0 }
             }
             .scrollIndicators(.hidden)
+            .scrollClipDisabled()
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .onScrollGeometryChange(for: TabBarScrollMetrics.self) { geo in
-                TabBarScrollMetrics(
-                    contentWidth: geo.contentSize.width,
-                    containerWidth: geo.containerSize.width,
-                    offsetX: geo.contentOffset.x + geo.contentInsets.leading
-                )
-            } action: { _, metrics in
-                scrollMetrics = metrics
-            }
-            .frame(maxWidth: scrollMetrics.contentWidth > 0 ? scrollMetrics.contentWidth : nil)
+            // 两侧各借用按钮间隔的 18 pt，最外面 8 pt 做渐隐。
+            // 最宽的胶囊放大 10% 时单侧多出 9.1 pt，仍在不透明区内。
+            .safeAreaPadding(.horizontal, Self.controlSpacing)
             .mask { edgeFadeMask }
+            // 在测量命中区域前抵消留白，保持标签与按钮的位置不变。
+            .padding(.horizontal, -Self.controlSpacing)
+            .frame(maxWidth: tabStripWidth)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { rect in
                 dragCoordinator.updatePinboardViewport(rect, owner: geometryOwner)
             }
@@ -164,16 +199,13 @@ struct PinboardTabBarView: View {
 
     private var edgeFadeMask: some View {
         HStack(spacing: 0) {
-            if scrollMetrics.canScrollLeading {
-                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: Self.edgeFadeWidth)
-            }
+            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                .frame(width: Self.edgeFadeWidth)
             Rectangle().fill(.black)
-            if scrollMetrics.canScrollTrailing {
-                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: Self.edgeFadeWidth)
-            }
+            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                .frame(width: Self.edgeFadeWidth)
         }
+        .padding(.vertical, -TabEmphasis.dropPulsing.shadowRadius)
     }
 
     private var addPinboardButton: some View {
@@ -181,9 +213,9 @@ struct PinboardTabBarView: View {
             model.dispatch(.openModal(.createPinboard(pinCardID: nil)))
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary.opacity(isPlusHovered ? 0.95 : 0.72))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(.primary.opacity(isPlusHovered ? 1 : 0.9))
+                .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(isPlusHovered ? 0.09 : 0), in: Circle())
         }
         .buttonStyle(.plain)
@@ -193,14 +225,14 @@ struct PinboardTabBarView: View {
         .fixedSize()
         .help("新建分组")
         .accessibilityLabel("新建分组")
-        .modalAnchor(.create)
     }
 
     private var tabs: some View {
-        HStack(spacing: Self.tabSpacing) {
+        let highlighted = model.highlightedBoardIDs
+        return HStack(spacing: Self.tabSpacing) {
             historyTab
             ForEach(Array(model.pinboards.enumerated()), id: \.element.id) { index, board in
-                pinboardTab(board, index: index)
+                pinboardTab(board, index: index, highlighted: highlighted.contains(board.id))
             }
         }
         .coordinateSpace(name: "tabStrip")
@@ -209,24 +241,26 @@ struct PinboardTabBarView: View {
 
     private var historyTab: some View {
         let deck = DeckSelection.history
-        let isActive = model.activeDeck == deck
+        let isActive = model.focusState.pinboardDraft == nil && model.activeDeck == deck
         let emphasis: TabEmphasis = (!isActive && hoveredDeck == deck) ? .pointerHovered : .normal
         return tabButton(deck: deck, name: "剪贴板历史", color: nil, isActive: isActive, emphasis: emphasis)
     }
 
-    private func pinboardTab(_ board: Pinboard, index: Int) -> some View {
+    private func pinboardTab(_ board: Pinboard, index: Int, highlighted: Bool) -> some View {
         let deck = DeckSelection.pinboard(id: board.id)
-        let isActive = model.activeDeck == deck
+        let isActive = model.focusState.pinboardDraft == nil && model.activeDeck == deck
         let emphasis = tabEmphasis(for: board.id, deck: deck, isActive: isActive)
         let isTabDragging = emphasis == .dragging
 
-        return tabButton(deck: deck, name: board.name, color: board.color, isActive: isActive, emphasis: emphasis)
+        return tabButton(deck: deck, name: board.name, color: board.color, isActive: isActive,
+                         emphasis: emphasis, highlighted: highlighted && tabDrag == nil)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { rect in
                 dragCoordinator.updatePinboardFrame(rect, for: board.id, owner: geometryOwner)
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("tabStrip")) } action: { rect in
                 tabFramesInStrip[board.id] = rect
             }
+            .trackBoardHover(board, model: model)
             .offset(x: tabOffset(for: board.id, index: index))
             .zIndex(isTabDragging ? 10 : (emphasis.isDropFeedback ? 5 : 0))
             .animation(
@@ -234,15 +268,7 @@ struct PinboardTabBarView: View {
                 value: tabDrag?.targetIndex
             )
             .gesture(tabReorderGesture(board: board))
-            .contextMenu {
-                Button("编辑…") { model.dispatch(.openModal(.editPinboard(board))) }
-                Menu("更改颜色") {
-                    ForEach(PinboardColor.palette, id: \.self) { color in
-                        Button(color.label) { model.updatePinboard(board, name: nil, color: color) }
-                    }
-                }
-                Button("删除分组", role: .destructive) { model.requestDeletePinboard(id: board.id) }
-            }
+            .overlay { PinboardMenuSource(model: model, board: board) }
     }
 
     private func tabEmphasis(for boardID: String, deck: DeckSelection, isActive: Bool) -> TabEmphasis {
@@ -258,12 +284,13 @@ struct PinboardTabBarView: View {
         name: String,
         color: PinboardColor?,
         isActive: Bool,
-        emphasis: TabEmphasis
+        emphasis: TabEmphasis,
+        highlighted: Bool = false
     ) -> some View {
         Button {
             model.dispatch(.selectDeck(deck))
         } label: {
-            tabLabel(name: name, color: color, isActive: isActive, emphasis: emphasis)
+            tabLabel(name: name, color: color, isActive: isActive, emphasis: emphasis, highlighted: highlighted)
         }
         .buttonStyle(.plain)
         .scaleEffect(reduceMotion ? 1.0 : emphasis.scale)
@@ -295,14 +322,15 @@ struct PinboardTabBarView: View {
         name: String,
         color: PinboardColor?,
         isActive: Bool,
-        emphasis: TabEmphasis
+        emphasis: TabEmphasis,
+        highlighted: Bool
     ) -> some View {
         HStack(spacing: 6) {
             if let color {
-                Circle().fill(color.tint).frame(width: 8, height: 8)
+                PinboardDot(color: color, highlighted: highlighted)
             } else {
                 Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .regular))
             }
             Text(name)
                 .lineLimit(1)
@@ -310,9 +338,9 @@ struct PinboardTabBarView: View {
                 .frame(maxWidth: 140)
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(.primary.opacity(isActive || emphasis.isDropFeedback ? 1.0 : 0.76))
-        .padding(.horizontal, 10)
+        .font(.system(size: 13, weight: .regular))
+        .foregroundStyle(.primary.opacity(isActive || emphasis.isDropFeedback ? 1.0 : 0.9))
+        .padding(.horizontal, 12)
         .frame(height: Self.tabHeight)
         .background { tabBackground(color: color, isActive: isActive, emphasis: emphasis) }
         .contentShape(Capsule())
@@ -334,11 +362,11 @@ struct PinboardTabBarView: View {
             }
             if let color, emphasis.isDropFeedback {
                 let isPulse = emphasis == .dropPulsing
-                Capsule()
+                let shape = Capsule(style: .circular)
+                shape
                     .fill(color.tint.opacity(isPulse ? 0.30 : 0.22))
                     .overlay {
-                        Capsule()
-                            .strokeBorder(color.tint.opacity(isPulse ? 0.90 : 0.78), lineWidth: 1.5)
+                        shape.strokeBorder(color.tint.opacity(isPulse ? 0.90 : 0.78), lineWidth: 1.5)
                     }
             }
         }
@@ -385,6 +413,9 @@ struct PinboardTabBarView: View {
             .onChanged { value in
                 guard !model.focusState.hasModalFocus,
                       dragCoordinator.draggingCardID == nil else { return }
+                if case let .board(id) = model.membershipHover {
+                    model.trackMembership(.board(id), inside: false)
+                }
                 tabDragPhase.handleDragChanged(
                     boardID: board.id,
                     currentIDs: model.pinboards.map(\.id),
@@ -397,5 +428,56 @@ struct PinboardTabBarView: View {
                     model.reorderPinboards(ids: reordered)
                 }
             }
+    }
+}
+
+/// Let SwiftUI own ordinary clicks and drags. AppKit provides native palette
+/// tracking, selection rings and keyboard navigation for the context menu.
+struct PinboardMenuSource: NSViewRepresentable {
+    let model: PanelViewModel
+    let board: Pinboard
+
+    func makeNSView(context: Context) -> MenuView { MenuView() }
+
+    func updateNSView(_ view: MenuView, context: Context) {
+        view.makeMenu = makeMenu
+    }
+
+    final class MenuView: NSView {
+        var makeMenu: (() -> NSMenu?)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent,
+                  event.type == .rightMouseDown ||
+                    (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? { makeMenu?() }
+    }
+
+    func makeMenu() -> NSMenu? {
+        guard model.focusState.acceptsDeckSwitch else { return nil }
+        let menu = NSMenu()
+        menu.addItem(CardMenuItem("重命名") {
+            model.dispatch(.openModal(.editPinboard(board)))
+        })
+        menu.addItem(CardMenuItem("删除分组") { model.requestDeletePinboard(id: board.id) })
+        menu.addItem(.separator())
+        let colors = PinboardColor.palette
+        let palette = NSMenu.palette(colors: colors.map { NSColor($0.tint) }, titles: colors.map(\.label)) { palette in
+            guard let selected = palette.selectedItems.first,
+                  let index = palette.items.firstIndex(of: selected),
+                  colors[index] != board.color else { return }
+            model.updatePinboard(board, name: nil, color: colors[index])
+        }
+        palette.selectionMode = .selectOne
+        if let index = colors.firstIndex(of: board.color) {
+            palette.selectedItems = [palette.items[index]]
+        }
+        let row = NSMenuItem()
+        row.submenu = palette
+        menu.addItem(row)
+        return menu
     }
 }

@@ -1,10 +1,10 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
-    CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, DeletePinboardResult,
-    FileReference, IgnoreReason, ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause,
-    MonitorState, PasteError, PasteMode, Pinboard, PinboardColor, PlainTextModifier, QueryFilter,
-    QueryScope, QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload,
-    Settings, SourceAppSummary, StorageStats,
+    CardBatchAction, CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata,
+    DeletePinboardResult, FileReference, IgnoreReason, ImageTextJob, IngestResult, ItemDetail,
+    ItemKind, ItemUpdateCause, MonitorState, PasteError, PasteMode, Pinboard, PinboardColor,
+    PlainTextModifier, QueryFilter, QueryScope, QuickPasteModifier, RawClipboardSnapshot,
+    RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
 
@@ -217,6 +217,24 @@ enum PinboardColor {
     Blue,
     Purple,
     Pink,
+    Gray,
+}
+
+#[uniffi::remote(Enum)]
+enum CardBatchAction {
+    SetPinboards {
+        add_to: Vec<String>,
+        remove_from: Vec<String>,
+        require_retained: Vec<String>,
+    },
+    RemoveFromHistory {
+        require_retained: Vec<String>,
+    },
+    DeletePermanently,
+    Move {
+        pinboard_id: String,
+        to_index: u32,
+    },
 }
 
 #[uniffi::remote(Enum)]

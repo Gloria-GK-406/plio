@@ -209,6 +209,24 @@ pub enum PinboardColor {
     Blue,
     Purple,
     Pink,
+    Gray,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardBatchAction {
+    SetPinboards {
+        add_to: Vec<String>,
+        remove_from: Vec<String>,
+        require_retained: Vec<String>,
+    },
+    RemoveFromHistory {
+        require_retained: Vec<String>,
+    },
+    DeletePermanently,
+    Move {
+        pinboard_id: String,
+        to_index: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

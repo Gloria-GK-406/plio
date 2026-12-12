@@ -920,7 +920,7 @@ private struct PreviewWebView: NSViewRepresentable {
             if (error as? URLError)?.code == .cancelled {
                 return
             }
-            loadState = .failed(error.localizedDescription)
+            loadState = .failed(PresentationError(error, during: .webPreview).message)
         }
     }
 }

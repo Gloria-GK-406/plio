@@ -279,8 +279,15 @@ import Testing
             try change()
             Issue.record("应报告保存及回滚错误")
         } catch {
-            #expect(error.localizedDescription.contains(original.localizedDescription))
-            #expect(error.localizedDescription.contains(rollback.localizedDescription))
+            guard case let SettingsFailure.rollback(save, restore) = error else {
+                Issue.record("应保留保存和回滚错误供诊断")
+                return
+            }
+            #expect(save as NSError == original)
+            #expect(restore as NSError == rollback)
+            #expect(!error.localizedDescription.contains(original.localizedDescription))
+            #expect(!error.localizedDescription.contains(rollback.localizedDescription))
+            #expect(error.localizedDescription.contains("无法恢复"))
         }
     }
     #expect(model.shortcutDraft == "cmd+b")

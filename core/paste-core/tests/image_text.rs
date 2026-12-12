@@ -551,19 +551,25 @@ fn pinned_ocr_survives_expiry_and_respects_clear_generation_and_filters() {
 
 #[test]
 fn incomplete_ocr_layout_rolls_back_before_marking_v7() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = ocr_fixture(dir.path(), 6);
-    db.execute_batch("DROP TABLE image_text_fts").unwrap();
-    assert!(PasteEngine::open(dir.path(), "mac", None).is_err());
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        6
-    );
-    assert!(db.prepare("SELECT custom_title FROM items").is_err());
-    assert_eq!(
-        db.query_row("SELECT id FROM items", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "shot"
-    );
+    for ddl in [
+        "DROP TABLE image_text_fts",
+        "DROP INDEX image_text_pending",
+        "DROP INDEX image_text_retries",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ocr_fixture(dir.path(), 6);
+        db.execute_batch(ddl).unwrap();
+        assert!(PasteEngine::open(dir.path(), "mac", None).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        assert!(db.prepare("SELECT custom_title FROM items").is_err());
+        assert_eq!(
+            db.query_row("SELECT id FROM items", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "shot"
+        );
+    }
 }

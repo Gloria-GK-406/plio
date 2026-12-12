@@ -184,7 +184,7 @@ func suggestionMatcherSupportsBilingualKinds(query: String, expectedKind: ItemKi
 
     let filter = state.searchState?.queryFilter(limit: 25)
     #expect(filter == QueryFilter(
-        query: "swift docs",
+        scope: .all, query: "swift docs",
         kinds: [.link],
         sourceAppIds: ["com.apple.Safari"],
         cursor: nil,
@@ -621,8 +621,9 @@ final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
         }
     }
 
+    func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool { throw Failure.simulatedFailure }
     func listPinboards() async throws -> [Pinboard] { [] }
-    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard { throw Failure.simulatedFailure }
+    func createPinboard(name: String, color: PinboardColor, pinCardIDs: [String]) async throws -> Pinboard { throw Failure.simulatedFailure }
     func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard { throw Failure.simulatedFailure }
     func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult { throw Failure.simulatedFailure }
     func deletePinboard(id: String) async throws { throw Failure.simulatedFailure }
@@ -819,10 +820,9 @@ final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     func makeCoordinator(hasHighlight: Bool) -> SearchTokenField.Coordinator {
         let fieldView = SearchTokenField(
             bridge: bridge,
-            text: "hello",
+            currentText: { "hello" },
             isFocused: true,
             hasHighlightedSuggestion: hasHighlight,
-            placeholder: "",
             onTextChange: { _ in },
             onMoveSuggestion: { _ in },
             onMoveSelection: { selectionDeltas.append($0) },
@@ -936,6 +936,62 @@ func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
 }
 
 // MARK: - 9. Round-2 Root-Cause Regression Tests (Groups A, B, C)
+
+@MainActor @Test func delayedSearchRenderCannotOverwriteNewerKeystrokes() async throws {
+    _ = NSApplication.shared
+    let model = PanelViewModel(dataSource: ControlledDataSource(), appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) {
+        _, _, _ in .pasted
+    }
+    model.openPanel()
+    defer { model.closePanel() }
+    model.dispatch(.activateSearch(initialText: "pa"))
+    let bridge = SearchFieldBridge()
+    let deck = GlassDeckView(viewModel: model, fieldBridge: bridge)
+    let delayed = deck.searchFieldView(isExpanded: true,
+                                       isSearching: true, hasHighlightedSuggestion: false)
+    // The editor and model have moved on before SwiftUI applies the previous render.
+    bridge.field.stringValue = "pas"
+    model.dispatch(.updateSearchQuery("pas"))
+    let host = NSHostingView(rootView: delayed)
+    let window = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 400, height: 32),
+                         styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    window.contentView = host
+    defer { window.contentView = nil }
+    host.layoutSubtreeIfNeeded()
+    let editor = try #require(bridge.focus(in: window))
+    #expect(editor.string == "pas")
+    editor.insertText("t", replacementRange: editor.selectedRange())
+    #expect(model.focusState.searchState?.query == "past")
+
+    // SwiftUI can also re-enter before the next edit notification reaches the model.
+    editor.string = "paste"
+    host.rootView = deck.searchFieldView(isExpanded: true,
+                                         isSearching: true, hasHighlightedSuggestion: true)
+    host.layoutSubtreeIfNeeded()
+    #expect(editor.string == "paste")
+}
+
+@MainActor @Test(arguments: [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:))])
+func immediateTypingAfterSearchTokenStartsWithAnEmptyEditor(command: Selector) async throws {
+    _ = NSApplication.shared
+    let model = PanelViewModel(dataSource: ControlledDataSource(), appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) {
+        _, _, _ in .pasted
+    }
+    let controller = PastePanelController(viewModel: model)
+    controller.show()
+    defer { controller.hide(animated: false) }
+    model.dispatch(.activateSearch(initialText: "text"))
+    try await waitUntil { controller.searchField.currentEditor() != nil && controller.searchField.stringValue == "text" }
+    let editor = try #require(controller.searchField.currentEditor() as? NSTextView)
+    let delegate = try #require(controller.searchField.delegate)
+    model.dispatch(.moveSuggestion(delta: 1))
+    #expect(delegate.control?(controller.searchField, textView: editor, doCommandBy: command) == true)
+    #expect(model.focusState.searchState?.tokens == [.kind(.text)])
+    // The next input may already be queued before the SwiftUI update.
+    editor.insertText("p", replacementRange: editor.selectedRange())
+    #expect(editor.string == "p")
+    #expect(model.focusState.searchState?.query == "p")
+}
 
 @MainActor @Test func groupA_RealWindowRunLoopSearchPreservesDelegateKeyLoopArrowsAndEscape() async throws {
     _ = NSApplication.shared
@@ -1189,8 +1245,11 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
         return try await underlying.queryCards(filter: filter)
     }
 
+    func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool {
+        try await underlying.applyCardBatch(ids: ids, action: action)
+    }
     func listPinboards() async throws -> [Pinboard] { try await underlying.listPinboards() }
-    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard { try await underlying.createPinboard(name: name, color: color, pinCardID: pinCardID) }
+    func createPinboard(name: String, color: PinboardColor, pinCardIDs: [String]) async throws -> Pinboard { try await underlying.createPinboard(name: name, color: color, pinCardIDs: pinCardIDs) }
     func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard { try await underlying.updatePinboard(id: id, name: name, color: color) }
     func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult { try await underlying.deletePinboardIfEmpty(id: id) }
     func deletePinboard(id: String) async throws { try await underlying.deletePinboard(id: id) }
@@ -1682,10 +1741,9 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     var confirmedPlain: [Bool] = []
     let fieldView = SearchTokenField(
         bridge: bridge,
-        text: "abc",
+        currentText: { "abc" },
         isFocused: true,
         hasHighlightedSuggestion: false,
-        placeholder: "",
         onTextChange: { _ in },
         onMoveSuggestion: { _ in },
         onMoveSelection: { _ in },
@@ -1870,13 +1928,16 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
 }
 
 @Test func modalPreservesSearchAndBlocksQuickPaste() {
-    var state = PanelFocusState.searching(SearchState(query: "稿", scope: .all))
+    var state = PanelFocusState.searching(SearchState(query: "稿"))
     let previous = state
     func send(_ input: PanelInput) -> [PanelEffect] {
         PanelFocusMachine.reduce(state: &state, input: input, cards: [], sourceApps: [])
     }
     _ = send(.openModal(.createPinboard(pinCardID: nil)))
-    guard case .modal = state else { Issue.record("应打开建组浮层"); return }
+    guard let draft = state.pinboardDraft else { Issue.record("应出现行内分组"); return }
+    #expect(send(.updatePinboardDraft("新分组")).isEmpty)
+    #expect(state.pinboardDraft?.name == "新分组")
+    #expect(state.pinboardDraft?.color == draft.color)
     #expect(send(.quickPaste(slot: 1, plainText: false)).isEmpty)
     #expect(send(.activateSearch(initialText: nil)).isEmpty)
     #expect(send(.escape(hasMarkedText: true)).isEmpty)
@@ -1929,6 +1990,26 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     #expect(model.activeDeck == .history)
 }
 
+@MainActor @Test func inlinePinboardDraftValidatesBeforeWritingAndCommitsOnlyOnce() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let model = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                               appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    model.openPanel()
+    defer { model.closePanel() }
+    try await waitUntil { model.isCurrentPageReady }
+    model.dispatch(.openModal(.createPinboard(pinCardID: nil)))
+    model.dispatch(.updatePinboardDraft(String(repeating: "组", count: 25)))
+    model.submitPinboardDraft()
+    #expect(model.focusState.pinboardDraft?.exceedsLimit == true)
+    #expect(try store.engine.listPinboards().isEmpty)
+    model.dispatch(.updatePinboardDraft("   "))
+    model.submitPinboardDraft()
+    model.submitPinboardDraft()
+    try await waitUntil { model.pinboards.first?.name == "未命名" }
+    #expect(try store.engine.listPinboards().count == 1)
+}
+
 @MainActor @Test func pinboardOverlayCreatesEditsAndCancelsInThePanel() async throws {
     let store = try TestStore()
     defer { try? store.remove() }
@@ -1948,6 +2029,12 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     try await waitUntil { modalEditor() != nil }
     let editor = try #require(modalEditor())
     let field = try #require(editor.delegate as? NSTextField)
+    #expect(editor.string == "未命名")
+    #expect(editor.selectedRange() == NSRange(location: 0, length: 3))
+    #expect(!field.isBordered)
+    let draftColor = try #require(model.focusState.pinboardDraft?.color)
+    #expect(PinboardColor.palette.contains(draftColor))
+    #expect(try store.engine.listPinboards().isEmpty)
     editor.setMarkedText("xiang", selectedRange: NSRange(location: 5, length: 0), replacementRange: editor.selectedRange())
     #expect(editor.hasMarkedText())
     for command in [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.cancelOperation(_:))] {
@@ -1957,6 +2044,7 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
     try await waitUntil { model.pinboards.first?.name == "项目" && model.focusState.acceptsDeckSwitch }
     let board = try #require(model.pinboards.first)
+    #expect(board.color == draftColor)
     #expect(model.activeDeck == .pinboard(id: board.id))
     model.dispatch(.openModal(.editPinboard(board)))
     try await waitUntil { modalEditor()?.string == "项目" }
@@ -1972,8 +2060,14 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     edit.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
     #expect(model.focusState.acceptsDeckSwitch)
     #expect(try store.engine.listPinboards()[0].name == "项目")
+    // Send an invalid name past the editor to exercise the real Rust error
+    // and rollback, without displaying the injected failure on the desktop.
+    var notices = [HUDNotice]()
+    model.onShowHUD = { notices.append($0) }
     model.updatePinboard(board, name: "  ", color: nil)
     try await waitUntil { model.lastHUDNotice != nil && model.pinboards.first?.name == "项目" }
+    #expect(notices == [HUDNotice(message: "分组名称不能为空")])
+    #expect(try store.engine.listPinboards()[0].name == "项目")
 }
 
 @MainActor @Test func panelPersistsBoardAndCardOrderAndGlobalRename() async throws {

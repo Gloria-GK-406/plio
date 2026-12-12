@@ -460,9 +460,9 @@ private func makeMockPasteboard(cardID: String?, extraText: String? = nil) -> NS
     try await waitUntil { model.isCurrentPageReady && model.cards.map(\.id) == ["c2", "c3"] }
     #expect(!model.canReorderActivePinboard)
 
-    // Clear search while blocking the full-board reload: cards still holds subset [c2, c3]
+    // Exit global search while blocking the full-board reload: cards still holds subset [c2, c3]
     blockNextUnfiltered = true
-    model.dispatch(.clearSearch)
+    model.dispatch(.escape(hasMarkedText: false))
     try await waitUntil { releaseUnfilteredReload != nil }
     #expect(!model.isCurrentPageReady)
     #expect(!model.canReorderActivePinboard)

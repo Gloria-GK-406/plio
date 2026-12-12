@@ -22,6 +22,76 @@ struct PinboardConsistencyTests {
         }
     }
 
+    @Test func membershipHoverDoesNotRetargetPasteAndKeyboardTakesOver() async throws {
+        var cards = [makeTestCard(id: "one"), makeTestCard(id: "two")]
+        cards[0].pinboardIds = [first.id]
+        cards[1].pinboardIds = [second.id]
+        source.queryHandler = { _ in CardPage(items: cards, nextCursor: nil) }
+        var pasted: [String] = []
+        let model = panel { pasted.append($0) }
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 2 }
+        #expect(model.highlightedBoardIDs == [first.id])
+        model.trackMembership(.card("two"), inside: true)
+        #expect(model.highlightedBoardIDs == [second.id])
+        #expect(model.focusState.selectedCardID == "one")
+        model.trackMembership(.board(first.id), inside: true)
+        model.trackMembership(.card("two"), inside: false)
+        #expect(model.membershipFocus == .board(first.id))
+        #expect(model.highlightedBoardIDs.isEmpty)
+        model.trackMembership(.board(first.id), inside: false)
+        #expect(model.highlightedBoardIDs == [first.id])
+        model.trackMembership(.card("one"), inside: true)
+        model.dispatch(.moveSelection(delta: 1))
+        #expect(model.membershipFocus == .card("two"))
+        model.trackMembership(.card("one"), inside: true)
+        model.dispatch(.confirmPrimary(plainText: false, hasMarkedText: false))
+        try await waitUntil { !pasted.isEmpty }
+        #expect(pasted == ["two"])
+    }
+
+    @Test func membershipsFollowTabOrderAndHideOnlyTheScopedBoard() async throws {
+        let third = Pinboard(id: "c", name: "同色", color: first.color, position: 2, itemCount: 1)
+        var card = makeTestCard(id: "multi")
+        card.pinboardIds = [third.id, second.id, "missing", first.id]
+        source.queryHandler = { _ in CardPage(items: [card], nextCursor: nil) }
+        let model = panel()
+        source.boards.append(third)
+        model.openPanel()
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 3 }
+        #expect(model.memberships(for: card).map(\.id) == ["a", "b", "c"])
+        model.dispatch(.selectDeck(.pinboard(id: first.id)))
+        try await waitUntil { model.canReorderActivePinboard }
+        #expect(model.memberships(for: card).map(\.id) == ["b", "c"])
+        model.dispatch(.activateSearch(initialText: "sample"))
+        await model.queryTask?.value
+        #expect(model.highlightedBoardIDs == ["a", "b", "c"])
+        model.dispatch(.toggleFilter(.pinboard(id: third.id, name: third.name)))
+        await model.queryTask?.value
+        #expect(model.highlightedBoardIDs == ["a", "b"])
+        model.trackMembership(.board(first.id), inside: true)
+        model.closePanel()
+        #expect(model.membershipFocus == nil)
+        #expect(model.membershipHover == nil)
+    }
+
+    @Test func menuPinShowsMembershipAndFailureRollsBackPulseAndDot() async throws {
+        let card = makeTestCard(id: "menu")
+        source.queryHandler = { _ in CardPage(items: [card], nextCursor: nil) }
+        source.onPin = { _, _ in throw SimulatedFailure.write }
+        let model = panel()
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 2 }
+        model.setPinned(true, boardID: second.id, cardID: card.id)
+        #expect(model.highlightedBoardIDs == [second.id])
+        #expect(model.dragCoordinator.recentlyDroppedPinboardID == second.id)
+        try await waitUntil { model.lastHUDNotice != nil }
+        #expect(model.highlightedBoardIDs.isEmpty)
+        #expect(model.dragCoordinator.recentlyDroppedPinboardID == nil)
+    }
+
     @Test func modalKeepsSelectionForAQueryThatFinishesBehindIt() async throws {
         let card = makeTestCard(id: "new")
         source.queryHandler = { _ in CardPage(items: [card], nextCursor: nil) }
@@ -38,6 +108,232 @@ struct PinboardConsistencyTests {
         model.dispatch(.escape(hasMarkedText: false))
         #expect(model.focusState.searchState?.query == "sample")
         #expect(model.focusState.selectedCardID == card.id)
+    }
+
+    @Test func membershipHaloKeepsTheOriginalDotLayout() {
+        let dot = NSHostingView(rootView: PinboardDot(color: .red))
+        let normal = dot.fittingSize
+        #expect(normal == CGSize(width: 12, height: 12))
+        dot.rootView = PinboardDot(color: .red, highlighted: true)
+        #expect(dot.fittingSize == normal)
+    }
+
+    @Test(arguments: [false, true])
+    func panelCentersSearchAndTabsIndependentlyOfTrailingActions(paused: Bool) async throws {
+        _ = NSApplication.shared
+        let model = panel()
+        source.paused = paused
+        model.openPanel()
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 2 && model.isPaused == paused }
+
+        let bridge = SearchFieldBridge()
+        let rect = CGRect(x: 0, y: 0, width: 1000, height: PanelLayoutGeometry.panelHeight)
+        let window = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless],
+                             backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: GlassDeckView(viewModel: model, fieldBridge: bridge)
+            .transaction {
+                $0.disablesAnimations = true
+                $0.animation = nil
+            })
+        window.contentView = view
+        window.setFrame(rect, display: true)
+        defer {
+            model.closePanel()
+            window.contentView = nil
+        }
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            return model.dragCoordinator.pinboardViewport.map { $0.width < 500 } == true
+        }
+        let tabs = try #require(model.dragCoordinator.pinboardViewport)
+        // Both outer controls occupy 28 points plus an 18-point gap.
+        #expect(abs(tabs.midX - view.bounds.midX) < 1)
+
+        model.dispatch(.activateSearch(initialText: nil))
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            return bridge.field.frame.width > 300 && model.dragCoordinator.pinboardViewport == nil
+        }
+        // Resizing a wide window translates the expanded field by half the width change.
+        let x = bridge.field.convert(bridge.field.bounds, to: view).midX
+        window.setContentSize(CGSize(width: 1200, height: rect.height))
+        view.layoutSubtreeIfNeeded()
+        let moved = bridge.field.convert(bridge.field.bounds, to: view).midX
+        #expect(abs(moved - x - 100) < 1)
+
+        model.dispatch(.addToken(.kind(.text)))
+        model.dispatch(.addToken(.sourceApp(id: "target", name: "PasteTarget")))
+        window.setContentSize(CGSize(width: 620, height: rect.height))
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            return view.bounds.width == 620 && bridge.field.frame.width < 300
+        }
+        #expect(model.isPaused == paused)
+        let field = bridge.field.convert(bridge.field.bounds, to: view)
+        #expect(bridge.field.placeholderString == nil)
+        #expect(field.width >= 120)
+        #expect(view.bounds.contains(field))
+        let fittingWidth = view.fittingSize.width
+        #expect(fittingWidth <= 620)
+    }
+
+    @Test(arguments: [false, true])
+    func filterWindowInheritsDeckSharingPolicy(sharingEnabled: Bool) {
+        _ = NSApplication.shared
+        let deck = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 900, height: 280),
+                           styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        deck.setFrameOrigin(CGPoint(x: -5000, y: -5000))
+        deck.sharingType = sharingEnabled ? .readOnly : .none
+        let anchor = FilterPanelAnchor.Anchor(frame: CGRect(x: 440, y: 220, width: 20, height: 24))
+        deck.contentView?.addSubview(anchor)
+        anchor.show(model: panel()) {}
+        defer { anchor.dismiss() }
+        #expect(anchor.panel?.sharingType == deck.sharingType)
+        #expect(anchor.panel?.styleMask.contains(.nonactivatingPanel) == true)
+        #expect(anchor.panel?.parent === deck)
+        #expect((anchor.panel?.frame.minY ?? 0) > deck.frame.minY + 244)
+        anchor.removeFromSuperview()
+        #expect(anchor.panel == nil)
+    }
+
+    @Test(arguments: [0, 8, 9, 100])
+    func filterPickerFitsAvailableSpaceWithAndWithoutOverflow(count: Int) async throws {
+        _ = NSApplication.shared
+        let model = panel()
+        source.apps = (0..<count).map { .init(id: "app.\($0)", name: "Example \($0)", count: 1) }
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.sourceApps.count == count && model.pinboards.count == 2 }
+        model.dispatch(.activateSearch(initialText: "doc"))
+        model.dispatch(.toggleFilter(.pinboard(id: second.id, name: second.name)))
+        let view = NSHostingView(rootView: SearchFilterPicker(model: model))
+        let size = view.fittingSize
+        #expect(size.width == 440)
+        #expect(size.height >= (count == 0 ? 160 : 300))
+        #expect(size.height <= 404)
+        view.setFrameSize(size)
+        view.layoutSubtreeIfNeeded()
+        #expect(model.focusState.searchState?.boardToken?.board(in: model)?.color == second.color)
+    }
+
+    @Test func removingFilteredBoardPreservesOtherFiltersAndText() async throws {
+        let model = panel()
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.pinboards.count == 2 }
+        model.dispatch(.activateSearch(initialText: "doc"))
+        model.dispatch(.toggleFilter(.kind(.link)))
+        model.dispatch(.toggleFilter(.pinboard(id: first.id, name: first.name)))
+        source.boards = [second]
+        model.engineDidChangeHistory()
+        try await waitUntil { model.pinboards == [second] }
+        #expect(model.currentQueryFilter == QueryFilter(scope: .all, query: "doc", kinds: [.link], limit: 40))
+    }
+
+    @Test(arguments: [nil, "a", "b"] as [String?])
+    func losingOriginBoardDuringGlobalSearchPreservesUnrelatedFilters(boardID: String?) async throws {
+        let model = panel()
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.pinboards.count == 2 }
+        model.dispatch(.selectDeck(.pinboard(id: first.id)))
+        model.dispatch(.activateSearch(initialText: "doc"))
+        model.dispatch(.toggleFilter(.kind(.link)))
+        if let boardID { model.dispatch(.toggleFilter(.pinboard(id: boardID, name: "group"))) }
+        await model.queryTask?.value
+        var release: CheckedContinuation<[Pinboard], Never>?
+        source.listPinboardsHandler = { await withCheckedContinuation { release = $0 } }
+        model.engineDidChangeHistory()
+        await model.queryTask?.value
+        try await waitUntil { release != nil }
+        release?.resume(returning: [second])
+        try await waitUntil { model.pinboards == [second] && model.isCurrentPageReady }
+        await model.queryTask?.value
+        #expect(model.deckTransitionDirection == 1)
+        #expect(model.displayedPage?.deck == .pinboard(id: second.id))
+        let expected: QueryScope = boardID == second.id ? .pinboard(id: second.id) : .all
+        #expect(model.currentQueryFilter == QueryFilter(scope: expected, query: "doc", kinds: [.link], limit: 40))
+        #expect(model.displayedPage?.scope == expected)
+        model.dispatch(.escape(hasMarkedText: false))
+        #expect(model.activeDeck == .pinboard(id: second.id))
+        #expect(model.focusState.isVisible)
+    }
+
+    @Test func removingLastBoardReturnsToPreviousNeighbor() async throws {
+        let model = panel()
+        let third = Pinboard(id: "c", name: "Third", color: .blue, position: 2, itemCount: 0)
+        source.boards = [first, second, third]
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.pinboards.count == 3 }
+        model.dispatch(.selectDeck(.pinboard(id: third.id)))
+        await model.queryTask?.value
+        source.boards = [first, second]
+        model.engineDidChangeHistory()
+        try await waitUntil { model.pinboards.count == 2 && model.isCurrentPageReady }
+        #expect(model.activeDeck == .pinboard(id: second.id))
+        #expect(model.deckTransitionDirection == -1)
+    }
+
+    enum DropTabPosition: CaseIterable, Sendable { case only, last, middle }
+
+    @Test(.serialized, arguments: DropTabPosition.allCases)
+    func rightmostVisiblePinboardKeepsItsDropOutline(position: DropTabPosition) async throws {
+        _ = NSApplication.shared
+        let model = panel()
+        let target = Pinboard(id: "target", name: position == .only ? "测试" : "较长的分组名称用于横向滚动",
+                              color: .red, position: 2, itemCount: 0)
+        if position == .only { source.boards = [] }
+        source.boards.append(target)
+        if position == .middle {
+            source.boards.append(Pinboard(id: "next", name: "下一个", color: .blue, position: 3, itemCount: 0))
+        }
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == source.boards.count }
+        if position != .only {
+            model.dispatch(.selectDeck(.pinboard(id: target.id)))
+            await model.queryTask?.value
+        }
+        let drag = model.dragCoordinator
+        drag.triggerDropPulse(pinboardID: target.id)
+        let rect = CGRect(x: 0, y: 0, width: 360, height: 48)
+        let window = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless],
+                             backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: PinboardTabBarView(model: model)
+            .frame(height: 32)
+            .frame(width: rect.width, height: rect.height)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+            .coordinateSpace(name: "deck")
+            .transaction {
+                $0.disablesAnimations = true
+                $0.animation = nil
+            })
+        window.contentView = view
+        defer { window.contentView = nil }
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id] else { return false }
+            return abs(viewport.maxX - frame.maxX) < 1
+        }
+
+        // Compare the two ends of the same outline so the test works with
+        // different display profiles, backing scales and Reduce Motion.
+        let frame = try #require(drag.pinboardFrames[target.id])
+        let pixels = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: pixels)
+        let scale = CGFloat(pixels.pixelsWide) / view.bounds.width
+        func peakRed(from start: CGFloat, to end: CGFloat) -> CGFloat {
+            let range = Int(start * scale)..<Int(end * scale)
+            return range.compactMap { x in
+                pixels.colorAt(x: x, y: pixels.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+            }.map { $0.redComponent - $0.greenComponent }.max() ?? 0
+        }
+        let left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
+        let right = peakRed(from: frame.maxX - 2, to: frame.maxX + 12)
+        #expect(left > 0.1)
+        #expect(right >= left * 0.8)
     }
 
     @Test func leavingSearchKeepsTheSelectedTabVisibleInAnOverflowingStrip() async throws {
@@ -85,6 +381,27 @@ struct PinboardConsistencyTests {
         model.dispatch(.escape(hasMarkedText: false))
         try await waitUntil { lastTabVisible() }
         #expect(model.activeDeck == .pinboard(id: last.id))
+    }
+
+    @Test func copyingBoardMemberKeepsManualPositionSelectionAndBoardCursor() async throws {
+        let model = panel()
+        let head = makeTestCard(id: "manual-first")
+        let member = makeTestCard(id: "copied")
+        let updated = makeTestCard(id: "copied", updatedAt: 200)
+        let cursor = CardCursor.pinboard(position: 1, addedAt: 20, id: member.id)
+        source.queryHandler = { _ in CardPage(items: [head, member], nextCursor: cursor) }
+        model.openPanel()
+        defer { model.closePanel() }
+        try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 2 }
+        model.dispatch(.selectDeck(.pinboard(id: first.id)))
+        await model.queryTask?.value
+        source.queryHandler = { _ in CardPage(items: [head, updated], nextCursor: cursor) }
+        model.engineDidUpdateItem(updated, cause: .capture)
+        await model.queryTask?.value
+        #expect(model.cards == [head, updated])
+        #expect(model.focusState.selectedCardID == head.id)
+        #expect(model.nextCursor == cursor)
+        #expect(model.arrivals.active.isEmpty)
     }
 
     @Test func deckTransitionWaitsForTheWinningSnapshotAndDisablesOldActions() async throws {
@@ -170,7 +487,7 @@ struct PinboardConsistencyTests {
         model.openPanel()
         try await waitUntil { model.isCurrentPageReady && !model.pinboards.isEmpty }
         model.dispatch(.activateSearch(initialText: nil))
-        model.dispatch(.setSearchScope(.all))
+        #expect(model.currentQueryFilter.scope == .all)
         await model.queryTask?.value
         model.setPinned(false, boardID: first.id, cardID: orphan.id)
         model.setPinned(false, boardID: first.id, cardID: retained.id)
@@ -410,6 +727,29 @@ struct PinboardConsistencyTests {
         resume?.resume()
         try await waitUntil { model.isCurrentPageReady && model.cards.first?.customTitle == nil }
         #expect((model.lastHUDNotice == nil) == reopen)
+    }
+
+    @Test func failedRefreshCannotBeMaskedByLoadingTheOldTail() async throws {
+        let model = panel()
+        let card = makeTestCard(id: "first")
+        let cursor = CardCursor.recent(updatedAt: 100, id: card.id)
+        source.queryHandler = { _ in CardPage(items: [card], nextCursor: cursor) }
+        model.openPanel()
+        defer { model.closePanel() }
+        await model.queryTask?.value
+        var paged = false
+        source.queryHandler = { filter in
+            guard filter.cursor != nil else { throw SimulatedFailure.read }
+            paged = true
+            return CardPage(items: [], nextCursor: nil)
+        }
+        model.reloadCards()
+        model.loadMoreIfNeeded(nearCardID: card.id)
+        await model.queryTask?.value
+        await model.loadMoreTask?.value
+        #expect(!paged)
+        #expect(model.lastQueryError != nil)
+        #expect(model.nextCursor == cursor)
     }
 
     @Test func successfulReorderCanRetryFailedRefreshPastTheOldPageEnd() async throws {

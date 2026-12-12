@@ -11,6 +11,9 @@ struct GlassDeckView: View {
         self.fieldBridge = fieldBridge
     }
 
+    @State private var trailingWidth: CGFloat = 28
+    @State private var showsFilterPicker = false
+    @State private var tokenWidth: CGFloat = 0
     @State private var searchBarLeft: CGFloat = 0
     @State private var isMagnifierHovered = false
     @State private var isMoreHovered = false
@@ -29,25 +32,9 @@ struct GlassDeckView: View {
                 .offset(y: isDeckRevealed ? 0 : 10)
                 .opacity(isDeckRevealed ? 1 : 0)
                 .animation(deckRevealAnimation, value: viewModel.isDeckRevealed)
-            ZStack {
-                if !viewModel.isCurrentPageReady, viewModel.lastQueryError != nil {
-                    VStack(spacing: 10) {
-                        Text("无法加载卡片").foregroundStyle(.secondary)
-                        Button("重试") { viewModel.reloadCards(reason: .resetToFirst) }
-                    }
-                } else if let page = viewModel.displayedPage {
-                    deckContent(page)
-                        .id(page.deck)
-                        // Keep the scroll view live during incremental searches.
-                        // Each card validates its own page before acting.
-                        .allowsHitTesting(page.deck == viewModel.activeDeck)
-                        .accessibilityHidden(!viewModel.isCurrentPageReady)
-                        .transition(deckContentTransition)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(reduceMotion || viewModel.deckTransitionDirection == 0 ? nil : .spring(duration: 0.26, bounce: 0.08),
-                       value: viewModel.displayedPage?.deck)
+            cardArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(deckSwitchAnimation, value: viewModel.displayedPage?.deck)
         }
         .padding(.top, 10)
         .padding(.bottom, 10)
@@ -61,8 +48,9 @@ struct GlassDeckView: View {
         }
         .coordinateSpace(name: "deck")
         .overlay(alignment: .topLeading) {
-            if case let .searching(search) = viewModel.focusState, !viewModel.currentSuggestions.isEmpty {
-                suggestionPopover(for: search)
+            if !showsFilterPicker, case let .searching(search) = viewModel.focusState {
+                let suggestions = viewModel.currentSuggestions
+                if !suggestions.isEmpty { suggestionPopover(for: search, suggestions: suggestions) }
             }
         }
         .overlayPreferenceValue(ModalAnchors.self) { anchors in
@@ -71,9 +59,44 @@ struct GlassDeckView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: viewModel.focusState.searchState != nil)
     }
 
+    private var deckSwitchAnimation: Animation? {
+        guard !reduceMotion, viewModel.deckTransitionDirection != 0 else { return nil }
+        return .spring(duration: 0.26, bounce: 0.08)
+    }
+
+    private var cardArea: some View {
+        ZStack {
+            if !viewModel.isCurrentPageReady, viewModel.lastQueryError != nil {
+                VStack(spacing: 10) {
+                    Text("无法加载卡片").foregroundStyle(.secondary)
+                    Button("重试") { viewModel.reloadCards(reason: .resetToFirst) }
+                }
+            } else if let page = viewModel.displayedPage {
+                deckContent(page)
+                    .id(page.deck)
+                    // Keep the scroll view live during incremental searches.
+                    // Each card validates its own page before acting.
+                    .allowsHitTesting(page.deck == viewModel.activeDeck)
+                    .accessibilityHidden(!viewModel.isCurrentPageReady)
+                    .transition(deckContentTransition)
+            }
+        }
+    }
+
     @ViewBuilder
     private func modalOverlay(_ anchors: [ModalAnchor: Anchor<CGRect>]) -> some View {
-        if case let .modal(modal, _) = viewModel.focusState {
+        if viewModel.focusState.pinboardDraft != nil {
+            GeometryReader { geometry in
+                // 仅拦截编辑框以外的点击，框内仍由原生文本编辑器处理选择和光标。
+                let editor = anchors[.create].map { geometry[$0].insetBy(dx: -3, dy: -3) } ?? .zero
+                let outside = Path { path in
+                    path.addRect(CGRect(origin: .zero, size: geometry.size))
+                    path.addRect(editor)
+                }
+                Color.clear.contentShape(outside, eoFill: true)
+                    .onTapGesture { viewModel.submitPinboardDraft() }
+            }
+        } else if case let .modal(modal, _) = viewModel.focusState {
             GeometryReader { geometry in
                 let anchor = anchors[modal.anchor].map { geometry[$0] }
                 let origin = ModalOverlayPlacement.origin(
@@ -86,24 +109,32 @@ struct GlassDeckView: View {
                     guard !CGRect(origin: origin, size: modalOverlaySize).contains(point) else { return }
                     viewModel.dispatch(.closeModal)
                 }
-                PanelModalOverlayView(model: viewModel, modal: modal)
+                Group {
+                    if case let .batch(batch) = modal {
+                        BatchPanelView(model: viewModel, batch: batch)
+                            .id(batch)
+                    } else {
+                        PanelModalOverlayView(model: viewModel, modal: modal)
+                    }
+                }
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { modalOverlaySize = $0 }
                     .offset(x: origin.x, y: origin.y)
             }
         }
     }
 
-    private func suggestionPopover(for search: SearchState) -> some View {
+    private func suggestionPopover(for search: SearchState, suggestions: [SearchSuggestion]) -> some View {
         GeometryReader { geometry in
-            let width = min(268, max(0, geometry.size.width - 28))
+            let boardsOnly = suggestions.allSatisfy { $0.token.boardID != nil }
+            let characters = suggestions.map { $0.title.count }.max() ?? 0
+            let preferred = boardsOnly ? max(120, CGFloat(characters) * 13 + 64) : 268
+            let width = min(preferred, 268, max(0, geometry.size.width - 28))
             let left = min(max(14, searchBarLeft), geometry.size.width - width - 14)
             SuggestionPopoverView(
-                suggestions: viewModel.currentSuggestions,
+                suggestions: suggestions,
                 highlightedID: search.highlightedSuggestionID,
-                appIcons: viewModel.appIcons,
-                imageCache: viewModel.imageCache,
-                iconRevision: viewModel.iconRevision,
-                onSelect: { viewModel.dispatch(.addToken($0.token)) }
+                model: viewModel,
+                onSelect: { dispatchSearchCommand(.addToken($0.token)) }
             )
             .frame(width: width)
             .offset(x: left, y: 44)
@@ -118,29 +149,45 @@ struct GlassDeckView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            searchControl
-            Spacer(minLength: 0)
+            // Mirror the actual actions width so the cluster stays on the panel
+            // centerline even when pause or retry appears.
+            Color.clear.frame(width: trailingWidth, height: 1)
+            searchControl.frame(maxWidth: .infinity)
+            trailingActions
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trailingWidth = $0 }
+        }
+        .frame(height: 32)
+    }
+
+    private var compactActions: Bool { viewModel.focusState.searchState != nil }
+
+    private var trailingActions: some View {
+        HStack(spacing: compactActions ? 3 : 8) {
             if viewModel.isCurrentPageReady, viewModel.lastQueryError != nil {
                 Button("刷新失败，重试", systemImage: "arrow.clockwise") { viewModel.reloadCards() }
+                    .labelStyle(.iconOnly)
+                    .help("刷新失败，重试")
                     .controlSize(.small)
                     .fixedSize()
             }
             if viewModel.isPaused { pausedBanner }
             moreMenuButton
         }
-        .frame(height: 32)
     }
 
     @ViewBuilder
     private var searchControl: some View {
-        let search = viewModel.focusState.searchState
+        let search = viewModel.focusState.pinboardDraft == nil ? viewModel.focusState.searchState : nil
         let isExpanded = search != nil
         let isSearching = if case .searching = viewModel.focusState { true } else { false }
-        let hasHighlighted = viewModel.currentSuggestions.contains { $0.id == search?.highlightedSuggestionID }
+        let hasHighlighted = search?.highlightedSuggestionID.map { id in
+            viewModel.currentSuggestions.contains { $0.id == id }
+        } ?? false
 
         ZStack {
             if !isExpanded {
-                HStack(spacing: 8) {
+                HStack(spacing: 18) {
                     magnifierButton
                     PinboardTabBarView(model: viewModel)
                 }
@@ -158,8 +205,8 @@ struct GlassDeckView: View {
     private var magnifierButton: some View {
         Button(action: activateSearch) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary.opacity(isMagnifierHovered ? 0.95 : 0.74))
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.primary.opacity(isMagnifierHovered ? 1 : 0.90))
                 .frame(width: 28, height: 28)
                 .background(
                     Color.primary.opacity(isMagnifierHovered ? 0.09 : 0),
@@ -171,12 +218,18 @@ struct GlassDeckView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isMagnifierHovered)
         .onHover { isMagnifierHovered = $0 }
         .disabled(!canActivateSearch)
-        .help("搜索\(viewModel.activeDeckScopeTitle) (⌘F 或直接打字)")
-        .accessibilityLabel("搜索\(viewModel.activeDeckScopeTitle)")
+        .help("搜索全部记录（⌘F 或直接打字）")
+        .accessibilityLabel("搜索全部记录，当前为\(viewModel.activeDeckScopeTitle)")
     }
 
     private var moreMenuButton: some View {
         Menu {
+            ForEach(viewModel.batchActionGroups, id: \.first?.title) { actions in
+                ForEach(actions, id: \.title) { action in
+                    Button(action.title, role: action.destructive ? .destructive : nil, action: action.perform)
+                }
+                Divider()
+            }
             if viewModel.isPaused {
                 Button("恢复记录") { viewModel.resumeCapture() }
             } else {
@@ -221,97 +274,102 @@ struct GlassDeckView: View {
         isSearching: Bool,
         hasHighlightedSuggestion: Bool
     ) -> some View {
-        HStack(spacing: isExpanded ? 6 : 0) {
-            if let search {
-                searchLeadingChrome(tokens: search.tokens)
+        HStack(spacing: isExpanded ? 16 : 0) {
+            searchCapsule(search, isSearching: isSearching, hasHighlightedSuggestion: hasHighlightedSuggestion)
+                .padding(.horizontal, isExpanded ? 10 : 0)
+                .frame(idealWidth: isExpanded ? 260 : 1, maxWidth: isExpanded ? 636 : 1)
+                .frame(height: isExpanded ? 32 : 1)
+                .background { if isExpanded { searchFieldBackground } }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { searchBarLeft = $0 }
+
+            if isExpanded {
+                SearchShortcuts(model: viewModel, onReturn: returnToHistory)
+                    .layoutPriority(1)
             }
+        }
+        .opacity(isExpanded ? 1 : 0)
+        .allowsHitTesting(isSearching)
+        .accessibilityHidden(!isExpanded)
+        .onChange(of: isSearching) { showsFilterPicker = false }
+    }
+
+    @ViewBuilder
+    private func searchCapsule(_ search: SearchState?, isSearching: Bool, hasHighlightedSuggestion: Bool) -> some View {
+        let isExpanded = search != nil
+        HStack(spacing: isExpanded ? 6 : 0) {
+            if let search { searchLeadingChrome(tokens: search.tokens) }
             searchFieldView(
-                search: search,
                 isExpanded: isExpanded,
                 isSearching: isSearching,
                 hasHighlightedSuggestion: hasHighlightedSuggestion
             )
             if let search {
-                Menu {
-                    Button(viewModel.activeDeckScopeTitle) { viewModel.dispatch(.setSearchScope(.activeDeck)) }
-                    Button("全部记录") { viewModel.dispatch(.setSearchScope(.all)) }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(scopeName(search.scope))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 112)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .frame(height: 22)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(scopeName(search.scope))
-            }
-            if search?.hasActiveFilters == true {
-                clearSearchButton
+                if search.hasActiveFilters { clearSearchButton }
+                filterButton
             }
         }
-        .padding(.horizontal, isExpanded ? 12 : 0)
-        .frame(height: isExpanded ? 32 : 1)
-        .background {
-            if isExpanded {
-                searchFieldBackground
-            }
-        }
-        .opacity(isExpanded ? 1 : 0)
-        .allowsHitTesting(isExpanded)
-        .accessibilityHidden(!isExpanded)
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { searchBarLeft = $0 }
     }
 
-    private func scopeName(_ scope: SearchScope) -> String {
-        switch scope {
-        case .activeDeck: viewModel.activeDeckScopeTitle
-        case .all: "全部记录"
-        case let .pinboard(id): viewModel.pinboards.first { $0.id == id }?.name ?? "分组"
+    private func returnToHistory() {
+        viewModel.dispatch(.selectDeck(.history))
+        if let window = fieldBridge.field.window { fieldBridge.resignFocus(in: window) }
+    }
+
+    private var filterButton: some View {
+        Button {
+            showsFilterPicker.toggle()
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 13))
+                .foregroundStyle(showsFilterPicker ? Color.accentColor : .secondary)
+                .frame(width: 20, height: 24)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("搜索筛选")
+        .help("搜索筛选")
+        .background(FilterPanelAnchor(model: viewModel, isPresented: $showsFilterPicker))
     }
 
     private var searchFieldBackground: some View {
-        Capsule()
-            .fill(colorScheme == .dark ? Color(white: 0.20, opacity: 0.96) : Color.white.opacity(0.96))
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.accentColor.opacity(0.82), lineWidth: 1.5)
-            )
-            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+        Capsule(style: .circular)
+            .fill(Color.primary.opacity(0.10))
+            .overlay {
+                Capsule(style: .circular).stroke(Color.accentColor.opacity(0.48), lineWidth: 3).padding(-1.5)
+            }
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
     }
 
-    private func searchFieldView(
-        search: SearchState?,
+    // A key can follow Return or Tab before SwiftUI applies the token row.
+    private func dispatchSearchCommand(_ input: PanelInput) {
+        viewModel.dispatch(input)
+        if case let .searching(search) = viewModel.focusState {
+            fieldBridge.synchronizeText(search.query)
+        }
+    }
+
+    func searchFieldView(
         isExpanded: Bool,
         isSearching: Bool,
         hasHighlightedSuggestion: Bool
     ) -> some View {
         let minW: CGFloat = isExpanded ? 120 : 1
-        let maxW: CGFloat = isExpanded ? 340 : 1
+        let maxW: CGFloat = isExpanded ? .infinity : 1
         let fieldH: CGFloat = isExpanded ? 20 : 1
         return SearchTokenField(
             bridge: fieldBridge,
-            text: search?.query ?? "",
+            currentText: { viewModel.focusState.searchState?.query ?? "" },
             isFocused: isSearching,
             hasHighlightedSuggestion: hasHighlightedSuggestion,
-            placeholder: searchPlaceholder(for: search),
-            onTextChange: { viewModel.dispatch(.updateSearchQuery($0)) },
+            onTextChange: {
+                if showsFilterPicker { showsFilterPicker = false }
+                viewModel.dispatch(.updateSearchQuery($0))
+            },
             onMoveSuggestion: { viewModel.dispatch(.moveSuggestion(delta: $0)) },
             onMoveSelection: { viewModel.dispatch(.moveSelection(delta: $0)) },
-            onCommitSuggestion: { viewModel.dispatch(.commitHighlightedSuggestion(hasMarkedText: $0)) },
+            onCommitSuggestion: { dispatchSearchCommand(.commitHighlightedSuggestion(hasMarkedText: $0)) },
             onConfirmPrimary: { modifiers, marked in
-                viewModel.dispatch(.confirmPrimary(plainText: viewModel.isPlainTextShortcut(modifiers), hasMarkedText: marked))
+                dispatchSearchCommand(.confirmPrimary(plainText: viewModel.isPlainTextShortcut(modifiers), hasMarkedText: marked))
             },
             onBackspaceWhenEmpty: { viewModel.dispatch(.backspaceInSearch(hasMarkedText: $0)) },
             onEscape: handleSearchEscape
@@ -319,14 +377,11 @@ struct GlassDeckView: View {
         .frame(minWidth: minW, maxWidth: maxW, minHeight: fieldH, maxHeight: fieldH)
     }
 
-    private func searchPlaceholder(for search: SearchState?) -> String {
-        guard let search, !search.tokens.isEmpty else {
-            return "搜索内容、类型或来源 App…"
-        }
-        return "继续输入关键词…"
-    }
-
     private func handleSearchEscape(_ hasMarkedText: Bool) {
+        if showsFilterPicker && !hasMarkedText {
+            showsFilterPicker = false
+            return
+        }
         viewModel.dispatch(.escape(hasMarkedText: hasMarkedText))
         if !hasMarkedText, case .browsing = viewModel.focusState, let window = fieldBridge.field.window {
             fieldBridge.resignFocus(in: window)
@@ -335,7 +390,7 @@ struct GlassDeckView: View {
 
     private var clearSearchButton: some View {
         Button {
-            viewModel.dispatch(.clearSearch)
+            dispatchSearchCommand(.clearSearch)
         } label: {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 13))
@@ -348,17 +403,28 @@ struct GlassDeckView: View {
     @ViewBuilder
     private func searchLeadingChrome(tokens: [SearchToken]) -> some View {
         Image(systemName: "magnifyingglass")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
 
-        ForEach(tokens) { token in
-            SearchTokenPill(
-                token: token,
-                appIcons: viewModel.appIcons,
-                imageCache: viewModel.imageCache,
-                iconRevision: viewModel.iconRevision,
-                onRemove: { viewModel.dispatch(.removeToken(token)) }
-            )
+        if !tokens.isEmpty {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(tokens) { token in
+                            SearchTokenPill(token: token, model: viewModel).id(token.id)
+                        }
+                    }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.width } action: { _, width in
+                    tokenWidth = width
+                }
+                .onChange(of: tokens.last?.id, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .trailing) }
+                }
+            }
+            .frame(maxWidth: tokenWidth > 0 ? min(tokenWidth, 300) : 300)
+            .frame(height: 22)
+            .layoutPriority(1)
         }
     }
 
@@ -369,15 +435,19 @@ struct GlassDeckView: View {
             HStack(spacing: 5) {
                 Image(systemName: "pause.circle.fill")
                     .font(.system(size: 11.5))
-                Text("已暂停记录 · 点击恢复")
-                    .font(.system(size: 11.5, weight: .semibold))
+                if !compactActions {
+                    Text("已暂停记录 · 点击恢复")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
             }
             .foregroundStyle(.orange)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, compactActions ? 4 : 10)
             .padding(.vertical, 5)
             .background { PanelGlassBackground(shape: Capsule()) }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("已暂停记录 · 点击恢复")
+        .help("已暂停记录 · 点击恢复")
     }
 
     private var deckContentTransition: AnyTransition {
@@ -411,7 +481,7 @@ struct GlassDeckView: View {
             if case let .pinboard(id) = page.scope,
                let board = viewModel.pinboards.first(where: { $0.id == id }) {
                 VStack(spacing: 10) {
-                    Circle().fill(board.color.tint).frame(width: 12, height: 12)
+                    PinboardDot(color: board.color)
                     Text("拖入卡片或右键固定到「\(board.name)」")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -458,14 +528,12 @@ struct GlassDeckView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 24, weight: .light))
                 .foregroundStyle(.secondary)
-            Text(viewModel.focusState.searchState.map { "在「\(scopeName($0.scope))」中未找到匹配记录" } ?? "没有找到匹配记录")
+            let board = viewModel.focusState.searchState?.boardToken?.board(in: viewModel)
+            Text(board.map { "在「\($0.name)」中未找到匹配记录" } ?? "没有找到匹配记录")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(.primary.opacity(0.85))
-            if viewModel.focusState.searchState?.scope != .all {
-                Button("在全部记录中搜索") { viewModel.dispatch(.setSearchScope(.all)) }
-            }
             Button("清空筛选") {
-                viewModel.dispatch(.clearSearch)
+                dispatchSearchCommand(.clearSearch)
             }
             .buttonStyle(.plain)
             .font(.system(size: 12, weight: .semibold))
@@ -478,29 +546,19 @@ struct GlassDeckView: View {
     }
 }
 
-private extension SearchToken {
-    @MainActor func appIcon(loaded: NSImage?, cache: ImageMemoryCache) -> NSImage? {
-        guard case let .sourceApp(id, _) = self else { return nil }
-        return loaded ?? cache.cachedOrLiveAppIcon(bundleID: id)
-    }
-}
-
 private struct SearchTokenPill: View {
     let token: SearchToken
-    let appIcons: AppIconCache
-    let imageCache: ImageMemoryCache
-    let iconRevision: UInt64
-    let onRemove: () -> Void
-
-    @State private var loadedAppIcon: NSImage?
+    let model: PanelViewModel
 
     var body: some View {
         HStack(spacing: 4) {
-            tokenIcon
-            Text(token.displayTitle)
-                .font(.system(size: 11.5, weight: .semibold))
+            SearchFilterIcon(token: token, model: model).frame(width: 13, height: 13)
+            Text(token.board(in: model)?.name ?? token.displayTitle)
+                .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
-            Button(action: onRemove) {
+                .frame(maxWidth: 138)
+                .fixedSize(horizontal: true, vertical: false)
+            Button { model.dispatch(.removeToken(token)) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .bold))
                     .frame(width: 14, height: 14)
@@ -513,45 +571,13 @@ private struct SearchTokenPill: View {
         .padding(.trailing, 4)
         .frame(height: 22)
         .background(Color.accentColor.opacity(0.14), in: Capsule())
-        .task(id: "\(token.id)-\(iconRevision)") {
-            if case let .sourceApp(id, _) = token {
-                if let immediate = imageCache.cachedOrLiveAppIcon(bundleID: id) {
-                    loadedAppIcon = immediate
-                } else {
-                    loadedAppIcon = await imageCache.loadAppIcon(bundleID: id, diskCache: appIcons)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var tokenIcon: some View {
-        switch token {
-        case .pinboard: Image(systemName: "pin.fill")
-        case let .kind(kind):
-            Image(systemName: kind.symbolName)
-                .font(.system(size: 10.5, weight: .semibold))
-        case .sourceApp:
-            if let appIcon = token.appIcon(loaded: loadedAppIcon, cache: imageCache) {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 13, height: 13)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            } else {
-                Image(systemName: "app.fill")
-                    .font(.system(size: 10.5))
-            }
-        }
     }
 }
 
 private struct SuggestionPopoverView: View {
     let suggestions: [SearchSuggestion]
     let highlightedID: String?
-    let appIcons: AppIconCache
-    let imageCache: ImageMemoryCache
-    let iconRevision: UInt64
+    let model: PanelViewModel
     let onSelect: (SearchSuggestion) -> Void
 
     var body: some View {
@@ -569,9 +595,7 @@ private struct SuggestionPopoverView: View {
                         SuggestionRowView(
                             suggestion: item,
                             isHighlighted: highlightedID == item.id,
-                            appIcons: appIcons,
-                            imageCache: imageCache,
-                            iconRevision: iconRevision,
+                            model: model,
                             onSelect: { onSelect(item) }
                         )
                         .id(item.id)
@@ -596,21 +620,20 @@ private struct SuggestionPopoverView: View {
 private struct SuggestionRowView: View {
     let suggestion: SearchSuggestion
     let isHighlighted: Bool
-    let appIcons: AppIconCache
-    let imageCache: ImageMemoryCache
-    let iconRevision: UInt64
+    let model: PanelViewModel
     let onSelect: () -> Void
 
-    @State private var loadedAppIcon: NSImage?
     @State private var isHovered = false
 
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 9) {
-                rowIcon
+                SearchFilterIcon(token: suggestion.token, model: model)
+                    .frame(width: 16, height: 16)
+                    .foregroundStyle(isHighlighted ? Color.white : .primary)
                 highlightedTitle
-                Spacer(minLength: 6)
                 if !suggestion.subtitle.isEmpty {
+                    Spacer(minLength: 6)
                     Text(suggestion.subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(isHighlighted ? .white.opacity(0.84) : .secondary)
@@ -622,60 +645,12 @@ private struct SuggestionRowView: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .task(id: "\(suggestion.id)-\(iconRevision)") {
-            if case let .sourceApp(id, _) = suggestion.token {
-                if let immediate = imageCache.cachedOrLiveAppIcon(bundleID: id) {
-                    loadedAppIcon = immediate
-                } else {
-                    loadedAppIcon = await imageCache.loadAppIcon(bundleID: id, diskCache: appIcons)
-                }
-            }
-        }
     }
 
     private var rowBackground: Color {
         if isHighlighted { return Color.accentColor }
         if isHovered { return Color.primary.opacity(0.08) }
         return .clear
-    }
-
-    @ViewBuilder
-    private var rowIcon: some View {
-        switch suggestion.token {
-        case .pinboard: Image(systemName: "pin.fill").frame(width: 20, height: 20)
-        case let .kind(kind): kindIcon(kind)
-        case .sourceApp:
-            sourceAppIcon
-        }
-    }
-
-    private func kindIcon(_ kind: ItemKind) -> some View {
-        let tint = isHighlighted ? Color.white : Color.accentColor
-        return Image(systemName: kind.symbolName)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(tint)
-            .frame(width: 20, height: 20)
-            .background(
-                tint.opacity(0.16),
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-            )
-    }
-
-    @ViewBuilder
-    private var sourceAppIcon: some View {
-        if let appIcon = suggestion.token.appIcon(loaded: loadedAppIcon, cache: imageCache) {
-            Image(nsImage: appIcon)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: 20, height: 20)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        } else {
-            Image(systemName: "app.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(isHighlighted ? .white : .secondary)
-                .frame(width: 20, height: 20)
-        }
     }
 
     private var highlightedTitle: some View {

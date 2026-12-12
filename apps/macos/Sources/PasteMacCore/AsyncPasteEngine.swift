@@ -3,7 +3,8 @@ import PasteCoreBridge
 
 public protocol PanelDataSource: Sendable {
     func listPinboards() async throws -> [Pinboard]
-    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard
+    func createPinboard(name: String, color: PinboardColor, pinCardIDs: [String]) async throws -> Pinboard
+    func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool
     func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard
     func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult
     func deletePinboard(id: String) async throws
@@ -36,9 +37,12 @@ public struct PasteEngineBackend: PanelDataSource {
         try engine.listPinboards()
     }
 
-    @concurrent public func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard {
-        if let pinCardID { return try engine.createPinboardWithItem(name: name, color: color, itemId: pinCardID) }
-        return try engine.createPinboard(name: name, color: color)
+    @concurrent public func createPinboard(name: String, color: PinboardColor, pinCardIDs: [String]) async throws -> Pinboard {
+        try engine.createPinboardWithItems(name: name, color: color, itemIds: pinCardIDs)
+    }
+
+    @concurrent public func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool {
+        try engine.applyCardBatch(itemIds: ids, action: action)
     }
 
     @concurrent public func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard {
@@ -156,7 +160,8 @@ extension PasteEngine {
         try loadItemDetail(id: id)
     }
 
-    @concurrent func recordItemPastedOffMain(id: String) async throws {
-        try recordItemPasted(id: id)
+    @concurrent func recordItemsPastedOffMain(ids: [String]) async throws {
+        if ids.count == 1, let id = ids.first { try recordItemPasted(id: id) }
+        else { try recordItemsPasted(ids: ids) }
     }
 }

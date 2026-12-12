@@ -1738,3 +1738,122 @@ fn delete_if_empty_observes_other_handle_and_preserves_pinned_only_card() {
         Err(PasteError::NotFound)
     ));
 }
+
+#[test]
+fn batch_pins_preserve_selection_order_existing_positions_and_gray_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "batch", None).unwrap();
+    let ids = ["a", "b", "c", "d"]
+        .map(|value| inserted(engine.ingest(snapshot(value, "Editor")).unwrap()).id);
+    let a = engine
+        .create_pinboard_with_items("A", PinboardColor::Gray, &ids[2..])
+        .unwrap();
+    let b = engine.create_pinboard("B", PinboardColor::Green).unwrap();
+    let pin = || CardBatchAction::SetPinboards {
+        add_to: vec![a.id.clone(), b.id.clone()],
+        remove_from: vec![],
+        require_retained: vec![],
+    };
+    let ordered = |scope| {
+        engine
+            .query_cards(QueryFilter {
+                scope,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    let scope = |board: &Pinboard| QueryScope::Pinboard {
+        id: board.id.clone(),
+    };
+    assert!(engine.apply_card_batch(&ids, pin()).unwrap());
+    assert!(!engine.apply_card_batch(&ids, pin()).unwrap());
+    assert_eq!(ordered(scope(&a)), ids);
+    assert_eq!(ordered(scope(&b)), ids);
+    let moved = [ids[2].clone(), ids[0].clone()];
+    engine
+        .apply_card_batch(
+            &moved,
+            CardBatchAction::Move {
+                pinboard_id: a.id.clone(),
+                to_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(ordered(scope(&a)), [1, 2, 0, 3].map(|i| ids[i].clone()));
+    engine.record_items_pasted(&ids).unwrap();
+    assert_eq!(ordered(QueryScope::History), ids);
+    assert_eq!(ordered(scope(&a)), [1, 2, 0, 3].map(|i| ids[i].clone()));
+    assert_eq!(
+        engine.list_pinboards().unwrap()[0].color,
+        PinboardColor::Gray
+    );
+}
+
+#[test]
+fn batch_failures_roll_back_titles_references_and_permanent_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "batch", None).unwrap();
+    let ids = ["one", "two"].map(|value| inserted(e.ingest(snapshot(value, "App")).unwrap()).id);
+    let missing = ["gone".to_owned(), ids[0].clone()];
+    assert!(
+        e.create_pinboard_with_items("Bad", PinboardColor::Red, &missing)
+            .is_err()
+    );
+    assert!(e.list_pinboards().unwrap().is_empty());
+    let a = e.create_pinboard("A", PinboardColor::Blue).unwrap();
+    let pin = |to: Vec<String>, from: Vec<String>, protected: Vec<String>| {
+        CardBatchAction::SetPinboards {
+            add_to: to,
+            remove_from: from,
+            require_retained: protected,
+        }
+    };
+    assert!(
+        e.apply_card_batch(&missing, pin(vec![a.id.clone()], vec![], vec![]))
+            .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 0);
+    e.apply_card_batch(&ids, pin(vec![a.id.clone()], vec![], vec![]))
+        .unwrap();
+    e.apply_card_batch(
+        &ids,
+        CardBatchAction::RemoveFromHistory {
+            require_retained: ids.to_vec(),
+        },
+    )
+    .unwrap();
+    assert!(
+        e.query_cards(QueryFilter::default())
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        e.apply_card_batch(&ids, pin(vec![], vec![a.id.clone()], vec![ids[0].clone()]))
+            .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
+    let b = e.create_pinboard("B", PinboardColor::Orange).unwrap();
+    e.apply_card_batch(
+        &ids,
+        pin(vec![b.id.clone()], vec![a.id.clone()], ids.to_vec()),
+    )
+    .unwrap();
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 2);
+    assert!(
+        e.apply_card_batch(
+            &[ids[0].clone(), "gone".into()],
+            CardBatchAction::DeletePermanently
+        )
+        .is_err()
+    );
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 2);
+    e.apply_card_batch(&ids, CardBatchAction::DeletePermanently)
+        .unwrap();
+    assert!(e.load_item_detail(&ids[0]).is_err());
+    assert_eq!(e.list_pinboards().unwrap()[1].item_count, 0);
+}

@@ -60,6 +60,17 @@ pub struct ImageTextJob {
 }
 
 impl ImageTextJob {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(ImageTextJob {
+            id: row.get(0)?,
+            blob_hash: row.get(1)?,
+            item_generation: row.get(2)?,
+            clear_generation: row.get(3)?,
+            settings_generation: row.get(4)?,
+            retry: row.get(5)?,
+        })
+    }
+
     fn update_if_current(
         &self,
         tx: &Transaction<'_>,
@@ -146,16 +157,7 @@ fn cutoff(tx: &Transaction<'_>, now: i64) -> Result<Option<i64>> {
     )
 }
 
-impl PasteEngine {
-    /// Peeks at the newest eligible image. Leaving it pending makes interruption recoverable.
-    pub fn next_image_text_job(&self) -> Result<Option<ImageTextJob>> {
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let now = now()?;
-        let Some(cutoff) = cutoff(&tx, now)? else {
-            return Ok(None);
-        };
-        let sql = "SELECT i.id, coalesce(payload_blob_hash, ''), image_generation,
+pub(crate) const NEXT_JOB_SQL: &str = "SELECT i.id, coalesce(payload_blob_hash, ''), image_generation,
             coalesce(json_extract(settings, '$.clear_generation'), 0),
             coalesce(json_extract(settings, '$.image_text_generation'), 0), image_text_state IS 'retry'
             FROM items i JOIN config ON config.id=1
@@ -168,17 +170,18 @@ impl PasteEngine {
                     AND (updated_at>?1 OR EXISTS(SELECT 1 FROM pinboard_items WHERE item_id=items.id)) AND image_text_retry_at<=?2
                  ORDER BY image_text_retry_at, updated_at DESC, id DESC LIMIT 1)
             )";
+
+impl PasteEngine {
+    /// Peeks at the newest eligible image. Leaving it pending makes interruption recoverable.
+    pub fn next_image_text_job(&self) -> Result<Option<ImageTextJob>> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let now = now()?;
+        let Some(cutoff) = cutoff(&tx, now)? else {
+            return Ok(None);
+        };
         let job = tx
-            .query_row(sql, [cutoff, now], |row| {
-                Ok(ImageTextJob {
-                    id: row.get(0)?,
-                    blob_hash: row.get(1)?,
-                    item_generation: row.get(2)?,
-                    clear_generation: row.get(3)?,
-                    settings_generation: row.get(4)?,
-                    retry: row.get(5)?,
-                })
-            })
+            .query_row(NEXT_JOB_SQL, [cutoff, now], ImageTextJob::from_row)
             .optional()?;
         tx.commit()?;
         Ok(job)

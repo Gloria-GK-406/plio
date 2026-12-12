@@ -9,19 +9,38 @@ public enum PasteOutcome: Equatable, Sendable {
     case pasted, copied, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
-/// The only disposable URL is the one created by this image export. File
-/// cards also carry file URLs, but those always belong to the user.
+extension ItemDetail {
+    var mergeText: String? {
+        switch self {
+        case let .text(value, _), let .link(value, _, _, _, _), let .color(value, _): value
+        case .image, .files: nil
+        }
+    }
+}
+
+/// Each component owns only its disposable image export. File cards
+/// always refer to the user's originals.
 @MainActor
 final class PasteboardPayload {
     let items: [NSPasteboardItem]
     private var imageExport: URL?
+    private let components: [PasteboardPayload]
 
     fileprivate init(_ items: [NSPasteboardItem], imageExport: URL? = nil) {
         self.items = items
         self.imageExport = imageExport
+        self.components = []
     }
 
-    func handedToReceiver() { imageExport = nil }
+    fileprivate init(combining components: [PasteboardPayload]) {
+        self.components = components
+        items = components.flatMap(\.items)
+    }
+
+    func handedToReceiver() {
+        imageExport = nil
+        for component in components { component.handedToReceiver() }
+    }
 
     deinit {
         guard let imageExport else { return }
@@ -63,32 +82,39 @@ public final class PasteExecutor {
 
     func paste(id: String, asPlainText: Bool, target: pid_t?, isCurrent: () -> Bool,
                dismiss: () -> Void) async throws -> PasteOutcome {
-        guard !isPasting else { throw CancellationError() }
+        try await paste(ids: [id], asPlainText: asPlainText, copyOnly: false, target: target, isCurrent: isCurrent, dismiss: dismiss)
+    }
+
+    func paste(ids: [String], asPlainText: Bool, copyOnly: Bool, target: pid_t?, isCurrent: () -> Bool,
+               dismiss: () -> Void) async throws -> PasteOutcome {
+        guard !ids.isEmpty, !isPasting else { throw CancellationError() }
         isPasting = true
         defer { isPasting = false }
         let settings = try await engine.readSettings()
         let effectivePlain = asPlainText || settings.alwaysPastePlainText
-        let detail = try await readDetail(id)
-        let items = try await Self.representations(of: detail, plain: effectivePlain).items
+        var details = [ItemDetail]()
+        for id in ids {
+            try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
+            details.append(try await readDetail(id))
+        }
+        let items = try await Self.representations(of: details, plain: effectivePlain).items
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
-        guard !items.isEmpty else {
-            if case .files = detail { return .missingFiles }
-            return .noPlainText
-        }
+        guard !items.isEmpty else { return .missingFiles }
         let version = try write(items)
         dismiss()
-        if settings.pasteMode == .copyToClipboard {
+        if copyOnly || settings.pasteMode == .copyToClipboard {
             if settings.soundEnabled { SoundFeedback.copy.play() }
             return .copied
         }
         return try await pasteIfTargetUnchanged(
-            id: id, version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
+            ids: ids, version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
         )
     }
 
     private func pasteIfTargetUnchanged(
-        id: String, version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
+        ids: [String], version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
     ) async throws -> PasteOutcome {
         guard isTrusted() else { return .copiedNeedsAccessibilityPermission }
         try await Task.sleep(for: .milliseconds(30))
@@ -96,7 +122,7 @@ public final class PasteExecutor {
         guard isCurrent(), let target, frontmostPID() == target else { return .copiedTargetChanged }
         try sendPaste()
         if soundEnabled { SoundFeedback.paste.play() }
-        do { try await engine.recordItemPastedOffMain(id: id) }
+        do { try await engine.recordItemsPastedOffMain(ids: ids) }
         catch { Logger.paste.error("Could not update pasted item recency: \(error.localizedDescription)") }
         return .pasted
     }
@@ -114,6 +140,31 @@ public final class PasteExecutor {
         let version = board.changeCount
         monitor.recordInternalWrite(version)
         return version
+    }
+
+    static func representations(of details: [ItemDetail], plain: Bool, forDrag: Bool = false) async throws -> PasteboardPayload {
+        if details.count == 1, let detail = details.first {
+            return try await representations(of: detail, plain: plain, forDrag: forDrag)
+        }
+        let strings = details.compactMap(\.mergeText)
+        if !strings.isEmpty, strings.count == details.count {
+            return PasteboardPayload([textItem(strings.joined(separator: "\n"), rich: nil)])
+        }
+        var parts = [PasteboardPayload]()
+        for detail in details {
+            try Task.checkCancellation()
+            let part = try await representations(of: detail, plain: plain, forDrag: forDrag)
+            // Never hand off a partial batch, even if just one path disappeared.
+            guard !part.items.isEmpty else { return PasteboardPayload([]) }
+            parts.append(part)
+        }
+        if plain, !parts.isEmpty {
+            let values = parts.flatMap(\.items).compactMap { $0.string(forType: .string) }
+            if values.count == parts.count {
+                return PasteboardPayload([textItem(values.joined(separator: "\n"), rich: nil)])
+            }
+        }
+        return PasteboardPayload(combining: parts)
     }
 
     static func representations(of detail: ItemDetail, plain: Bool, forDrag: Bool = false) async throws -> PasteboardPayload {

@@ -74,21 +74,7 @@ struct DeckCardStrip: View {
                 contentX = x
             }
             .onChange(of: position) { previous, next in
-                if previous.target != next.target, let target = next.target {
-                    if target.cardID == next.rows.first?.id {
-                        // The first card may still be outside the lazy stack's
-                        // mounted range. Its leading offset is always known.
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.30)) {
-                            scrollPosition.scrollTo(x: 0)
-                        }
-                    } else {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                            proxy.scrollTo(target.cardID, anchor: .center)
-                        }
-                    }
-                } else if !reordering, let x = next.restoringOffset(from: previous, x: contentX) {
-                    scrollPosition.scrollTo(x: x)
-                }
+                restoreScroll(from: previous, to: next, proxy: proxy, reordering: reordering)
             }
         }
         .onAppear {
@@ -96,6 +82,25 @@ struct DeckCardStrip: View {
         }
         .onDisappear {
             viewModel.dragCoordinator.clearCardOwner(geometryOwner)
+        }
+    }
+
+    private func restoreScroll(from previous: StripPosition, to next: StripPosition,
+                               proxy: ScrollViewProxy, reordering: Bool) {
+        if previous.target != next.target, let target = next.target {
+            if target.cardID == next.rows.first?.id {
+                // The first card may still be outside the lazy stack's
+                // mounted range. Its leading offset is always known.
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.30)) {
+                    scrollPosition.scrollTo(x: 0)
+                }
+            } else {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                    proxy.scrollTo(target.cardID, anchor: .center)
+                }
+            }
+        } else if !reordering, let x = next.restoringOffset(from: previous, x: contentX) {
+            scrollPosition.scrollTo(x: x)
         }
     }
 

@@ -67,6 +67,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public let dragCoordinator: DeckDragCoordinator
 
     public private(set) var focusState: PanelFocusState = .hidden
+    var multipleSelection: CardSelection?
     public private(set) var activeDeck: DeckSelection = .history
     public private(set) var deckTransitionDirection = 0
     private struct PendingWrite {
@@ -134,7 +135,8 @@ public final class PanelViewModel: EngineEventReceiver {
     var onSettingsUpdated: (Settings) -> Void = { _ in }
 
     typealias SessionPasteHandler = @MainActor (String, Bool, pid_t?, @escaping () -> Bool, @escaping () -> Void) async throws -> PasteOutcome
-    private let pasteHandler: SessionPasteHandler
+    typealias SelectionPasteHandler = @MainActor ([String], Bool, Bool, pid_t?, @escaping () -> Bool, @escaping () -> Void) async throws -> PasteOutcome
+    private let pasteHandler: SelectionPasteHandler
     private var targetPID: pid_t?
     private var pasting = false
     private var panelSession: UInt64 = 0
@@ -160,9 +162,19 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
-    init(dataSource: any PanelDataSource, appIcons: AppIconCache, imageCache: ImageMemoryCache = ImageMemoryCache(),
+    convenience init(dataSource: any PanelDataSource, appIcons: AppIconCache, imageCache: ImageMemoryCache = ImageMemoryCache(),
          dragCoordinator: DeckDragCoordinator = DeckDragCoordinator(),
          pasteHandler: @escaping SessionPasteHandler) {
+        self.init(dataSource: dataSource, appIcons: appIcons, imageCache: imageCache, dragCoordinator: dragCoordinator) {
+            ids, plain, copyOnly, target, current, dismiss in
+            guard let id = ids.first, ids.count == 1, !copyOnly else { throw CancellationError() }
+            return try await pasteHandler(id, plain, target, current, dismiss)
+        }
+    }
+
+    init(dataSource: any PanelDataSource, appIcons: AppIconCache, imageCache: ImageMemoryCache = ImageMemoryCache(),
+         dragCoordinator: DeckDragCoordinator = DeckDragCoordinator(),
+         pasteHandler: @escaping SelectionPasteHandler) {
         self.dataSource = dataSource
         self.appIcons = appIcons
         self.imageCache = imageCache
@@ -186,13 +198,40 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public var currentQueryFilter: QueryFilter {
-        (focusState.searchState ?? SearchState()).queryFilter(activeDeck: activeDeck)
+        focusState.searchState?.queryFilter() ?? QueryFilter(scope: activeDeck.queryScope, limit: 40)
     }
 
-    var showsPinboardDots: Bool { usesRecentOrder }
+    // Hover is transient. It must never change the target of Return or quick paste.
+    private(set) var membershipHover: MembershipTarget?
+
+    func trackMembership(_ target: MembershipTarget, inside: Bool) {
+        if inside {
+            guard focusState.acceptsDeckSwitch, dragCoordinator.draggingCardID == nil else { return }
+            membershipHover = target
+        } else if membershipHover == target {
+            membershipHover = nil
+        }
+    }
+
+    var membershipFocus: MembershipTarget? {
+        guard isCurrentPageReady, focusState.acceptsDeckSwitch, dragCoordinator.draggingCardID == nil else { return nil }
+        return membershipHover ?? focusState.selectedCardID.map(MembershipTarget.card)
+    }
+
+    var highlightedBoardIDs: Set<String> {
+        guard case let .card(id) = membershipFocus, let card = deckCards.first(where: { $0.id == id }) else { return [] }
+        return Set(memberships(for: card).map(\.id))
+    }
+
+    func memberships(for card: CardSummary) -> [Pinboard] {
+        guard !card.pinboardIds.isEmpty else { return [] }
+        let ids = Set(card.pinboardIds)
+        let scope = displayedPage?.scope
+        return pinboards.filter { ids.contains($0.id) && scope != .pinboard(id: $0.id) }
+    }
 
     private var usesRecentOrder: Bool {
-        if case .pinboard = (focusState.searchState?.scope ?? .activeDeck).resolve(activeDeck) { return false }
+        if case .pinboard = currentQueryFilter.scope { return false }
         return true
     }
 
@@ -218,6 +257,8 @@ public final class PanelViewModel: EngineEventReceiver {
         interactionGeneration &+= 1
         dragCoordinator.endCardDrag()
         dragCoordinator.cancelDropPulse()
+        multipleSelection = nil
+        membershipHover = nil
         latestDrop = nil
         committed.page = nil
         projectWrites()
@@ -235,6 +276,8 @@ public final class PanelViewModel: EngineEventReceiver {
         interactionGeneration &+= 1
         dragCoordinator.endCardDrag()
         dragCoordinator.cancelDropPulse()
+        multipleSelection = nil
+        membershipHover = nil
         latestDrop = nil
         cancelPageReads()
         pinboardRefresh?.cancel()
@@ -293,6 +336,26 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public func dispatch(_ input: PanelInput) {
+        var input = input
+        if let selection = multipleSelection {
+            switch input {
+            case .escape(hasMarkedText: false) where focusState.acceptsDeckSwitch:
+                collapseSelection()
+                return
+            case .deleteCard(nil) where focusState.acceptsDeckSwitch:
+                removeSelectedCards()
+                return
+            case .reconcileCards:
+                // A passive refresh must not steal the selection or scroll away.
+                let kept = selection.retaining(Set(cards.map(\.id)))
+                multipleSelection = (kept?.ids.count ?? 0) > 1 ? kept : nil
+                PanelFocusMachine.setSelection(state: &focusState, id: kept?.focus)
+                if kept != nil { input = .reconcileCards(resetToFirst: false) }
+            case .selectCard, .moveSelection:
+                if focusState.acceptsDeckSwitch { multipleSelection = nil }
+            default: break
+            }
+        }
         trackManualSelectionOverride(for: input)
         let hadModalFocus = focusState.hasModalFocus
         let effects = PanelFocusMachine.reduce(
@@ -303,17 +366,23 @@ public final class PanelViewModel: EngineEventReceiver {
         )
         // Crossing a modal boundary revokes work already preparing a clipboard write.
         if hadModalFocus != focusState.hasModalFocus {
+            membershipHover = nil
             interactionGeneration &+= 1
             dragCoordinator.endCardDrag()
         }
         for effect in effects {
-            perform(effect)
+            if case .confirmPrimary = input, case let .paste(_, plain) = effect, multipleSelection != nil {
+                pasteSelection(plainText: plain)
+            } else {
+                perform(effect)
+            }
         }
     }
 
     private func trackManualSelectionOverride(for input: PanelInput) {
         switch input {
         case .selectCard, .moveSelection:
+            membershipHover = nil
             if !cards.isEmpty {
                 pendingResetToFirst = false
             }
@@ -343,6 +412,8 @@ public final class PanelViewModel: EngineEventReceiver {
     public func reloadCards(reason: CardReloadReason = .preserveSelection) {
         cancelPageReads()
         if reason == .resetToFirst {
+            multipleSelection = nil
+            membershipHover = nil
             currentFilterVersion &+= 1
             pendingResetToFirst = true
             resetLiveArrivals()
@@ -352,6 +423,26 @@ public final class PanelViewModel: EngineEventReceiver {
         // Draining the queue always requests the latest filter once. Reads
         // started before a write are cancelled when that write is enqueued.
         guard writeTask == nil else { return }
+        let (request, windowLimit) = reloadWindow()
+        let previewID = previewToVerify
+        queryTask = Task { [weak self, dataSource] in
+            var filter = request
+            while !Task.isCancelled {
+                let result = await PanelCardUpdates.fetch(filter, from: dataSource, previewID: previewID)
+                guard !Task.isCancelled, let self else { return }
+                // OCR can displace the selection without an item event. Check it
+                // again after each await, including changes made during a search.
+                if case let .success(snapshot) = result, needsLargerWindow(snapshot.page, limit: filter.limit) {
+                    filter.limit = UInt32(clamping: snapshot.page.items.count * 2)
+                    continue
+                }
+                finishReload(result, windowLimit: windowLimit)
+                return
+            }
+        }
+    }
+
+    private func reloadWindow() -> (QueryFilter, Int) {
         var filter = currentQueryFilter
         let loaded = isCurrentPageReady ? displayedPage?.loadedCount ?? 0 : 0
         // A failed reorder refresh can leave the tail without a usable cursor.
@@ -362,21 +453,7 @@ public final class PanelViewModel: EngineEventReceiver {
         if usesRecentOrder {
             filter.limit = pendingUpdates.queryLimit(loaded: loaded, minimum: filter.limit)
         }
-        let previewID = previewToVerify
-        queryTask = Task { [weak self, dataSource] in
-            while !Task.isCancelled {
-                let result = await PanelCardUpdates.fetch(filter, from: dataSource, previewID: previewID)
-                guard !Task.isCancelled, let self else { return }
-                // OCR can displace the selection without an item event. Check it
-                // again after each await, including changes made during a search.
-                if case let .success(snapshot) = result, needsLargerWindow(snapshot.page) {
-                    filter.limit = UInt32(clamping: snapshot.page.items.count * 2)
-                    continue
-                }
-                finishReload(result, windowLimit: windowLimit)
-                return
-            }
-        }
+        return (filter, windowLimit)
     }
 
     private func finishReload(_ result: Result<PanelCardUpdates.Snapshot, Error>, windowLimit: Int) {
@@ -387,24 +464,24 @@ public final class PanelViewModel: EngineEventReceiver {
             applyLoadedPage(snapshot, windowLimit: windowLimit)
         case let .failure(error):
             pendingUpdates.silenceCaptures()
-            lastQueryError = error.localizedDescription
+            lastQueryError = "无法加载卡片，请重试"
             Logger.paste.error("Card query failed: \(error.localizedDescription)")
         }
         loadMountedTailIfNeeded(resuming: resumeTail)
     }
 
-    private func needsLargerWindow(_ page: CardPage) -> Bool {
-        guard isCurrentPageReady, case let .recent(updatedAt, id) = page.nextCursor else { return false }
+    private func needsLargerWindow(_ page: CardPage, limit: UInt32) -> Bool {
+        guard isCurrentPageReady, page.items.count >= limit, let cursor = page.nextCursor else { return false }
         let selected = focusState.selectedCardID
         let returnID: String? = switch focusState {
         case let .previewing(_, .browsing(id)): id
         case let .previewing(_, .searching(search)): search.selectedCardID
         default: nil
         }
+        let received = Set(page.items.map(\.id))
         return cards.contains { card in
-            guard card.id == selected || card.id == returnID else { return false }
-            return (card.updatedAt, card.id) < (updatedAt, id)
-                && !page.items.contains { $0.id == card.id }
+            guard card.id == selected || card.id == returnID || multipleSelection?.members.contains(card.id) == true else { return false }
+            return cursor.mayPrecede(card) && !received.contains(card.id)
         }
     }
 
@@ -418,15 +495,26 @@ public final class PanelViewModel: EngineEventReceiver {
         let captures = isCurrentPageReady && usesRecentOrder
             ? pendingUpdates.captures(in: snapshot.page, previous: cards, limit: windowLimit) : []
         // A live capture directs the strip back to the front. Only a passive
-        // refresh or an open preview needs to retain displaced rows.
-        let preserveWindow = captures.isEmpty || preview != nil
+        // refresh, open preview or active multi-selection retains displaced rows.
+        let preserveWindow = captures.isEmpty || preview != nil || multipleSelection != nil
         let page = snapshot.page.keepingWindow(
-            limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
+            scope: currentQueryFilter.scope, limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
         )
         let selectFirst = pendingResetToFirst || cards.isEmpty
         let historyChanged = pendingUpdates.historyChanged
         pendingUpdates = PanelCardUpdates()
         showArrivals(captures, on: page)
+        commitPage(page)
+        if preview != nil {
+            if multipleSelection == nil, let latest = captures.first { preview?.latestCaptureID = latest.id }
+            if historyChanged { reconcilePreview(verifiedID: snapshot.verifiedPreviewID) }
+        } else {
+            dispatch(.reconcileCards(resetToFirst: selectFirst, capturedID: captures.first?.id))
+        }
+        pendingResetToFirst = false
+    }
+
+    private func commitPage(_ page: CardPage) {
         lastQueryError = nil
         if let previous = displayedPage?.deck, previous != activeDeck {
             let choices = decks
@@ -437,13 +525,6 @@ public final class PanelViewModel: EngineEventReceiver {
         committed.page = DeckPage(deck: activeDeck, scope: currentQueryFilter.scope, version: currentFilterVersion,
                                   filtered: focusState.searchState?.hasActiveFilters == true, result: page)
         dragCoordinator.pruneCardFrames(keeping: Set(page.items.map(\.id)))
-        if preview != nil {
-            if let latest = captures.first { preview?.latestCaptureID = latest.id }
-            if historyChanged { reconcilePreview(verifiedID: snapshot.verifiedPreviewID) }
-        } else {
-            dispatch(.reconcileCards(resetToFirst: selectFirst, capturedID: captures.first?.id))
-        }
-        pendingResetToFirst = false
     }
 
     private func showArrivals(_ captures: [MatchedCapture], on page: CardPage) {
@@ -477,6 +558,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     func cardDisappeared(id: String) {
+        trackMembership(.card(id), inside: false)
         mountedCardIDs.remove(id)
     }
 
@@ -484,25 +566,35 @@ public final class PanelViewModel: EngineEventReceiver {
         cards.suffix(6).contains { mountedCardIDs.contains($0.id) }
     }
 
+    private var availableCursor: CardCursor? {
+        // An old cursor cannot repair a failed refresh. Keep the retry visible.
+        guard lastQueryError == nil, writeTask == nil, queryTask == nil, loadMoreTask == nil else { return nil }
+        return nextCursor
+    }
+
     // A refresh can introduce a cursor or interrupt pagination without remounting the tail.
     private func loadMountedTailIfNeeded(resuming: Bool = false) {
         guard focusState.isVisible, resuming || hasMountedTail,
-              writeTask == nil, queryTask == nil, loadMoreTask == nil,
-              let cursor = nextCursor else { return }
+              let cursor = availableCursor else { return }
         var filter = currentQueryFilter
         filter.cursor = cursor
         loadMoreTask = Task { [weak self, dataSource, filter] in
-            defer { if !Task.isCancelled { self?.loadMoreTask = nil } }
-            do {
-                let result = try await dataSource.queryCards(filter: filter)
-                guard !Task.isCancelled, let self, self.nextCursor == cursor else { return }
-                self.committed.page?.append(result)
-                self.lastQueryError = nil
-            } catch {
-                guard !Task.isCancelled, let self, self.nextCursor == cursor else { return }
-                self.lastQueryError = error.localizedDescription
-                Logger.paste.error("Pagination query failed: \(error.localizedDescription)")
-            }
+            let result = await PanelCardUpdates.fetch(filter, from: dataSource, previewID: nil)
+            guard !Task.isCancelled, let self else { return }
+            loadMoreTask = nil
+            guard nextCursor == cursor else { return }
+            appendPage(result)
+        }
+    }
+
+    private func appendPage(_ result: Result<PanelCardUpdates.Snapshot, Error>) {
+        switch result {
+        case let .success(snapshot):
+            committed.page?.append(snapshot.page)
+            lastQueryError = nil
+        case let .failure(error):
+            lastQueryError = "无法加载更多卡片，请重试"
+            Logger.paste.error("Pagination query failed: \(error.localizedDescription)")
         }
     }
 
@@ -531,17 +623,36 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
+    func pasteSelection(plainText: Bool = false, copyOnly: Bool = false) {
+        let ids = selectedCardIDs
+        let generation = interactionGeneration
+        let filter = currentFilterVersion
+        Task { [weak self] in
+            guard let self, generation == interactionGeneration, filter == currentFilterVersion,
+                  selectedCards(matching: ids) != nil else { return }
+            _ = await executePaste(ids: ids, plainText: plainText, copyOnly: copyOnly, requireSelection: true)
+        }
+    }
+
     @discardableResult
     public func executePaste(id: String, plainText: Bool = false) async -> PasteOutcome? {
-        guard !pasting, focusState.isVisible, canAct(on: id) else { return nil }
+        await executePaste(ids: [id], plainText: plainText, copyOnly: false, requireSelection: false)
+    }
+
+    private func executePaste(ids: [String], plainText: Bool, copyOnly: Bool, requireSelection: Bool) async -> PasteOutcome? {
+        guard !pasting, focusState.isVisible, let id = ids.first, canAct(on: id) else { return nil }
         pasting = true
         defer { pasting = false }
         var generation = interactionGeneration
         let filter = currentFilterVersion
         do {
-            let outcome = try await pasteHandler(id, plainText, targetPID, {
-                self.interactionGeneration == generation && self.currentFilterVersion == filter
-                    && (!self.focusState.isVisible || self.canAct(on: id))
+            let outcome = try await pasteHandler(ids, plainText, copyOnly, targetPID, {
+                guard self.interactionGeneration == generation, self.currentFilterVersion == filter else { return false }
+                if !self.focusState.isVisible { return true }
+                if !requireSelection { return self.canAct(on: id) }
+                // Reconciliation prunes removed IDs. Compare the selection
+                // snapshot without rebuilding the whole page on every read.
+                return self.isCurrentPageReady && self.focusState.acceptsDeckSwitch && self.selectedCardIDs == ids
             }, {
                 self.focusState = .hidden
                 self.onDismissPanel()
@@ -553,6 +664,7 @@ public final class PanelViewModel: EngineEventReceiver {
             return nil
         } catch {
             Logger.paste.error("Paste failed: \(error.localizedDescription)")
+            if interactionGeneration == generation, focusState.isVisible { presentHUD(.readFailed) }
             return nil
         }
     }
@@ -666,6 +778,8 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
+    func scrollToSelection(_ id: String) { perform(.scrollToCard(id: id)) }
+
     private func perform(_ effect: PanelEffect) {
         switch effect {
         case let .reloadCards(reason):
@@ -727,7 +841,9 @@ public final class PanelViewModel: EngineEventReceiver {
                 self.reconcilePinboards(previous: previous)
             } catch {
                 guard !Task.isCancelled, let self, self.focusState.isVisible else { return }
-                self.presentHUD(.init(message: "读取分组失败：\(error.localizedDescription)"))
+                guard !(error is CancellationError) else { return }
+                Logger.paste.error("Pinboard query failed: \(String(reflecting: error), privacy: .private)")
+                self.presentHUD(.init(message: "无法读取分组，请稍后重试"))
             }
         }
     }
@@ -735,16 +851,31 @@ public final class PanelViewModel: EngineEventReceiver {
     private func reconcilePinboards(previous: [Pinboard]) {
         let fresh = pinboards
         dragCoordinator.prunePinboardFrames(keeping: Set(fresh.map(\.id)))
-        if case let .pinboard(id) = activeDeck, !fresh.contains(where: { $0.id == id }) {
-            let oldIndex = previous.firstIndex { $0.id == id } ?? 0
-            let neighbor = fresh.isEmpty ? nil : fresh[min(oldIndex, fresh.count - 1)]
-            deckTransitionDirection = oldIndex < fresh.count ? 1 : -1
-            dismissSecondaryFocus()
-            dispatch(.selectDeck(neighbor.map { .pinboard(id: $0.id) } ?? .history))
-        } else if case let .pinboard(id) = focusState.searchState?.scope, !fresh.contains(where: { $0.id == id }) {
-            dismissSecondaryFocus()
-            dispatch(.setSearchScope(.activeDeck))
+        // A delayed deletion may change the destination of Escape. Only an
+        // explicit deck switch should discard a search started in the meantime.
+        let fallback = replacementDeck(afterRemovingFrom: previous)
+        if let fallback {
+            if focusState.searchState == nil {
+                dismissSecondaryFocus()
+                dispatch(.selectDeck(fallback))
+                return
+            }
+            activeDeck = fallback
         }
+        if let token = focusState.searchState?.boardToken, !fresh.contains(where: { $0.id == token.boardID }) {
+            dismissSecondaryFocus()
+            dispatch(.removeToken(token))
+        } else if fallback != nil {
+            reloadCards(reason: .preserveSelection)
+        }
+    }
+
+    private func replacementDeck(afterRemovingFrom previous: [Pinboard]) -> DeckSelection? {
+        guard case let .pinboard(id) = activeDeck, !pinboards.contains(where: { $0.id == id }) else { return nil }
+        let oldIndex = previous.firstIndex { $0.id == id } ?? 0
+        deckTransitionDirection = oldIndex < pinboards.count ? 1 : -1
+        guard !pinboards.isEmpty else { return .history }
+        return .pinboard(id: pinboards[min(oldIndex, pinboards.count - 1)].id)
     }
 
     private func dismissSecondaryFocus() {
@@ -786,6 +917,7 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func projectWrites() {
         let selected = focusState.selectedCardID
+        let previous = multipleSelection == nil ? [] : cards
         if writes.isEmpty {
             projected = nil
         } else {
@@ -797,7 +929,17 @@ public final class PanelViewModel: EngineEventReceiver {
             // Local edits can remove the selection deliberately. Passive
             // refreshes must never retarget Return to a different search hit.
             let removed = selected.map { id in !cards.contains { $0.id == id } } ?? false
-            dispatch(.reconcileCards(resetToFirst: removed))
+            if removed, let selection = multipleSelection,
+               !cards.contains(where: { selection.members.contains($0.id) }),
+               let neighbor = PanelFocusMachine.nextSelectionAfterDeleting(
+                   id: selection.focus, in: previous, excluding: selection.members
+               ), cards.contains(where: { $0.id == neighbor }) {
+                multipleSelection = nil
+                PanelFocusMachine.setSelection(state: &focusState, id: neighbor)
+                scrollToSelection(neighbor)
+            } else {
+                dispatch(.reconcileCards(resetToFirst: removed))
+            }
         }
     }
 
@@ -834,7 +976,10 @@ public final class PanelViewModel: EngineEventReceiver {
         let currentDrop = write.dropID != nil && write.dropID == latestDrop
         switch result {
         case let .success(.board(board)) where write.filterVersion == currentFilterVersion:
-            if case .create = write.edit { dispatch(.selectDeck(.pinboard(id: board.id))) }
+            if case let .create(_, _, ids) = write.edit {
+                dispatch(.selectDeck(.pinboard(id: board.id)))
+                if !ids.isEmpty { dragCoordinator.triggerDropPulse(pinboardID: board.id) }
+            }
         case let .success(.needsConfirmation(board)) where write.filterVersion == currentFilterVersion:
             dispatch(.openModal(.confirmDeletePinboard(board)))
         case .success(.pinned(added: false)) where currentDrop:
@@ -842,17 +987,28 @@ public final class PanelViewModel: EngineEventReceiver {
             presentHUD(.alreadyInPinboard)
         case let .failure(error):
             if currentDrop { dragCoordinator.cancelDropPulse() }
-            if case .removeReference(_, _, true) = write.edit, case PasteError.InvalidInput = error {
-                presentHUD(.lastReferenceProtected)
-            } else {
-                presentHUD(.init(message: "操作失败：\(error.localizedDescription)"))
-            }
+            guard !(error is CancellationError) else { return }
+            presentHUD(write.edit.failureNotice(for: error))
         default: break
         }
     }
 
+    func submitPinboardDraft() {
+        guard case let .modal(.createPinboard(cardID, draft), _) = focusState else { return }
+        guard !draft.exceedsLimit else {
+            presentHUD(.init(message: "分组名称最多 24 字"))
+            return
+        }
+        dispatch(.closeModal)
+        if draft.pinCardIDs.isEmpty {
+            createPinboard(name: draft.resolvedName, color: draft.color, pinCardID: cardID)
+        } else if selectedCards(matching: draft.pinCardIDs) != nil {
+            enqueue(.create(name: draft.resolvedName, color: draft.color, pinCardIDs: draft.pinCardIDs))
+        }
+    }
+
     func createPinboard(name: String, color: PinboardColor, pinCardID: String?) {
-        enqueue(.create(name: name, color: color, pinCardID: pinCardID))
+        enqueue(.create(name: name, color: color, pinCardIDs: pinCardID.map { [$0] } ?? []))
     }
 
     func updatePinboard(_ board: Pinboard, name: String?, color: PinboardColor?) {
@@ -873,7 +1029,37 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public func pinCardFromDrag(cardID: String, to boardID: String) {
+        if let selection = multipleSelection, selection.members.contains(cardID) {
+            updateMemberships(ids: selection.ids, add: [boardID], remove: [])
+        } else {
+            setPinned(true, boardID: boardID, cardID: cardID)
+        }
+    }
+
+    func submitBatch(ids: [String], action: CardBatchAction) {
+        guard let selected = selectedCards(matching: ids), ids.count > 1 else { return }
+        var dropID: UUID?
+        if case let .setPinboards(add, _, _) = action, !add.isEmpty {
+            dropID = UUID()
+            latestDrop = dropID
+            if let boardID = add.first(where: { id in selected.contains { !$0.pinboardIds.contains(id) } }) {
+                dragCoordinator.triggerDropPulse(pinboardID: boardID)
+            }
+        }
+        enqueue(.batch(ids: ids, action: action), dropID: dropID)
+        let remaining = Set(cards.map(\.id))
+        for id in ids where !remaining.contains(id) {
+            pendingUpdates.remove(id: id)
+            arrivals.remove(id: id)
+        }
+    }
+
+    func setPinned(_ pinned: Bool, boardID: String, cardID: String) {
         guard canAct(on: cardID), pinboards.contains(where: { $0.id == boardID }) else { return }
+        guard pinned else {
+            removeReference(id: cardID, boardID: boardID)
+            return
+        }
         let dropID = UUID()
         latestDrop = dropID
         if cards.first(where: { $0.id == cardID })?.pinboardIds.contains(boardID) != true {
@@ -886,15 +1072,14 @@ public final class PanelViewModel: EngineEventReceiver {
         guard canReorderActivePinboard,
               case let .pinboard(boardID) = activeDeck,
               let from = cards.firstIndex(where: { $0.id == cardID }) else { return }
+        if let selection = multipleSelection, selection.members.contains(cardID) {
+            let target = min(max(0, index), cards.count - selection.ids.count)
+            submitBatch(ids: selection.ids, action: .move(pinboardId: boardID, toIndex: UInt32(target)))
+            return
+        }
         let target = min(max(0, index), cards.count - 1)
         guard target != from else { return }
         enqueue(.move(boardID: boardID, cardID: cardID, toIndex: UInt32(target)))
-    }
-
-    func setPinned(_ pinned: Bool, boardID: String, cardID: String) {
-        guard canAct(on: cardID) else { return }
-        if pinned { enqueue(.pin(boardID: boardID, cardID: cardID)) }
-        else { removeReference(id: cardID, boardID: boardID) }
     }
 
     private func removeReference(id: String, boardID: String?) {

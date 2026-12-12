@@ -103,6 +103,19 @@ impl PasteEngine {
         color: PinboardColor,
         item_id: Option<&str>,
     ) -> Result<Pinboard> {
+        self.create_pinboard_with_items(
+            name,
+            color,
+            &item_id.map(str::to_owned).into_iter().collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn create_pinboard_with_items(
+        &self,
+        name: &str,
+        color: PinboardColor,
+        item_ids: &[String],
+    ) -> Result<Pinboard> {
         let name = validated_name(name)?;
         self.change_pinboards(|tx| {
             let id = uuid::Uuid::now_v7().to_string();
@@ -111,7 +124,7 @@ impl PasteEngine {
                 SELECT ?1,?2,?3,coalesce(max(position)+1,0),?4,?4 FROM pinboards",
                 params![id, name, color_name(color)?, now()?],
             )?;
-            if let Some(item_id) = item_id {
+            for item_id in item_ids.iter().rev() {
                 insert_membership(tx, &id, item_id)?;
             }
             get_board(tx, &id)
@@ -196,21 +209,82 @@ impl PasteEngine {
         require_retained: bool,
     ) -> Result<()> {
         self.change_pinboards(|tx| {
-            let stamp = now()?;
-            if let Some(board) = pinboard_id {
-                tx.execute("DELETE FROM pinboard_items WHERE pinboard_id=? AND item_id=?", [board,item_id])?;
-            } else {
-                required(tx.execute(
-                    "UPDATE items SET history_removed_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NULL",
-                    params![stamp,item_id],
-                )?)?;
-            }
-            let orphaned = tx.execute("UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM pinboard_items WHERE item_id=items.id)",params![stamp,item_id])?;
-            if require_retained && orphaned > 0 {
-                return Err(PasteError::InvalidInput("移出后卡片将不再保留，已取消操作".into()));
-            }
+            remove_reference(tx, item_id, pinboard_id, require_retained, now()?)?;
             Ok(())
+        })
+    }
+
+    /// All changes from one user gesture commit together, with a single refresh.
+    /// Newly pinned items go to the front, in the order supplied by the user.
+    pub fn apply_card_batch(&self, item_ids: &[String], action: CardBatchAction) -> Result<bool> {
+        let unique: HashSet<_> = item_ids.iter().collect();
+        if unique.is_empty() || unique.len() != item_ids.len() {
+            return Err(PasteError::InvalidInput("请选择不同的卡片".into()));
+        }
+        self.change_pinboards(|tx| {
+            let stamp = now()?;
+            match action {
+                CardBatchAction::SetPinboards {
+                    add_to,
+                    remove_from,
+                    require_retained,
+                } => {
+                    let boards: HashSet<_> = add_to.iter().chain(&remove_from).collect();
+                    if boards.len() != add_to.len() + remove_from.len() || boards.is_empty() {
+                        return Err(PasteError::InvalidInput("分组操作冲突".into()));
+                    }
+                    for board in &remove_from {
+                        get_board(tx, board)?;
+                    }
+                    let protected: HashSet<_> = require_retained.into_iter().collect();
+                    let mut changed = false;
+                    for id in item_ids.iter().rev() {
+                        if add_to.is_empty() {
+                            tx.query_row(
+                                "SELECT 1 FROM items WHERE id=? AND deleted_at IS NULL",
+                                [id],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .ok_or(PasteError::NotFound)?;
+                        }
+                        // Establish new references before dropping the last old one.
+                        for board in &add_to {
+                            changed |= insert_membership(tx, board, id)?;
+                        }
+                        for board in &remove_from {
+                            changed |= remove_reference(
+                                tx,
+                                id,
+                                Some(board),
+                                protected.contains(id),
+                                stamp,
+                            )?;
+                        }
+                    }
+                    Ok(changed)
+                }
+                CardBatchAction::RemoveFromHistory { require_retained } => {
+                    let protected: HashSet<_> = require_retained.into_iter().collect();
+                    for id in item_ids {
+                        remove_reference(tx, id, None, protected.contains(id), stamp)?;
+                    }
+                    Ok(true)
+                }
+                CardBatchAction::DeletePermanently => {
+                    for id in item_ids {
+                        delete_permanently(tx, id, stamp)?;
+                    }
+                    Ok(true)
+                }
+                CardBatchAction::Move {
+                    pinboard_id,
+                    to_index,
+                } => {
+                    move_items(tx, &pinboard_id, item_ids, to_index)?;
+                    Ok(true)
+                }
+            }
         })
     }
 
@@ -220,28 +294,7 @@ impl PasteEngine {
         item_id: &str,
         to_index: u32,
     ) -> Result<()> {
-        self.change_pinboards(|tx| {
-            let mut ids = tx
-                .prepare(
-                    "SELECT item_id FROM pinboard_items WHERE pinboard_id=?
-                ORDER BY position,added_at DESC,item_id DESC",
-                )?
-                .query_map([pinboard_id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let from = ids
-                .iter()
-                .position(|id| id == item_id)
-                .ok_or(PasteError::NotFound)?;
-            let id = ids.remove(from);
-            ids.insert((to_index as usize).min(ids.len()), id);
-            let mut stmt = tx.prepare(
-                "UPDATE pinboard_items SET position=? WHERE pinboard_id=? AND item_id=?",
-            )?;
-            for (position, id) in ids.iter().enumerate() {
-                stmt.execute(params![position as i64, pinboard_id, id])?;
-            }
-            Ok(())
-        })
+        self.change_pinboards(|tx| move_items(tx, pinboard_id, &[item_id.to_owned()], to_index))
     }
 
     pub fn rename_item(&self, id: &str, title: Option<String>) -> Result<CardSummary> {
@@ -260,13 +313,75 @@ impl PasteEngine {
     }
 
     pub fn delete_item_permanently(&self, id: &str) -> Result<()> {
-        self.change_pinboards(|tx| {
-            tx.execute("DELETE FROM pinboard_items WHERE item_id=?", [id])?;
-            required(tx.execute(
-                "UPDATE items SET history_removed_at=coalesce(history_removed_at,?1),deleted_at=?1
-                WHERE id=?2 AND deleted_at IS NULL",
-                params![now()?, id],
-            )?)
-        })
+        self.change_pinboards(|tx| delete_permanently(tx, id, now()?))
     }
+}
+
+fn delete_permanently(tx: &Transaction<'_>, id: &str, stamp: i64) -> Result<()> {
+    tx.execute("DELETE FROM pinboard_items WHERE item_id=?", [id])?;
+    required(tx.execute(
+        "UPDATE items SET history_removed_at=coalesce(history_removed_at,?1),deleted_at=?1
+         WHERE id=?2 AND deleted_at IS NULL",
+        params![stamp, id],
+    )?)
+}
+
+fn remove_reference(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    pinboard_id: Option<&str>,
+    require_retained: bool,
+    stamp: i64,
+) -> Result<bool> {
+    if let Some(board) = pinboard_id {
+        if tx.execute(
+            "DELETE FROM pinboard_items WHERE pinboard_id=? AND item_id=?",
+            [board, item_id],
+        )? == 0
+        {
+            return Ok(false);
+        }
+    } else {
+        required(tx.execute(
+            "UPDATE items SET history_removed_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NULL",
+            params![stamp,item_id],
+        )?)?;
+    }
+    let orphaned = tx.execute("UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM pinboard_items WHERE item_id=items.id)",params![stamp,item_id])?;
+    if require_retained && orphaned > 0 {
+        return Err(PasteError::InvalidInput(
+            "移出后卡片将不再保留，已取消操作".into(),
+        ));
+    }
+    Ok(true)
+}
+
+fn move_items(
+    tx: &Transaction<'_>,
+    pinboard_id: &str,
+    selected: &[String],
+    to_index: u32,
+) -> Result<()> {
+    let mut ids = tx
+        .prepare(
+            "SELECT item_id FROM pinboard_items WHERE pinboard_id=?
+        ORDER BY position,added_at DESC,item_id DESC",
+        )?
+        .query_map([pinboard_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let moving: HashSet<_> = selected.iter().collect();
+    let original = ids.len();
+    ids.retain(|id| !moving.contains(id));
+    if original - ids.len() != selected.len() {
+        return Err(PasteError::NotFound);
+    }
+    let index = (to_index as usize).min(ids.len());
+    ids.splice(index..index, selected.iter().cloned());
+    let mut stmt =
+        tx.prepare("UPDATE pinboard_items SET position=? WHERE pinboard_id=? AND item_id=?")?;
+    for (position, id) in ids.iter().enumerate() {
+        stmt.execute(params![position as i64, pinboard_id, id])?;
+    }
+    Ok(())
 }

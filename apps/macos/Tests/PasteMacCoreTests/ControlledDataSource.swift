@@ -22,6 +22,7 @@ final class ControlledDataSource: PanelDataSource {
     var boards: [Pinboard] = []
     var queryHandler: (@MainActor (QueryFilter) async throws -> CardPage)?
     var listPinboardsHandler: (@MainActor () async throws -> [Pinboard])?
+    var onBatch: (([String], CardBatchAction) async throws -> Bool)?
     var onCreate: (() async -> Void)?
     var onPin: ((String, String) async throws -> Bool)?
     var onUnpin: ((String, String) async throws -> Void)?
@@ -36,12 +37,15 @@ final class ControlledDataSource: PanelDataSource {
         if let listPinboardsHandler { return try await listPinboardsHandler() }
         return boards
     }
-    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard {
+    func createPinboard(name: String, color: PinboardColor, pinCardIDs: [String]) async throws -> Pinboard {
         await onCreate?()
         let board = Pinboard(id: UUID().uuidString, name: name, color: color,
-                             position: Int64(boards.count), itemCount: pinCardID == nil ? 0 : 1)
+                             position: Int64(boards.count), itemCount: UInt64(pinCardIDs.count))
         boards.append(board)
         return board
+    }
+    func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool {
+        try await onBatch?(ids, action) ?? true
     }
     func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard {
         boards.first { $0.id == id } ?? Pinboard(id: id, name: name ?? "", color: color ?? .blue, position: 0, itemCount: 0)
@@ -74,11 +78,13 @@ final class ControlledDataSource: PanelDataSource {
         if let queryHandler { return try await queryHandler(filter) }
         return CardPage(items: [], nextCursor: nil)
     }
-    func listSourceApps() async throws -> [SourceAppSummary] { [] }
+    var apps: [SourceAppSummary] = []
+    func listSourceApps() async throws -> [SourceAppSummary] { apps }
     func loadItemDetail(id: String) async throws -> ItemDetail {
         try await onDetail?(id) ?? .text(text: "", rich: nil)
     }
-    func isCapturePaused() async throws -> Bool { false }
+    var paused = false
+    func isCapturePaused() async throws -> Bool { paused }
     func getSettings() async throws -> PasteCoreBridge.Settings {
         PasteCoreBridge.Settings(
             retentionPolicy: .days30,

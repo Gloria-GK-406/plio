@@ -217,7 +217,7 @@ final class SettingsViewModel {
     }
 }
 
-private enum SettingsFailure: LocalizedError {
+enum SettingsFailure: LocalizedError {
     case settingsUnavailable
     case invalidBundleID
     case rollback(any Error, any Error)
@@ -225,7 +225,7 @@ private enum SettingsFailure: LocalizedError {
         switch self {
         case .settingsUnavailable: "无法打开系统辅助功能设置。"
         case .invalidBundleID: "无法读取所选应用的 Bundle ID，请确认选择了有效的 .app 应用包。"
-        case let .rollback(save, restore): "保存失败（\(save.localizedDescription)）。恢复原设置也失败（\(restore.localizedDescription)）。"
+        case .rollback: "设置未能保存，也无法恢复原来的配置。请重新打开设置并核对。"
         }
     }
 }
@@ -309,7 +309,7 @@ extension UInt8 {
             do { try await model.refresh(draftOnShow: draft) }
             catch {
                 guard !Task.isCancelled, window.isVisible else { return }
-                AppCoordinator.presentError(error)
+                AppCoordinator.presentError(error, during: .readSettings)
             }
         }
     }

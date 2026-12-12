@@ -36,7 +36,8 @@ struct DeckPage {
 /// One command describes both the immediate UI change and the durable operation.
 /// Only a successful receipt may create or delete a board.
 enum PanelEdit: Sendable {
-    case create(name: String, color: PinboardColor, pinCardID: String?)
+    case create(name: String, color: PinboardColor, pinCardIDs: [String])
+    case batch(ids: [String], action: CardBatchAction)
     case update(id: String, name: String?, color: PinboardColor?)
     case deleteBoard(id: String, confirmed: Bool)
     case orderBoards([String])
@@ -48,7 +49,9 @@ enum PanelEdit: Sendable {
 
     var addsReference: Bool {
         switch self {
-        case .pin, .create(_, _, .some): true
+        case .pin: true
+        case let .create(_, _, ids): !ids.isEmpty
+        case let .batch(_, .setPinboards(add, _, _)): !add.isEmpty
         default: false
         }
     }
@@ -63,8 +66,11 @@ enum PanelEdit: Sendable {
 
     func save(using source: any PanelDataSource) async throws -> Receipt {
         switch self {
-        case let .create(name, color, id):
-            return .board(try await source.createPinboard(name: name, color: color, pinCardID: id))
+        case let .create(name, color, ids):
+            return .board(try await source.createPinboard(name: name, color: color, pinCardIDs: ids))
+        case let .batch(ids, action):
+            let changed = try await source.applyCardBatch(ids: ids, action: action)
+            if case .setPinboards = action { return .pinned(added: changed) }
         case let .update(id, name, color):
             return .board(try await source.updatePinboard(id: id, name: name, color: color))
         case let .deleteBoard(id, confirmed):
@@ -96,12 +102,18 @@ struct PanelContent {
 
     mutating func apply(_ edit: PanelEdit, receipt: PanelEdit.Receipt? = nil) {
         switch edit {
-        case let .create(_, _, cardID):
+        case let .create(_, _, ids):
             guard case let .board(board) = receipt else { return }
             pinboards.append(board)
-            if let cardID, let index = cardIndex(cardID) {
-                page?.cards[index].pinboardIds.append(board.id)
+            if var page, !ids.isEmpty {
+                let pinned = Set(ids)
+                for index in page.cards.indices where pinned.contains(page.cards[index].id) {
+                    page.cards[index].pinboardIds.append(board.id)
+                }
+                self.page = page
             }
+        case let .batch(ids, action):
+            applyBatch(ids, action)
         case let .update(id, name, color):
             guard let index = pinboards.firstIndex(where: { $0.id == id }) else { return }
             if case let .board(board) = receipt {
@@ -144,6 +156,44 @@ struct PanelContent {
             guard let index = cardIndex(id), let removed = page?.cards.remove(at: index) else { return }
             for boardID in removed.pinboardIds { adjustCount(boardID, adding: false) }
         }
+    }
+
+    private mutating func applyBatch(_ ids: [String], _ action: CardBatchAction) {
+        guard var page else { return }
+        let selected = Set(ids)
+        switch action {
+        case let .setPinboards(add, remove, _):
+            let removing = Set(remove)
+            for index in page.cards.indices where selected.contains(page.cards[index].id) {
+                var card = page.cards[index]
+                for board in add where !card.pinboardIds.contains(board) {
+                    adjustCount(board, adding: true)
+                    card.pinboardIds.append(board)
+                }
+                for board in card.pinboardIds where removing.contains(board) {
+                    adjustCount(board, adding: false)
+                }
+                card.pinboardIds.removeAll(where: removing.contains)
+                page.cards[index] = card
+            }
+            page.cards.removeAll { card in
+                guard selected.contains(card.id) else { return false }
+                if case let .pinboard(id) = page.scope { return !card.pinboardIds.contains(id) }
+                return !card.inHistory && card.pinboardIds.isEmpty
+            }
+        case .removeFromHistory:
+            page.cards.removeAll { selected.contains($0.id) }
+        case .deletePermanently:
+            for card in page.cards where selected.contains(card.id) {
+                for board in card.pinboardIds { adjustCount(board, adding: false) }
+            }
+            page.cards.removeAll { selected.contains($0.id) }
+        case let .move(boardID, toIndex):
+            guard page.scope == .pinboard(id: boardID) else { return }
+            page.cards = CardSelection.reordered(page.cards, ids: ids, to: Int(toIndex), id: \.id)
+            page.cursor = nil
+        }
+        self.page = page
     }
 
     private func cardIndex(_ id: String) -> Int? {

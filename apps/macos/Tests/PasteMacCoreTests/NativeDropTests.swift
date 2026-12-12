@@ -99,6 +99,37 @@ import Testing
         #expect(!vm.focusState.isVisible)
         #expect(NSPasteboard.general.changeCount == boardVersion)
     }
+    // Exercise the real gesture path on an already-selected, non-focused
+    // card. A mouse-down that collapses the set would deliver only "甲".
+    try f.engine.clearHistory()
+    for text in ["甲", "乙", "丙"] {
+        _ = try f.engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: text))
+    }
+    receiver.received = nil
+    deck.show()
+    let container = try #require(deck.dropContainerForTesting)
+    let window = try #require(container.window)
+    try await waitUntil { vm.isCurrentPageReady && vm.cards.count == 3 && vm.dragCoordinator.cardFrames.count == 3 }
+    try await Task.sleep(for: .milliseconds(300))
+    let batchIDs = vm.cards.map(\.id)
+    func point(_ index: Int) throws -> CGPoint {
+        let frame = try #require(vm.dragCoordinator.cardFrames[batchIDs[index]])
+        let point = NSPoint(x: frame.midX, y: container.isFlipped ? frame.midY : container.bounds.height - frame.midY)
+        return window.convertPoint(toScreen: container.convert(point, to: nil))
+    }
+    try await clickCard(at: point(2))
+    try await clickCard(at: point(0), flags: .maskShift)
+    try await waitUntil { vm.selectedCardIDs == batchIDs }
+    try await clickCard(at: point(1), flags: .maskCommand)
+    try await waitUntil { vm.selectedCardIDs == [batchIDs[0], batchIDs[2]] }
+    try await clickCard(at: point(2))
+    try await clickCard(at: point(0), flags: .maskCommand)
+    try await waitUntil { vm.selectedCardIDs == [batchIDs[2], batchIDs[0]] }
+    try await deliverDrag(from: point(2), to: CGPoint(x: target.frame.midX, y: target.frame.midY))
+    try await waitUntil { receiver.received != nil && !deck.isVisible }
+    #expect(receiver.received?.count == 1)
+    #expect(receiver.received?.first?.string(forType: .string) == "甲\n丙")
+    #expect(NSPasteboard.general.changeCount == boardVersion)
     // Share one WindowServer session so physical pointer tests can never run in parallel.
     try await verifyPinboardDragging(store: f, deck: deck)
     #expect(NSPasteboard.general.changeCount == boardVersion)
@@ -146,6 +177,13 @@ import Testing
     }
     #expect(model.lastHUDNotice == .alreadyInPinboard)
     try #require(try boardOrder() == [ids[1], ids[0]])
+    model.selectAllCards()
+    try await deliverDrag(from: screenPoint(coordinator.cardFrames[ids[0]]), to: screenPoint(coordinator.pinboardFrames[b.id]))
+    try await waitUntil {
+        let second = try? engine.queryCards(filter: .init(scope: .pinboard(id: b.id)))
+        return second?.items.map(\.id) == ids && coordinator.draggingCardID == nil
+    }
+    #expect(model.selectedCardIDs == ids)
     model.dispatch(.selectDeck(.pinboard(id: a.id)))
     try await waitUntil { model.canReorderActivePinboard && coordinator.cardSlots[ids[1]]?.slotIndex == 0 }
     try await Task.sleep(for: .milliseconds(350))
@@ -166,6 +204,20 @@ import Testing
     try await waitUntil { (try? engine.listPinboards().map(\.id)) == [b.id, a.id] }
     #expect(deck.isVisible && model.activeDeck == .pinboard(id: a.id))
     try await waitUntil { (try? exportNames().subtracting(before).isEmpty) == true }
+}
+
+@MainActor private func clickCard(at start: CGPoint, flags: CGEventFlags = []) async throws {
+    let top = try #require(NSScreen.screens.first?.frame.maxY)
+    let point = CGPoint(x: start.x, y: top - start.y)
+    let previous = CGEvent(source: nil)?.location
+    defer { if let previous { CGWarpMouseCursorPosition(previous) } }
+    for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+        let event = try #require(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left))
+        event.flags = flags
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.post(tap: .cghidEventTap)
+        try await Task.sleep(for: .milliseconds(50))
+    }
 }
 
 @MainActor private func deliverDrag(from start: CGPoint, to end: CGPoint) async throws {

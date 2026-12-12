@@ -14,8 +14,8 @@ struct GlassCardView: View {
     let revealDelay: Double
     let fileStatus: FileAvailability?
 
-    private var isSelected: Bool { model.focusState.selectedCardID == card.id }
-    private var isDragging: Bool { model.dragCoordinator.draggingCardID == card.id }
+    private var isSelected: Bool { model.isSelected(card.id) }
+    private var isDragging: Bool { model.dragCoordinator.draggingCardIDs.contains(card.id) }
     private var isPlainTextMode: Bool { model.isPlainTextModifierPressed }
     private var isRevealed: Bool { model.isDeckRevealed }
     private var visible: Bool { model.focusState.isVisible }
@@ -23,7 +23,11 @@ struct GlassCardView: View {
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
     @State private var faviconImage: NSImage?
-    @State private var isHovered = false
+    private var isHovered: Bool { model.membershipHover == .card(card.id) }
+    private var isDimmed: Bool {
+        guard case let .board(id) = model.membershipFocus else { return false }
+        return !card.pinboardIds.contains(id)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -44,11 +48,14 @@ struct GlassCardView: View {
                 CubicKeyframe(0.96, duration: 0.055)
                 SpringKeyframe(1, duration: 0.30, spring: .snappy)
             }
-            .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 CardDragSource(card: card, model: model, pageVersion: pageVersion, menu: contextMenu)
             }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .onHover { model.trackMembership(.card(card.id), inside: $0) }
+            .opacity(isDimmed ? 0.52 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDimmed)
             .task(id: visible && card.kind == .files ? card.id : nil) {
                 guard visible, let fileStatus else { return }
                 while !Task.isCancelled {
@@ -153,20 +160,10 @@ struct GlassCardView: View {
         let palette = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(card.customTitle ?? card.kind.localizedLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if model.showsPinboardDots {
-                        ForEach(card.pinboardIds.prefix(4), id: \.self) { id in
-                            if let board = model.pinboards.first(where: { $0.id == id }) {
-                                Circle().fill(board.color.tint).frame(width: 6, height: 6)
-                                    .help(board.name)
-                            }
-                        }
-                    }
-                }
+                Text(card.customTitle ?? card.kind.localizedLabel)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
                 Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(.white.opacity(0.86))
@@ -412,11 +409,13 @@ struct GlassCardView: View {
         let isMergedBadge = showsPlainTextIcon && showsShortcut
         let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.12)
         return ZStack {
-            Text(footerSummaryText)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .padding(.horizontal, isMergedBadge ? 44 : 28)
+            CardMembershipFooter(
+                boards: model.memberships(for: card),
+                expanded: model.membershipFocus == .card(card.id),
+                summary: footerSummaryText,
+                badgeWidth: isMergedBadge ? 44 : (showsCornerBadge ? 26 : 0),
+                surface: cardSurfaceColor
+            )
             if showsCornerBadge {
                 HStack {
                     Spacer()
@@ -487,6 +486,13 @@ struct GlassCardView: View {
 
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
+        if let selection = model.multipleSelection, selection.members.contains(card.id) {
+            for actions in model.batchActionGroups {
+                if menu.items.count > 0 { menu.addItem(.separator()) }
+                for action in actions { menu.addItem(menuItem(action.title, action: action.perform)) }
+            }
+            return menu
+        }
         menu.addItem(menuItem("粘贴") { model.pasteCard(id: card.id) })
         if card.kind != .image {
             menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })

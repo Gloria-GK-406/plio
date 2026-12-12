@@ -22,7 +22,8 @@ extension View {
 extension PanelModal {
     var anchor: ModalAnchor {
         switch self {
-        case let .createPinboard(cardID): cardID.map(ModalAnchor.card) ?? .create
+        case let .batch(batch): batch.ids.last.map(ModalAnchor.card) ?? .create
+        case .createPinboard: .create
         case let .editPinboard(board), let .confirmDeletePinboard(board): .deck(.pinboard(id: board.id))
         case let .renameCard(id, _): .card(id)
         }
@@ -30,8 +31,9 @@ extension PanelModal {
 
     var heading: String {
         switch self {
+        case .batch: "批量操作"
         case .createPinboard: "新建分组"
-        case .editPinboard: "编辑分组"
+        case .editPinboard: "重命名分组"
         case .confirmDeletePinboard: "删除分组？"
         case .renameCard: "重命名卡片"
         }
@@ -42,27 +44,24 @@ struct PanelModalOverlayView: View {
     let model: PanelViewModel
     let modal: PanelModal
     @State private var name: String
-    @State private var color: PinboardColor
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(model: PanelViewModel, modal: PanelModal) {
         self.model = model
         self.modal = modal
         var initialName = ""
-        var initialColor = PinboardColor.next(in: model.pinboards)
         switch modal {
-        case let .editPinboard(board): initialName = board.name; initialColor = board.color
+        case let .editPinboard(board): initialName = board.name
         case let .renameCard(_, title): initialName = title ?? ""
         default: break
         }
         _name = State(initialValue: initialName)
-        _color = State(initialValue: initialColor)
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var editsBoard: Bool {
         switch modal {
-        case .createPinboard, .editPinboard: true
+        case .editPinboard: true
         default: false
         }
     }
@@ -83,27 +82,6 @@ struct PanelModalOverlayView: View {
                 if exceedsLimit {
                     Text(editsBoard ? "分组名称最多 24 字" : "卡片标题最多 120 字")
                         .font(.caption).foregroundStyle(.red)
-                }
-                if editsBoard {
-                    HStack(spacing: 0) {
-                        ForEach(PinboardColor.palette, id: \.self) { choice in
-                            Button { color = choice } label: {
-                                Circle().fill(choice.tint).frame(width: 17, height: 17)
-                                    .overlay {
-                                        if choice == color {
-                                            Circle().strokeBorder(.primary.opacity(0.65), lineWidth: 1.5)
-                                                .frame(width: 23, height: 23)
-                                            Image(systemName: "checkmark").font(.caption2.bold())
-                                                .foregroundStyle(choice == .yellow ? Color.black : Color.white)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 26)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain).accessibilityLabel(choice.label)
-                            .accessibilityAddTraits(color == choice ? .isSelected : [])
-                        }
-                    }
                 }
             }
             HStack {
@@ -132,19 +110,20 @@ struct PanelModalOverlayView: View {
         guard valid else { return }
         close()
         switch modal {
-        case let .createPinboard(id): model.createPinboard(name: trimmed, color: color, pinCardID: id)
-        case let .editPinboard(board): model.updatePinboard(board, name: trimmed, color: color)
+        case .createPinboard, .batch: return
+        case let .editPinboard(board): model.updatePinboard(board, name: trimmed, color: nil)
         case let .confirmDeletePinboard(board): model.deletePinboard(board)
         case let .renameCard(id, _): model.renameCard(id: id, title: trimmed.isEmpty ? nil : trimmed)
         }
     }
 }
 
-private struct ModalTextField: NSViewRepresentable {
+struct ModalTextField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     let submit: () -> Void
     let cancel: () -> Void
+    var inline = false
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -154,6 +133,15 @@ private struct ModalTextField: NSViewRepresentable {
         field.wantsFocus = true
         field.usesSingleLineMode = true
         field.placeholderString = placeholder
+        if inline {
+            field.isBordered = false
+            field.isBezeled = false
+            field.drawsBackground = false
+            field.focusRingType = .none
+            field.font = .systemFont(ofSize: 13)
+            field.selectsAllOnFocus = true
+            field.setAccessibilityLabel("分组名称")
+        }
         field.delegate = context.coordinator
         return field
     }
@@ -174,6 +162,7 @@ private struct ModalTextField: NSViewRepresentable {
             guard !textView.hasMarkedText() else { return false }
             switch command {
             case #selector(NSResponder.insertNewline(_:)): parent.submit()
+            case #selector(NSResponder.insertTab(_:)) where parent.inline: parent.submit()
             case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
             default: return false
             }

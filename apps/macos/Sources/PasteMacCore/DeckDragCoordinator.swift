@@ -410,6 +410,7 @@ enum ModalOverlayPlacement {
 public final class DeckDragCoordinator {
     private struct ActiveDragSession: Equatable {
         let cardID: String
+        let cardIDs: [String]
         let sourceID: ObjectIdentifier
         var target: DeckDragTarget = .none
     }
@@ -426,6 +427,7 @@ public final class DeckDragCoordinator {
 
     private var activeSession: ActiveDragSession?
     public var draggingCardID: String? { activeSession?.cardID }
+    var draggingCardIDs: [String] { activeSession?.cardIDs ?? [] }
     public var hoveredPinboardID: String? {
         guard case let .pinToBoard(id) = activeSession?.target else { return nil }
         return id
@@ -545,8 +547,8 @@ public final class DeckDragCoordinator {
         cardBuckets[owner] = bucket
     }
 
-    public func beginDrag(cardID: String, source: AnyObject) {
-        activeSession = ActiveDragSession(cardID: cardID, sourceID: ObjectIdentifier(source))
+    public func beginDrag(cardID: String, source: AnyObject, cardIDs: [String]? = nil) {
+        activeSession = ActiveDragSession(cardID: cardID, cardIDs: cardIDs ?? [cardID], sourceID: ObjectIdentifier(source))
     }
 
     public func matchesActiveSession(cardID: String, source: Any?) -> Bool {
@@ -567,7 +569,7 @@ public final class DeckDragCoordinator {
         guard matchesActiveSession(cardID: cardID, source: source) else {
             return .none
         }
-        let target = DeckDragGeometry.hitTest(
+        var target = DeckDragGeometry.hitTest(
             point: point,
             draggingCardID: cardID,
             allowsPinboardDrop: allowsPinboardDrop,
@@ -578,6 +580,12 @@ public final class DeckDragCoordinator {
             cardStripViewport: cardStripViewport,
             committedCardIDs: committedCardIDs
         )
+        if case let .reorder(index) = target, draggingCardIDs.count > 1,
+           let grabOffset = draggingCardIDs.firstIndex(of: cardID) {
+            // Keep the grabbed card under the pointer when placing a block.
+            let last = committedCardIDs.count - draggingCardIDs.count
+            target = .reorder(toIndex: max(0, min(last, index - grabOffset)))
+        }
         if activeSession?.target != target { activeSession?.target = target }
         return target
     }
@@ -610,7 +618,10 @@ public final class DeckDragCoordinator {
 
     public func displayedCards<T>(_ cards: [T], id: (T) -> String) -> [T] {
         guard let draggingCardID, let reorderTargetIndex else { return cards }
-        return DeckDragGeometry.reordered(cards, movingID: draggingCardID, to: reorderTargetIndex, id: id)
+        if draggingCardIDs.count == 1 {
+            return DeckDragGeometry.reordered(cards, movingID: draggingCardID, to: reorderTargetIndex, id: id)
+        }
+        return CardSelection.reordered(cards, ids: draggingCardIDs, to: reorderTargetIndex, id: id)
     }
 
     isolated deinit {
@@ -712,7 +723,10 @@ final class DeckDropContainerView: NSView {
         guard viewModel.isCurrentPageReady, viewModel.focusState.acceptsDeckSwitch,
               let cardID = sender.draggingPasteboard.string(forType: .pasteCardID),
               viewModel.cards.contains(where: { $0.id == cardID }),
-              coordinator.matchesActiveSession(cardID: cardID, source: sender.draggingSource) else {
+              coordinator.matchesActiveSession(cardID: cardID, source: sender.draggingSource),
+              coordinator.draggingCardIDs.count == 1
+                ? viewModel.multipleSelection == nil
+                : viewModel.selectedCards(matching: coordinator.draggingCardIDs) != nil else {
             return nil
         }
         return cardID

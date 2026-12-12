@@ -381,7 +381,7 @@ struct SettingsView: View {
                                             autoClear: true
                                         )
                                     } catch {
-                                        setTransientFeedback(.error(error.localizedDescription), autoClear: false)
+                                        setTransientFeedback(.error(PresentationError(error, during: .shortcut).message), autoClear: false)
                                     }
                                 }
                             )
@@ -393,7 +393,7 @@ struct SettingsView: View {
                                         try model.setShortcut(nil)
                                         setTransientFeedback(.success("已恢复默认快捷键 ⇧⌘V"), autoClear: true)
                                     } catch {
-                                        setTransientFeedback(.error(error.localizedDescription), autoClear: false)
+                                        setTransientFeedback(.error(PresentationError(error, during: .shortcut).message), autoClear: false)
                                     }
                                 } label: {
                                     Image(systemName: "arrow.counterclockwise")
@@ -559,7 +559,8 @@ struct SettingsView: View {
                         set: { enabled in
                             Task {
                                 do { try await model.setImageTextSearch(enabled) }
-                                catch { errorMessage = error.localizedDescription }
+                                catch is CancellationError { return }
+                                catch { errorMessage = PresentationError(error, during: .imageSearch).message }
                             }
                         }
                     ))
@@ -652,7 +653,8 @@ struct SettingsView: View {
     }
 
     private func attempt(_ action: () throws -> Void) {
-        do { try action() } catch { errorMessage = error.localizedDescription }
+        do { try action() }
+        catch { errorMessage = PresentationError(error, during: .saveSettings).message }
     }
 
     private func binding<T>(

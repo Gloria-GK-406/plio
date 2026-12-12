@@ -1,9 +1,9 @@
 mod schema;
 use core::{
-    CardPage, CardSummary, DeletePinboardResult, ImageTextJob, IngestResult, ItemDetail,
-    ItemUpdateCause, MonitorState, PasteMode, Pinboard, PinboardColor, PlainTextModifier,
-    QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result, RetentionPolicy, Settings,
-    SourceAppSummary, StorageStats,
+    CardBatchAction, CardPage, CardSummary, DeletePinboardResult, ImageTextJob, IngestResult,
+    ItemDetail, ItemUpdateCause, MonitorState, PasteMode, Pinboard, PinboardColor,
+    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
+    RetentionPolicy, Settings, SourceAppSummary, StorageStats,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -118,6 +118,20 @@ impl PasteEngine {
     ) -> Result<Pinboard> {
         self.0
             .create_pinboard_with_item(&name, color, Some(&item_id))
+    }
+    pub fn create_pinboard_with_items(
+        &self,
+        name: String,
+        color: PinboardColor,
+        item_ids: Vec<String>,
+    ) -> Result<Pinboard> {
+        self.0.create_pinboard_with_items(&name, color, &item_ids)
+    }
+    pub fn apply_card_batch(&self, item_ids: Vec<String>, action: CardBatchAction) -> Result<bool> {
+        self.0.apply_card_batch(&item_ids, action)
+    }
+    pub fn record_items_pasted(&self, ids: Vec<String>) -> Result<()> {
+        self.0.record_items_pasted(&ids)
     }
     pub fn update_pinboard(
         &self,

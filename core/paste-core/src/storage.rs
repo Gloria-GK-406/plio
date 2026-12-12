@@ -53,19 +53,25 @@ fn initialize_schema(db: &mut Connection) -> Result<()> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version != 7 {
         migrate_schema(&tx, version)?;
-        // Validate both sides before marking the transaction complete, including
-        // structures reused without a rebuild on their respective branches.
-        tx.prepare(
-            "SELECT p.id,p.name,p.color,p.position,p.created_at,p.updated_at,
-                    pi.item_id,pi.position,pi.added_at FROM pinboards p
-                    JOIN pinboard_items pi ON p.id=pi.pinboard_id",
-        )?;
-        tx.prepare("SELECT search_text,custom_title FROM items_fts")?;
-        tx.prepare("SELECT image_text_revision FROM config")?;
-        tx.prepare("SELECT terms FROM image_text_fts")?;
+        validate_schema(&tx)?;
         tx.execute_batch("PRAGMA user_version=7;")?;
     }
     Ok(tx.commit()?)
+}
+
+fn validate_schema(tx: &Transaction<'_>) -> Result<()> {
+    // Validate both sides before marking the transaction complete, including
+    // structures reused without a rebuild on their respective branches.
+    tx.prepare(
+        "SELECT p.id,p.name,p.color,p.position,p.created_at,p.updated_at,
+                    pi.item_id,pi.position,pi.added_at FROM pinboards p
+                    JOIN pinboard_items pi ON p.id=pi.pinboard_id",
+    )?;
+    tx.prepare("SELECT search_text,custom_title FROM items_fts")?;
+    tx.prepare("SELECT image_text_revision FROM config")?;
+    tx.prepare("SELECT terms FROM image_text_fts")?;
+    tx.prepare(image_text::NEXT_JOB_SQL)?;
+    Ok(())
 }
 
 // v4 and v5 were independently assigned on the pinboard and OCR branches.
@@ -75,32 +81,47 @@ fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
         0 => tx.execute_batch(SCHEMA)?,
         1 => migrate_v1(tx)?,
         2 | 3 => migrate_existing_items(tx, version)?,
-        4..=6 if is_legacy_ocr(tx, version)? => {
-            migrate_existing_items(tx, version)?;
-            match version {
-                4 => {
-                    tx.execute_batch(include_str!("schema_v5.sql"))?;
-                    image_text::migrate_v4(tx)?;
-                }
-                // The old contentless v5 tokens cannot be decoded. Requeue only those images.
-                5 => image_text::reset_index(tx)?,
-                _ => (),
-            }
-            return Ok(());
-        }
-        4 => {
-            drop_legacy_fts(tx)?;
-            tx.execute_batch(include_str!("search.sql"))?;
-        }
-        5 => (),
+        4..=6 => return upgrade_fork(tx, version),
         _ => {
             return Err(PasteError::Storage(format!(
                 "unsupported schema version {version}"
             )));
         }
     }
-    tx.execute_batch(include_str!("schema_v4.sql"))?;
-    tx.execute_batch(include_str!("schema_v5.sql"))?;
+    install_ocr(tx)
+}
+
+fn upgrade_fork(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if is_legacy_ocr(tx, version)? {
+        return upgrade_from_ocr(tx, version);
+    }
+    // Pinboard v4 indexed the display title without Unicode normalization.
+    if version == 4 {
+        drop_legacy_fts(tx)?;
+        tx.execute_batch(include_str!("search.sql"))?;
+    }
+    install_ocr(tx)
+}
+
+fn install_ocr(tx: &Transaction<'_>) -> Result<()> {
+    Ok(tx.execute_batch(concat!(
+        include_str!("schema_v4.sql"),
+        "\n",
+        include_str!("schema_v5.sql")
+    ))?)
+}
+
+fn upgrade_from_ocr(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    migrate_existing_items(tx, version)?;
+    match version {
+        4 => {
+            tx.execute_batch(include_str!("schema_v5.sql"))?;
+            image_text::migrate_v4(tx)?;
+        }
+        // The old contentless v5 tokens cannot be decoded. Requeue only those images.
+        5 => image_text::reset_index(tx)?,
+        _ => (),
+    }
     Ok(())
 }
 
@@ -345,14 +366,17 @@ impl Previous {
              history_removed_at=NULL, deleted_at=NULL WHERE id=?",
             params![stamp, s.source_app_id, s.source_app_name, self.id],
         )?;
-        Ok(self.result(query::by_id(tx, blobs, &self.id)?))
+        Ok(Previous::result(
+            Some(self),
+            query::by_id(tx, blobs, &self.id)?,
+        ))
     }
 
-    fn result(&self, card: CardSummary) -> IngestResult {
-        if self.deleted {
-            IngestResult::Inserted(card)
-        } else {
+    fn result(previous: Option<&Self>, card: CardSummary) -> IngestResult {
+        if previous.is_some_and(|item| !item.deleted) {
             IngestResult::Bumped(card)
+        } else {
+            IngestResult::Inserted(card)
         }
     }
 }
@@ -410,10 +434,7 @@ pub(crate) fn save(
     let stamp = newest_time(tx, &id, now)?;
     item.write(tx, hashes, device, s, hash, (stamp, &id))?;
     let card = query::by_id(tx, blobs, &id)?;
-    Ok(Some(match old {
-        Some(previous) => previous.result(card),
-        None => IngestResult::Inserted(card),
-    }))
+    Ok(Some(Previous::result(old.as_ref(), card)))
 }
 
 impl Prepared<'_> {

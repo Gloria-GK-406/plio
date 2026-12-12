@@ -439,7 +439,8 @@ public final class PastePanelController {
     }
 
     private func dismissForOutsideClick() {
-        if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
+        if viewModel.focusState.pinboardDraft != nil { viewModel.submitPinboardDraft() }
+        else if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
         else { hide() }
     }
 
@@ -453,7 +454,18 @@ public final class PastePanelController {
         localFlagsMonitor = nil
     }
 
+    func shouldCopyCards(in editor: NSTextView?) -> Bool {
+        guard viewModel.focusState.acceptsDeckSwitch, editor?.hasMarkedText() != true else { return false }
+        if case .browsing = viewModel.focusState { return true }
+        return viewModel.multipleSelection != nil && (editor?.selectedRange().length ?? 0) == 0
+    }
+
     private func handleShortcut(_ event: NSEvent) -> Bool {
+        if event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_C),
+           shouldCopyCards(in: panel.firstResponder as? NSTextView) {
+            viewModel.pasteSelection(copyOnly: true)
+            return true
+        }
         if handleFieldEditing(event) { return true }
         // A key the modal declines belongs to its field editor (e.g. ⌥2).
         if case .modal = viewModel.focusState { return handleModalKey(event) }
@@ -484,6 +496,9 @@ public final class PastePanelController {
         guard viewModel.focusState.acceptsDeckSwitch else { return false }
         let flags = event.modifierFlags.shortcutFlags
         switch (Int(event.keyCode), flags) {
+        case (kVK_ANSI_A, .command):
+            guard case .browsing = viewModel.focusState else { return false }
+            viewModel.selectAllCards()
         case (kVK_ANSI_LeftBracket, .command): viewModel.stepDeck(-1, wraps: false)
         case (kVK_ANSI_RightBracket, .command): viewModel.stepDeck(1, wraps: false)
         case (kVK_Tab, .control): viewModel.stepDeck(1, wraps: true)
@@ -565,11 +580,10 @@ public final class PastePanelController {
 
     private func handleBrowsingKey(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> Bool {
         switch event.keyCode {
-        case UInt16(kVK_LeftArrow):
-            viewModel.dispatch(.moveSelection(delta: -1))
-            return true
-        case UInt16(kVK_RightArrow):
-            viewModel.dispatch(.moveSelection(delta: 1))
+        case UInt16(kVK_LeftArrow), UInt16(kVK_RightArrow):
+            let delta = event.keyCode == UInt16(kVK_LeftArrow) ? -1 : 1
+            if flags.shortcutFlags == .shift { viewModel.extendSelection(delta: delta) }
+            else { viewModel.dispatch(.moveSelection(delta: delta)) }
             return true
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             let plain = viewModel.isPlainTextShortcut(flags)
@@ -582,7 +596,8 @@ public final class PastePanelController {
             viewModel.dispatch(.deleteCard(cardID: nil))
             return true
         case UInt16(kVK_Escape):
-            hide(animated: true)
+            if viewModel.multipleSelection != nil { viewModel.collapseSelection() }
+            else { hide(animated: true) }
             return true
         default:
             if Self.printableSearchCharacter(from: event, flags: flags) != nil {
