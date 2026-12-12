@@ -38,7 +38,7 @@ struct SettingsView: View {
     @State var selectedSection: SettingsSection = .general
     @State private var errorMessage: String?
     @State private var confirmClear = false
-    @State private var isRecordingShortcut = false
+    @State private var recordingShortcut: GlobalShortcut?
     @State private var shortcutFeedback: ShortcutFeedback?
     @State private var feedbackResetTask: Task<Void, Never>?
     @State private var storageRefreshTask: Task<Void, Never>?
@@ -81,7 +81,7 @@ struct SettingsView: View {
             await model.refreshStorageStats()
         }
         .onChange(of: selectedSection) {
-            isRecordingShortcut = false
+            recordingShortcut = nil
             shortcutFeedback = nil
             if selectedSection == .general {
                 scheduleStorageRefresh()
@@ -95,7 +95,7 @@ struct SettingsView: View {
         .onDisappear {
             feedbackResetTask?.cancel()
             storageRefreshTask?.cancel()
-            isRecordingShortcut = false
+            recordingShortcut = nil
         }
     }
 
@@ -357,64 +357,66 @@ struct SettingsView: View {
 
     // MARK: - 2. 快捷键
 
+    private func saveShortcut(_ value: String?, for action: GlobalShortcut) {
+        recordingShortcut = nil
+        do {
+            try model.setShortcut(value, for: action)
+            let keys = model.tokens(for: action).joined()
+            let result = value == nil ? "已恢复默认快捷键" : "已更新快捷键"
+            setTransientFeedback(.success("\(result) \(keys)"), autoClear: true)
+        } catch {
+            setTransientFeedback(.error(PresentationError(error, during: .shortcut).message), autoClear: false)
+        }
+    }
+
+    private var stackShortcutHint: String {
+        let batch = GlobalShortcut.allowsStackPasteAll(in: model.settings) ? "，⌃⌥⌘V 全部粘贴" : ""
+        return "⌘V 逐条粘贴\(batch)。再按启动键暂停或继续"
+    }
+
+    private func shortcutRow(_ action: GlobalShortcut) -> some View {
+        SettingsRow(
+            title: action.title,
+            subtitle: action == .history ? "在任意应用中呼出剪贴板历史面板" : stackShortcutHint
+        ) {
+            HStack(spacing: 6) {
+                ShortcutKeycapRecorder(
+                    title: action == .history ? "录制全局呼出快捷键" : "录制 Paste Stack 快捷键",
+                    tokens: model.tokens(for: action),
+                    isRecording: Binding(get: { recordingShortcut == action }, set: { enabled in
+                        if enabled { recordingShortcut = action }
+                        else if recordingShortcut == action { recordingShortcut = nil }
+                    }),
+                    hasError: isErrorFeedback,
+                    onReject: {
+                        setTransientFeedback(.error("须包含 ⌘、⌃ 或 ⌥，请重新录制"), autoClear: false)
+                    },
+                    onRecord: { saveShortcut($0, for: action) }
+                )
+                if !model.isDefault(action) {
+                    Button { saveShortcut(nil, for: action) } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(controlSurfaceColor, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(controlBorderColor, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("恢复默认快捷键 (\(action.defaultValue))")
+                    .accessibilityLabel("恢复\(action.title)默认快捷键")
+                }
+            }
+        }
+    }
+
     private var shortcutsContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             SettingsGroupCard(title: "全局唤起") {
                 VStack(alignment: .leading, spacing: 0) {
-                    SettingsRow(
-                        title: "打开 Paste",
-                        subtitle: "在任意应用中呼出剪贴板历史面板"
-                    ) {
-                        HStack(spacing: 6) {
-                            ShortcutKeycapRecorder(
-                                tokens: model.shortcutTokens,
-                                isRecording: $isRecordingShortcut,
-                                hasError: isErrorFeedback,
-                                onReject: {
-                                    setTransientFeedback(.error("组合无效：须至少包含 ⌘、⌃ 或 ⌥ 中的一项"), autoClear: false)
-                                },
-                                onRecord: { value in
-                                    do {
-                                        try model.setShortcut(value)
-                                        setTransientFeedback(
-                                            .success("已更新快捷键 \(HotkeyShortcut.displayString(for: value))"),
-                                            autoClear: true
-                                        )
-                                    } catch {
-                                        setTransientFeedback(.error(PresentationError(error, during: .shortcut).message), autoClear: false)
-                                    }
-                                }
-                            )
-
-                            if !model.isDefaultShortcut {
-                                Button {
-                                    isRecordingShortcut = false
-                                    do {
-                                        try model.setShortcut(nil)
-                                        setTransientFeedback(.success("已恢复默认快捷键 ⇧⌘V"), autoClear: true)
-                                    } catch {
-                                        setTransientFeedback(.error(PresentationError(error, during: .shortcut).message), autoClear: false)
-                                    }
-                                } label: {
-                                    Image(systemName: "arrow.counterclockwise")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 28)
-                                        .background(
-                                            controlSurfaceColor,
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .strokeBorder(controlBorderColor, lineWidth: 0.5)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help("恢复默认快捷键 (⇧⌘V)")
-                                .accessibilityLabel("恢复默认快捷键")
-                            }
-                        }
-                    }
+                    shortcutRow(.history)
+                    SettingsRowDivider()
+                    shortcutRow(.stack)
 
                     if let feedback = activeShortcutFeedback {
                         HStack(spacing: 6) {
@@ -486,9 +488,10 @@ struct SettingsView: View {
             case let .error(text): return ("exclamationmark.circle.fill", text, .red)
             }
         }
-        if isRecordingShortcut {
+        if recordingShortcut != nil {
             return ("keyboard", "须包含 ⌘、⌃ 或 ⌥，按 Esc 取消", .secondary)
         }
+        if let warning = model.shortcutWarning { return ("exclamationmark.circle", warning, .orange) }
         return nil
     }
 
@@ -859,6 +862,7 @@ private struct SettingsRowDivider: View {
 // MARK: - Inline Keycap Shortcut Recorder
 
 private struct ShortcutKeycapRecorder: View {
+    let title: String
     let tokens: [String]
     @Binding var isRecording: Bool
     let hasError: Bool
@@ -901,6 +905,7 @@ private struct ShortcutKeycapRecorder: View {
             ShortcutRecorder(
                 isRecording: isRecording,
                 shortcutLabel: tokens.joined(),
+                title: title,
                 onRecordingChanged: { isRecording = $0 },
                 onFocusChanged: { isFocused = $0 },
                 reject: onReject,

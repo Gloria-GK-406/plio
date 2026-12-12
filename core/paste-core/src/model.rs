@@ -47,6 +47,8 @@ pub struct RichPayload {
 
 #[derive(Debug, Default, Clone)]
 pub struct RawClipboardSnapshot {
+    /// Captured before queuing. A clear must also revoke snapshots awaiting ingestion.
+    pub expected_clear_generation: Option<i64>,
     pub source_app_id: String,
     pub source_app_name: String,
     pub text: Option<String>,
@@ -376,6 +378,7 @@ pub struct MonitorState {
     pub settings: Settings,
     pub paused: bool,
     pub image_text_revision: i64,
+    pub clear_generation: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +393,7 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// None selects the host platform's default shortcut.
     pub shortcut: Option<String>,
+    pub stack_shortcut: Option<String>,
     pub paste_mode: PasteMode,
     pub always_paste_plain_text: bool,
     pub quick_paste_modifier: QuickPasteModifier,
@@ -410,6 +414,7 @@ impl Default for Settings {
             sound_enabled: false,
             launch_at_login: false,
             shortcut: None,
+            stack_shortcut: None,
             paste_mode: PasteMode::PasteToActiveApp,
             always_paste_plain_text: false,
             quick_paste_modifier: QuickPasteModifier::Command,
@@ -432,6 +437,7 @@ pub struct SettingsPatch {
     pub sound_enabled: Option<bool>,
     pub launch_at_login: Option<bool>,
     pub shortcut: Option<Option<String>>,
+    pub stack_shortcut: Option<Option<String>>,
     pub paste_mode: Option<PasteMode>,
     pub always_paste_plain_text: Option<bool>,
     pub quick_paste_modifier: Option<QuickPasteModifier>,
@@ -452,6 +458,7 @@ impl SettingsPatch {
             sound_enabled: self.sound_enabled.unwrap_or(old.sound_enabled),
             launch_at_login: self.launch_at_login.unwrap_or(old.launch_at_login),
             shortcut: self.shortcut.unwrap_or(old.shortcut),
+            stack_shortcut: self.stack_shortcut.unwrap_or(old.stack_shortcut),
             paste_mode: self.paste_mode.unwrap_or(old.paste_mode),
             always_paste_plain_text: self
                 .always_paste_plain_text

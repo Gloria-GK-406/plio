@@ -160,6 +160,10 @@ extension PasteEngine {
         try loadItemDetail(id: id)
     }
 
+    @concurrent func readLiveIDs(_ ids: [String]) async throws -> Set<String> {
+        try Set(liveItemIds(ids: ids))
+    }
+
     @concurrent func recordItemsPastedOffMain(ids: [String]) async throws {
         if ids.count == 1, let id = ids.first { try recordItemPasted(id: id) }
         else { try recordItemsPasted(ids: ids) }

@@ -25,3 +25,4 @@
 - [资源、清理与硬件体验](resources.md) E2E-12
 - [分组、手工排序、标题、清理与多选](pinboards.md) E2E-13 至 E2E-17、E2E-19
 - [搜索图片中的文字](image-text.md) E2E-18
+- [Paste Stack 逐条粘贴](paste-stack.md) E2E-20

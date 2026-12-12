@@ -20,6 +20,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+type CaptureOutcome = (IngestResult, Option<link::CaptureEpoch>);
+
 pub struct PasteEngine {
     worker: link::LinkMetadataWorker,
     data_dir: PathBuf,
@@ -87,12 +89,12 @@ impl PasteEngine {
         }
         Ok(result)
     }
-    fn capture_snapshot(
-        &self,
-        snapshot: &RawClipboardSnapshot,
-    ) -> Result<(IngestResult, Option<link::CaptureEpoch>)> {
+    fn capture_snapshot(&self, snapshot: &RawClipboardSnapshot) -> Result<CaptureOutcome> {
         let policy = self.capture_policy(snapshot)?;
-        if let Some(reason) = policy.ignored {
+        let expected = snapshot
+            .expected_clear_generation
+            .unwrap_or(policy.clear_generation);
+        if let Some(reason) = policy.rejection_since(expected) {
             return Ok((IngestResult::Ignored(reason), None));
         }
         let Some(content) = capture::Content::select(snapshot) else {
@@ -100,13 +102,7 @@ impl PasteEngine {
         };
         let hash = content.fingerprint();
         if matches!(content, capture::Content::Image(_))
-            && let Some(thumb) = self.existing_thumbnail(&hash)?
-            && let Some(saved) = self.write_capture(
-                snapshot,
-                policy.clear_generation,
-                &hash,
-                storage::CaptureData::ExistingThumbnail(thumb),
-            )?
+            && let Some(saved) = self.reuse_thumbnail(snapshot, policy.clear_generation, &hash)?
         {
             return Ok(saved);
         }
@@ -114,37 +110,55 @@ impl PasteEngine {
             Ok(prepared) => prepared,
             Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
         };
+        self.save_prepared(snapshot, policy.clear_generation, &hash, &item)
+    }
+
+    fn save_prepared(
+        &self,
+        snapshot: &RawClipboardSnapshot,
+        generation: i64,
+        hash: &blake3::Hash,
+        item: &capture::Prepared<'_>,
+    ) -> Result<CaptureOutcome> {
         // Skip the filesystem entirely for inline captures. A clear during decode
         // must not even recreate unreferenced files after the sweep has finished.
-        let has_blobs = item.payload.is_some() || item.rich.is_some() || item.thumb.is_some();
-        let access = has_blobs.then(|| self.blobs.access()).transpose()?;
+        let access = item.has_blobs().then(|| self.blobs.access()).transpose()?;
         let hashes = if let Some(access) = &access {
             let current = self.capture_policy(snapshot)?;
-            if let Some(reason) = current.rejection_since(policy.clear_generation) {
+            if let Some(reason) = current.rejection_since(generation) {
                 return Ok((IngestResult::Ignored(reason), None));
             }
-            storage::BlobHashes {
-                payload: access.put_optional(item.payload)?,
-                rich: access.put_optional(item.rich)?,
-                thumb: access.put_optional(item.thumb.as_deref())?,
-            }
+            storage::BlobHashes::publish(access, item)?
         } else {
             storage::BlobHashes::default()
         };
         Ok(self
             .write_capture(
                 snapshot,
-                policy.clear_generation,
-                &hash,
-                storage::CaptureData::Prepared(&item, hashes),
+                generation,
+                hash,
+                storage::CaptureData::Prepared(item, hashes),
             )?
             .expect("prepared capture is complete"))
     }
 
-    fn existing_thumbnail(&self, fingerprint: &blake3::Hash) -> Result<Option<String>> {
+    fn reuse_thumbnail(
+        &self,
+        snapshot: &RawClipboardSnapshot,
+        generation: i64,
+        fingerprint: &blake3::Hash,
+    ) -> Result<Option<CaptureOutcome>> {
         let hash = { storage::thumbnail_hash(&*self.db()?, fingerprint)? };
         let Some(hash) = hash else { return Ok(None) };
-        Ok(self.blobs.path(&hash)?.try_exists()?.then_some(hash))
+        if !self.blobs.path(&hash)?.try_exists()? {
+            return Ok(None);
+        }
+        self.write_capture(
+            snapshot,
+            generation,
+            fingerprint,
+            storage::CaptureData::ExistingThumbnail(hash),
+        )
     }
 
     fn capture_policy(&self, snapshot: &RawClipboardSnapshot) -> Result<storage::CapturePolicy> {
@@ -157,7 +171,7 @@ impl PasteEngine {
         clear_generation: i64,
         hash: &blake3::Hash,
         item: storage::CaptureData<'_>,
-    ) -> Result<Option<(IngestResult, Option<link::CaptureEpoch>)>> {
+    ) -> Result<Option<CaptureOutcome>> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let now = now()?;
@@ -186,6 +200,17 @@ impl PasteEngine {
     }
     pub fn list_source_apps(&self) -> Result<Vec<SourceAppSummary>> {
         query::apps(&*self.db()?)
+    }
+    /// A pin may keep an item alive after it has left history.
+    pub fn live_item_ids(&self, ids: &[String]) -> Result<Vec<String>> {
+        let json = serde_json::to_string(ids)?;
+        let db = self.db()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT id FROM items WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))",
+        )?;
+        Ok(stmt
+            .query_map([json], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn get_storage_stats(&self) -> Result<StorageStats> {
         let item_count = {

@@ -203,6 +203,10 @@ pub(crate) struct Prepared<'a> {
     pub thumb: Option<Vec<u8>>,
 }
 impl<'a> Prepared<'a> {
+    pub(crate) fn has_blobs(&self) -> bool {
+        self.payload.is_some() || self.rich.is_some() || self.thumb.is_some()
+    }
+
     fn new(meta: CardMetadata, display: &str, byte_size: usize) -> Self {
         Self {
             kind: meta.kind(),

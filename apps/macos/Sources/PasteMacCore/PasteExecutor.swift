@@ -50,6 +50,36 @@ final class PasteboardPayload {
     }
 }
 
+struct StackFocus: Equatable {
+    let element: CFTypeRef
+
+    // Called from the delivery task, never in the event tap. Retain only an
+    // opaque element identity for this request, without reading its contents.
+    @MainActor static func read(_ pid: pid_t) -> Self? {
+        guard pid == SourceApplication.frontmostPID() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.025) == .success else { return nil }
+        return resolve { attribute, value in
+            AXUIElementCopyAttributeValue(app, attribute as CFString, &value)
+        }
+    }
+
+    static func resolve(read: (String, inout CFTypeRef?) -> AXError) -> Self? {
+        var element: CFTypeRef?
+        let status = read(kAXFocusedUIElementAttribute, &element)
+        if status == .attributeUnsupported || status == .noValue {
+            // Some applications expose only their active window.
+            guard read(kAXFocusedWindowAttribute, &element) == .success else { return nil }
+        } else if status != .success { return nil }
+        guard let element, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+        return Self(element: element)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
+}
+
 @MainActor
 public final class PasteExecutor {
     enum Failure: Error { case writeFailed, eventUnavailable, clipboardChanged }
@@ -58,22 +88,32 @@ public final class PasteExecutor {
     private let monitor: ClipboardMonitor
     private let readDetail: (String) async throws -> ItemDetail
     private let frontmostPID: @MainActor () -> pid_t?
+    private let readStackFocus: @MainActor (pid_t) -> StackFocus?
+    private struct StackTarget {
+        let pid: pid_t
+        let focus: StackFocus?
+    }
     private var isPasting = false
     private let isTrusted: () -> Bool
     private let sendPaste: @MainActor () throws -> Void
+    private let sendToTarget: @MainActor (pid_t) throws -> Void
 
     init(engine: PasteEngine, board: NSPasteboard, monitor: ClipboardMonitor,
          isTrusted: @escaping () -> Bool = AXIsProcessTrusted,
          frontmostPID: @escaping @MainActor () -> pid_t? = SourceApplication.frontmostPID,
          readDetail: ((String) async throws -> ItemDetail)? = nil,
-         sendPaste: @escaping @MainActor () throws -> Void = PasteExecutor.sendCommandV) {
+         sendPaste: @escaping @MainActor () throws -> Void = PasteExecutor.sendCommandV,
+         readStackFocus: @escaping @MainActor (pid_t) -> StackFocus? = StackFocus.read,
+         sendToTarget: @escaping @MainActor (pid_t) throws -> Void = { try PasteCommand.send(kVK_ANSI_V, to: $0) }) {
         self.engine = engine
         self.board = board
         self.monitor = monitor
         self.frontmostPID = frontmostPID
+        self.readStackFocus = readStackFocus
         self.readDetail = readDetail ?? engine.readDetail
         self.isTrusted = isTrusted
         self.sendPaste = sendPaste
+        self.sendToTarget = sendToTarget
     }
 
     public func paste(id: String, asPlainText: Bool = false, dismiss: () -> Void) async throws -> PasteOutcome {
@@ -91,16 +131,7 @@ public final class PasteExecutor {
         isPasting = true
         defer { isPasting = false }
         let settings = try await engine.readSettings()
-        let effectivePlain = asPlainText || settings.alwaysPastePlainText
-        var details = [ItemDetail]()
-        for id in ids {
-            try Task.checkCancellation()
-            guard isCurrent() else { throw CancellationError() }
-            details.append(try await readDetail(id))
-        }
-        let items = try await Self.representations(of: details, plain: effectivePlain).items
-        try Task.checkCancellation()
-        guard isCurrent() else { throw CancellationError() }
+        let items = try await prepare(ids, plain: asPlainText || settings.alwaysPastePlainText, isCurrent: isCurrent)
         guard !items.isEmpty else { return .missingFiles }
         let version = try write(items)
         dismiss()
@@ -113,6 +144,84 @@ public final class PasteExecutor {
         )
     }
 
+    private func prepare(_ ids: [String], plain: Bool, isCurrent: () -> Bool) async throws -> [NSPasteboardItem] {
+        var details = [ItemDetail]()
+        for id in ids {
+            try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
+            details.append(try await readDetail(id))
+        }
+        let items = try await Self.representations(of: details, plain: plain).items
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        return items
+    }
+
+    /// The Stack panel never takes focus. Validate before writing, then post and
+    /// commit synchronously. A nil target is an explicit manual copy.
+    func pasteStack(id: String, target: pid_t?, version: Int, isCurrent: () -> Bool,
+                    onSent: () -> Void) async throws -> PasteOutcome {
+        try await pasteStack(ids: [id], plain: false, target: target, version: version, isCurrent: isCurrent, onSent: onSent)
+    }
+
+    func pasteStack(ids: [String], plain: Bool, target: pid_t?, version: Int, isCurrent: () -> Bool,
+                    onSent: () -> Void) async throws -> PasteOutcome {
+        guard !ids.isEmpty, !isPasting else { throw CancellationError() }
+        isPasting = true
+        defer { isPasting = false }
+        guard isCurrent() else { throw CancellationError() }
+        let destination = target.map { StackTarget(pid: $0, focus: readStackFocus($0)) }
+        monitor.sampleStack()
+        let defaultPlain = monitor.settings.alwaysPastePlainText
+        let items = try await prepare(ids, plain: plain || defaultPlain, isCurrent: isCurrent)
+        guard !items.isEmpty else { return .missingFiles }
+        let settings = try await validatedStackSettings(for: ids, plain: defaultPlain)
+        try validateTarget(destination, settings: settings)
+        guard isCurrent() else { throw CancellationError() }
+        let outcome = try sendStack(items, target: destination, version: version, settings: settings, isCurrent: isCurrent)
+        if outcome == .pasted {
+            onSent()
+            if settings.soundEnabled { SoundFeedback.paste.play() }
+            await recordPaste(ids)
+        }
+        return outcome
+    }
+
+    private func validatedStackSettings(for ids: [String], plain: Bool) async throws -> Settings {
+        // Loading a promised file or decoding an image can outlive the original card.
+        let live = try await engine.readLiveIDs(ids)
+        let state = try await engine.readMonitorState()
+        try Task.checkCancellation()
+        guard ids.allSatisfy(live.contains), !state.paused, state.clearGeneration == monitor.clearGeneration,
+              state.settings.alwaysPastePlainText == plain else { throw CancellationError() }
+        return state.settings
+    }
+
+    private func sendStack(_ items: [NSPasteboardItem], target: StackTarget?, version: Int,
+                           settings: Settings, isCurrent: () -> Bool) throws -> PasteOutcome {
+        guard board.changeCount == version, monitor.canReplaceCurrentCopy else { throw Failure.clipboardChanged }
+        guard let target else {
+            _ = try write(items)
+            if settings.soundEnabled { SoundFeedback.copy.play() }
+            return .copied
+        }
+        let written = try write(items)
+        guard stillFocused(target), isCurrent() else { return .copiedTargetChanged }
+        guard board.changeCount == written else { throw Failure.clipboardChanged }
+        do { try sendToTarget(target.pid) }
+        catch { return .copied }
+        return .pasted
+    }
+
+    private func validateTarget(_ target: StackTarget?, settings: Settings) throws {
+        guard let target else { return }
+        guard settings.pasteMode == .pasteToActiveApp, stillFocused(target) else { throw CancellationError() }
+    }
+
+    private func stillFocused(_ target: StackTarget) -> Bool {
+        isTrusted() && readStackFocus(target.pid) == target.focus && frontmostPID() == target.pid
+    }
+
     private func pasteIfTargetUnchanged(
         ids: [String], version: Int, target: pid_t?, isCurrent: () -> Bool, soundEnabled: Bool
     ) async throws -> PasteOutcome {
@@ -122,9 +231,13 @@ public final class PasteExecutor {
         guard isCurrent(), let target, frontmostPID() == target else { return .copiedTargetChanged }
         try sendPaste()
         if soundEnabled { SoundFeedback.paste.play() }
+        await recordPaste(ids)
+        return .pasted
+    }
+
+    private func recordPaste(_ ids: [String]) async {
         do { try await engine.recordItemsPastedOffMain(ids: ids) }
         catch { Logger.paste.error("Could not update pasted item recency: \(error.localizedDescription)") }
-        return .pasted
     }
 
     func copyText(_ text: String) throws {
@@ -230,12 +343,6 @@ public final class PasteExecutor {
     }
 
     static func commandVEvents() throws -> [CGEvent] {
-        guard let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-        else { throw Failure.eventUnavailable }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        return [down, up]
+        try PasteCommand.events(kVK_ANSI_V)
     }
 }

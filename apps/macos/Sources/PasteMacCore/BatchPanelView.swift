@@ -27,7 +27,8 @@ extension PanelViewModel {
         let textual = cards.allSatisfy { $0.kind != .image && $0.kind != .files }
         var clipboard = [
             action(textual ? "合并粘贴" : "批量粘贴") { $0.pasteSelection() },
-            action("复制") { $0.pasteSelection(copyOnly: true) }
+            action("复制") { $0.pasteSelection(copyOnly: true) },
+            action("加入 Paste Stack") { $0.addToStack() }
         ]
         if textual {
             clipboard.append(action("合并预览…") { $0.dispatch(.openModal(.batch(.preview(ids: ids)))) })
@@ -38,21 +39,22 @@ extension PanelViewModel {
         }
         organize.append(action("新建分组并固定…") { $0.openBatchPinboardDraft() })
 
-        var remove = [BatchAction]()
-        switch currentQueryFilter.scope {
-        case .history:
-            remove.append(action("从历史移除", destructive: true) { $0.removeSelectedCards() })
-        case .pinboard:
-            remove.append(action("从分组移出", destructive: true) { $0.removeSelectedCards() })
-        case .all: break
-        }
-        if currentQueryFilter.scope != .history {
-            remove.append(action("彻底删除…", destructive: true) { $0.removeSelectedCards(permanently: true) })
+        let remove = removalOptions.map { option in
+            action(option.title, destructive: true) { $0.removeSelectedCards(permanently: option.permanent) }
         }
         return [clipboard, organize, remove, [
             action("全选") { $0.selectAllCards() },
             action("取消多选") { $0.collapseSelection() }
         ]]
+    }
+
+    var removalOptions: [(title: String, permanent: Bool)] {
+        let permanent = ("彻底删除…", true)
+        switch currentQueryFilter.scope {
+        case .history: return [("从历史移除", false)]
+        case .pinboard: return [("从分组移出", false), permanent]
+        case .all: return [permanent]
+        }
     }
 }
 

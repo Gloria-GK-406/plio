@@ -48,17 +48,51 @@ extension NSEvent.ModifierFlags {
     var shortcutFlags: Self { intersection([.command, .control, .option, .shift]) }
 }
 
+enum GlobalShortcut: CaseIterable {
+    case history, stack
+
+    var defaultValue: String { self == .history ? "⇧⌘V" : "⇧⌘C" }
+    var other: Self { self == .history ? .stack : .history }
+    var title: String { self == .history ? "打开 Paste" : "Paste Stack" }
+
+    func value(in settings: Settings) -> String {
+        (self == .history ? settings.shortcut : settings.stackShortcut) ?? defaultValue
+    }
+
+    // User-defined global shortcuts take priority over the in-session shortcut.
+    static func allowsStackPasteAll(in settings: Settings) -> Bool {
+        let chord = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | optionKey | cmdKey))
+        return ![settings.shortcut, settings.stackShortcut].compactMap { $0 }.contains {
+            (try? HotkeyShortcut.parse($0)) == chord
+        }
+    }
+
+    func validate(_ value: String?, against settings: Settings) throws {
+        let candidate = try HotkeyShortcut.parse(value ?? defaultValue)
+        guard !candidate.isSystemClipboardKey else { throw HotkeyShortcut.Failure.reserved }
+        guard candidate != (try? HotkeyShortcut.parse(other.value(in: settings))) else {
+            throw HotkeyShortcut.Failure.conflict
+        }
+    }
+}
+
 public struct HotkeyShortcut: Equatable {
     public let keyCode: UInt32
     public let modifiers: UInt32
     public enum Failure: LocalizedError {
-        case invalidShortcut, registration(OSStatus)
+        case invalidShortcut, registration(OSStatus), conflict, reserved
         public var errorDescription: String? {
             switch self {
             case .invalidShortcut: "快捷键须包含 ⌘、⌃ 或 ⌥，并搭配一个受支持的按键。"
             case .registration: "系统无法注册此快捷键，请尝试其他组合。"
+            case .reserved: "请保留 ⌘C 和 ⌘V 用于复制和粘贴。"
+            case .conflict: "此快捷键已经用于另一个操作，请更换组合。"
             }
         }
+    }
+
+    var isSystemClipboardKey: Bool {
+        modifiers == UInt32(cmdKey) && (keyCode == kVK_ANSI_C || keyCode == kVK_ANSI_V)
     }
 
     private static let modifierNames: [String: Int] = [
@@ -135,7 +169,20 @@ public final class GlobalHotkeyManager {
     public init(action: @escaping () -> Void) { self.action = action }
 
     public func register(_ configuration: String?) throws {
-        let next = try HotkeyShortcut.parse(configuration ?? "⇧⌘V")
+        try register(HotkeyShortcut.parse(configuration ?? "⇧⌘V"))
+    }
+
+    // Saved preferences may refer to an unavailable or previously reserved key.
+    func restorePoint() -> () throws -> Void {
+        let previous = shortcut
+        return { [self] in
+            if let previous { try register(previous) }
+            else { stop() }
+        }
+    }
+
+    private func register(_ next: HotkeyShortcut) throws {
+        guard !next.isSystemClipboardKey else { throw HotkeyShortcut.Failure.reserved }
         guard next != shortcut else { return }
         if handler == nil { try installHandler() }
         Self.nextID &+= 1

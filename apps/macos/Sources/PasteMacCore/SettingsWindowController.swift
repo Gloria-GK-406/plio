@@ -16,6 +16,7 @@ final class SettingsViewModel {
     private var storageRevision: UInt64 = 0
     var onSave: (PasteCoreBridge.Settings) -> Void = { _ in }
     private let register: (String?) throws -> Void
+    private let registerStack: (String?) throws -> Void
     private let login: (Bool) throws -> Void
     private(set) var settings: PasteCoreBridge.Settings
     private(set) var pendingImageTextSearch: Bool?
@@ -27,7 +28,9 @@ final class SettingsViewModel {
     }
     private(set) var storageStats: StorageStats?
     private let persist: (SettingsPatch) throws -> PasteCoreBridge.Settings
-    private var effectiveShortcut: String?
+    private var effective: [GlobalShortcut: String]
+    var shortcutRestorePoint: ((GlobalShortcut) -> () throws -> Void)?
+    var shortcutWarning: String?
     var shortcutDraft: String
     var trusted = AXIsProcessTrusted()
     private var resolvedApps: [String: IgnoredAppDisplay] = [:]
@@ -35,26 +38,31 @@ final class SettingsViewModel {
     init(
         engine: PasteEngine, settings saved: PasteCoreBridge.Settings, register: @escaping (String?) throws -> Void,
         login: @escaping (Bool) throws -> Void,
+        registerStack: @escaping (String?) throws -> Void = { _ in },
         persist: ((SettingsPatch) throws -> PasteCoreBridge.Settings)? = nil
     ) {
         self.engine = engine
         self.register = register
+        self.registerStack = registerStack
         self.login = login
         self.persist = persist ?? engine.updateSettings
         settings = saved
-        effectiveShortcut = saved.shortcut
+        effective = Self.shortcuts(saved)
         shortcutDraft = saved.shortcut ?? "⇧⌘V"
     }
 
-    var shortcutTokens: [String] {
-        HotkeyShortcut.displayTokens(for: settings.shortcut)
+    private static func shortcuts(_ settings: PasteCoreBridge.Settings) -> [GlobalShortcut: String] {
+        [GlobalShortcut.history: settings.shortcut, .stack: settings.stackShortcut].compactMapValues { $0 }
     }
 
-    var isDefaultShortcut: Bool {
-        guard let configured = settings.shortcut else { return true }
-        let current = try? HotkeyShortcut.parse(configured)
-        let platformDefault = try? HotkeyShortcut.parse("⇧⌘V")
-        return current != nil && current == platformDefault
+    func tokens(for action: GlobalShortcut) -> [String] {
+        HotkeyShortcut.displayTokens(for: action.value(in: settings))
+    }
+
+    var isDefaultShortcut: Bool { isDefault(.history) }
+
+    func isDefault(_ action: GlobalShortcut) -> Bool {
+        (try? HotkeyShortcut.parse(action.value(in: settings))) == (try? HotkeyShortcut.parse(action.defaultValue))
     }
 
     func save(_ patch: SettingsPatch) throws {
@@ -82,15 +90,19 @@ final class SettingsViewModel {
         onSave(settings)
     }
 
-    func setShortcut(_ value: String?) throws {
-        let previous = effectiveShortcut
+    func setShortcut(_ value: String?, for action: GlobalShortcut = .history) throws {
+        let previous = effective[action]
+        let install = action == .history ? register : registerStack
         defer { resetShortcutDraft() }
-        _ = try HotkeyShortcut.parse(value ?? "⇧⌘V")
-        try register(value)
-        effectiveShortcut = value
-        try save(.init(shortcut: value.map { .custom(value: $0) } ?? .platformDefault)) {
-            try register(previous)
-            effectiveShortcut = previous
+        try action.validate(value, against: settings)
+        let restore = shortcutRestorePoint?(action) ?? { try install(previous) }
+        try install(value)
+        effective[action] = value
+        let change = value.map { ShortcutChange.custom(value: $0) } ?? .platformDefault
+        let patch = action == .history ? SettingsPatch(shortcut: change) : SettingsPatch(stackShortcut: change)
+        try save(patch) {
+            try restore()
+            effective[action] = previous
         }
     }
 
@@ -108,7 +120,7 @@ final class SettingsViewModel {
         }
     }
 
-    func resetShortcutDraft() { shortcutDraft = effectiveShortcut ?? "⇧⌘V" }
+    func resetShortcutDraft() { shortcutDraft = effective[.history] ?? GlobalShortcut.history.defaultValue }
 
     var clearHistorySubtitle: String {
         Self.clearHistorySubtitle(for: storageStats)
@@ -133,10 +145,9 @@ final class SettingsViewModel {
     }
 
     static func clearHistoryAlertMessage(for stats: StorageStats?) -> String {
-        guard let stats, stats.itemCount > 0 else {
-            return "清空剪贴板历史后无法撤销。已固定到分组的内容不会被删除。"
-        }
-        return "将清空 \(stats.itemCount) 条历史记录，且无法撤销。已固定到分组的内容不会被删除。"
+        let detail = "本次 Paste Stack 将同时结束。已固定到分组的内容不会被删除。"
+        guard let stats, stats.itemCount > 0 else { return "清空剪贴板历史后无法撤销。" + detail }
+        return "将清空 \(stats.itemCount) 条历史记录，且无法撤销。" + detail
     }
 
     func refresh(draftOnShow: String) async throws {
@@ -151,7 +162,7 @@ final class SettingsViewModel {
         guard !Task.isCancelled else { return }
         if request == revision {
             settings = latest
-            effectiveShortcut = latest.shortcut
+            effective = Self.shortcuts(latest)
             if shortcutDraft == draftOnShow { shortcutDraft = latest.shortcut ?? "⇧⌘V" }
         }
         if let stats, storageRequest == storageRevision {
@@ -389,6 +400,7 @@ extension UInt8 {
 struct ShortcutRecorder: NSViewRepresentable {
     let isRecording: Bool
     let shortcutLabel: String
+    let title: String
     let onRecordingChanged: (Bool) -> Void
     let onFocusChanged: (Bool) -> Void
     let reject: () -> Void
@@ -397,6 +409,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     init(
         isRecording: Bool = false,
         shortcutLabel: String,
+        title: String = "录制全局呼出快捷键",
         onRecordingChanged: @escaping (Bool) -> Void = { _ in },
         onFocusChanged: @escaping (Bool) -> Void = { _ in },
         reject: @escaping () -> Void,
@@ -404,6 +417,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     ) {
         self.isRecording = isRecording
         self.shortcutLabel = shortcutLabel
+        self.title = title
         self.onRecordingChanged = onRecordingChanged
         self.onFocusChanged = onFocusChanged
         self.reject = reject
@@ -416,7 +430,7 @@ struct ShortcutRecorder: NSViewRepresentable {
         button.isTransparent = true
         button.focusRingType = .none
         button.cell?.focusRingType = .none
-        button.setAccessibilityLabel("录制全局呼出快捷键")
+        button.setAccessibilityLabel(title)
         return button
     }
 

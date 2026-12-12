@@ -121,6 +121,8 @@ public final class PanelViewModel: EngineEventReceiver {
     public private(set) var isPlainTextModifierPressed = false
 
     public var onDismissPanel: () -> Void = {}
+    var onVisibilityChanged: (Bool) -> Void = { _ in }
+    var onAddToStack: ([CardSummary]) -> Bool = { _ in false }
     var onDragOutside: () -> Void = {}
     public var onShowHUD: (HUDNotice) -> Void = { _ in }
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
@@ -252,6 +254,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public func openPanel(targetPID: pid_t? = nil) {
+        onVisibilityChanged(true)
         self.targetPID = targetPID
         panelSession &+= 1
         interactionGeneration &+= 1
@@ -289,6 +292,7 @@ public final class PanelViewModel: EngineEventReceiver {
         isCommandPressed = false
         isPlainTextModifierPressed = false
         focusState = .hidden
+        onVisibilityChanged(false)
     }
 
     func updateModifiers(command: Bool, plainText: Bool) {
@@ -621,6 +625,19 @@ public final class PanelViewModel: EngineEventReceiver {
             guard let self, isContextActionStillValid(cardID: id, session: generation, filterVersion: filter) else { return }
             _ = await executePaste(id: id, plainText: plainText)
         }
+    }
+
+    func addToStack(cardID: String? = nil) {
+        guard !pasting, !clearingHistory, focusState.acceptsDeckSwitch, isCurrentPageReady else { return }
+        let selection: [CardSummary]?
+        if let cardID {
+            selection = cards.first(where: { $0.id == cardID }).map { [$0] }
+        } else {
+            selection = selectedCards(matching: selectedCardIDs)
+        }
+        guard let selection, onAddToStack(selection) else { return }
+        focusState = .hidden
+        onDismissPanel()
     }
 
     func pasteSelection(plainText: Bool = false, copyOnly: Bool = false) {

@@ -24,6 +24,70 @@ struct MultiSelectionTests {
         return model
     }
 
+    @Test func pasteStackAddsMenuSnapshotOnlyIfStillCurrentAndDismissesAfterHandoff() async throws {
+        let model = try await panel()
+        defer { model.closePanel() }
+        var received = [String]()
+        model.onAddToStack = { cards in received.append(contentsOf: cards.map(\.id)); return true }
+        model.onDismissPanel = { received.append("dismiss") }
+        model.selectCard("four")
+        model.selectCard("one", toggling: true)
+        let stale = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Paste Stack" })
+        model.selectCard("three", toggling: true)
+        stale.perform()
+        #expect(received.isEmpty)
+        let action = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Paste Stack" })
+        action.perform()
+        #expect(received == ["four", "one", "three", "dismiss"])
+        #expect(!model.focusState.isVisible)
+    }
+
+    @Test func stackUsesContextCardAndAllowsRejectedHandoffToKeepPanelOpen() async throws {
+        let model = try await panel()
+        defer { model.closePanel() }
+        model.selectCard("one")
+        var ids = [String]()
+        model.onAddToStack = { cards in ids = cards.map(\.id); return false }
+        model.addToStack(cardID: "three")
+        #expect(ids == ["three"])
+        #expect(model.focusState.isVisible)
+        model.dispatch(.openModal(.renameCard(cardID: "one", currentTitle: nil)))
+        model.addToStack()
+        #expect(ids == ["three"])
+    }
+
+    @Test func singleAndBatchNativeMenusBothSendTheShownOrderToStack() async throws {
+        _ = NSApplication.shared
+        let model = try await panel()
+        let deck = PastePanelController(viewModel: model)
+        deck.show()
+        defer { deck.hide(animated: false) }
+        let root = try #require(deck.searchField.window?.contentView)
+        func findSource(_ view: NSView) -> CardDragSource.SourceView? {
+            if let source = view as? CardDragSource.SourceView, source.card?.card.id == "two" { return source }
+            return view.subviews.lazy.compactMap(findSource).first
+        }
+        try await waitUntil { root.layoutSubtreeIfNeeded(); return findSource(root) != nil && model.isCurrentPageReady }
+        var batches = [[String]]()
+        model.onAddToStack = { cards in batches.append(cards.map(\.id)); return false }
+        func invokeMenu() throws {
+            let view = try #require(findSource(root))
+            let event = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ))
+            let menu = try #require(view.menu(for: event))
+            let action = menu.indexOfItem(withTitle: "加入 Paste Stack")
+            try #require(action >= 0)
+            menu.performActionForItem(at: action)
+        }
+        try invokeMenu()
+        model.selectCard("three")
+        model.selectCard("two", toggling: true)
+        try invokeMenu()
+        #expect(batches == [["two"], ["three", "two"]])
+    }
+
     @Test func orderedTogglesAnchorRangeShrinksAndEscapeCollapses() async throws {
         let model = try await panel()
         defer { model.closePanel() }

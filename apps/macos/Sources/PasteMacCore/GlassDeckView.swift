@@ -17,6 +17,7 @@ struct GlassDeckView: View {
     @State private var searchBarLeft: CGFloat = 0
     @State private var isMagnifierHovered = false
     @State private var isMoreHovered = false
+    @State private var confirmClear = false
     @State private var modalOverlaySize = CGSize(width: 290, height: 150)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -57,6 +58,12 @@ struct GlassDeckView: View {
             modalOverlay(anchors)
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: viewModel.focusState.searchState != nil)
+        .alert("清空全部剪贴板历史？", isPresented: $confirmClear) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部历史", role: .destructive) { viewModel.onClearHistory() }
+        } message: {
+            Text(SettingsViewModel.clearHistoryAlertMessage(for: nil))
+        }
     }
 
     private var deckSwitchAnimation: Animation? {
@@ -237,7 +244,7 @@ struct GlassDeckView: View {
             }
             Button("设置…") { viewModel.onOpenSettings() }
             Divider()
-            Button("清空历史记录", role: .destructive) { viewModel.onClearHistory() }
+            Button("清空历史记录", role: .destructive) { confirmClear = true }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
