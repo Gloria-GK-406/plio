@@ -4,12 +4,22 @@ use crate::{
     query, *,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, named_params,
+    params,
 };
 use std::{collections::HashSet, path::Path};
 
+const DATABASE: &str = "paste.sqlite3";
+
+pub(crate) fn open_reader(dir: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        dir.join(DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
-    let mut db = Connection::open(dir.join("paste.sqlite3"))?;
+    let mut db = Connection::open(dir.join(DATABASE))?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )?;
@@ -21,23 +31,48 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    migrate_schema(&tx, version)?;
+    if version != 6 {
+        migrate_schema(&tx, version)?;
+        tx.execute_batch("PRAGMA user_version=6;")?;
+    }
     Ok(tx.commit()?)
 }
 
 fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
     match version {
-        0 => Ok(tx.execute_batch(include_str!("schema.sql"))?),
-        1 => {
-            migrate_v1(tx)?;
-            migrate_v2(tx)
-        }
-        2 => migrate_v2(tx),
-        3 => Ok(()),
+        0..=4 => migrate_image_text(tx, version),
+        // v5 stored individual scalars without the original text. Let the normal
+        // background queue rebuild its derived index using the new token format.
+        5 => image_text::reset_index(tx),
         _ => Err(PasteError::Storage(format!(
             "unsupported schema version {version}"
         ))),
     }
+}
+
+fn migrate_image_text(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < 4 {
+        migrate_to_v3(tx, version)?;
+        tx.execute_batch(include_str!("schema_v4.sql"))?;
+    }
+    tx.execute_batch(include_str!("schema_v5.sql"))?;
+    if version == 4 {
+        image_text::migrate_v4(tx)?;
+    }
+    Ok(())
+}
+
+fn migrate_to_v3(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    match version {
+        0 => tx.execute_batch(include_str!("schema.sql"))?,
+        1 => {
+            migrate_v1(tx)?;
+            migrate_v2(tx)?;
+        }
+        2 => migrate_v2(tx)?,
+        _ => (),
+    }
+    Ok(())
 }
 
 fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
@@ -100,6 +135,35 @@ pub(crate) fn settings(db: &Connection) -> Result<Settings> {
     let json: String = db.query_row("SELECT settings FROM config WHERE id=1", [], |r| r.get(0))?;
     Ok(serde_json::from_str(&json)?)
 }
+
+pub(crate) fn monitor_state(db: &Connection, now: i64) -> Result<MonitorState> {
+    let (json, paused, image_text_revision): (String, bool, i64) = db.query_row(
+        "SELECT settings, coalesce(paused_until>?,0), image_text_revision FROM config WHERE id=1",
+        [now],
+        |row| row.try_into(),
+    )?;
+    Ok(MonitorState {
+        settings: serde_json::from_str(&json)?,
+        paused,
+        image_text_revision,
+    })
+}
+
+pub(crate) fn save_settings(tx: &Transaction<'_>, patch: SettingsPatch) -> Result<Settings> {
+    let previous = settings(tx)?;
+    let was_enabled = previous.image_text_search;
+    let settings = patch.apply(previous);
+    if was_enabled && !settings.image_text_search {
+        image_text::reset_index(tx)?;
+    }
+    tx.execute(
+        // Merge user preferences without replacing the internal generation counters.
+        "UPDATE config SET settings=json_patch(settings, ?) WHERE id=1",
+        [serde_json::to_string(&settings)?],
+    )?;
+    Ok(settings)
+}
+
 pub(crate) fn paused(db: &Connection, now: i64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT coalesce(paused_until>?,0) FROM config WHERE id=1",
@@ -146,23 +210,19 @@ pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
 struct Previous {
     id: String,
     deleted: bool,
-    title: Option<String>,
-    preview: String,
     image: bool,
     thumb: Option<String>,
 }
 
 fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
-    let sql = "SELECT id, deleted_at IS NOT NULL, json_extract(meta_json, '$.title'), preview_text, kind='image', thumb_blob_hash
+    let sql = "SELECT id, deleted_at IS NOT NULL, kind='image', thumb_blob_hash
                FROM items WHERE fingerprint = ?";
     Ok(db
         .query_row(sql, [hash.as_bytes()], |row| {
-            let (id, deleted, title, preview, image, thumb) = row.try_into()?;
+            let (id, deleted, image, thumb) = row.try_into()?;
             Ok(Previous {
                 id,
                 deleted,
-                title,
-                preview,
                 image,
                 thumb,
             })
@@ -192,32 +252,17 @@ fn searchable(mut body: String, title: Option<&str>) -> String {
 }
 
 impl Previous {
-    fn ready(&self, blobs: &Blobs) -> Result<bool> {
-        if !self.image {
-            return Ok(true);
-        }
-        match &self.thumb {
-            Some(hash) => Ok(blobs.path(hash)?.try_exists()?),
-            None => Ok(false),
-        }
-    }
-
     fn bump(
         &self,
         tx: &Transaction<'_>,
         blobs: &Blobs,
         s: &RawClipboardSnapshot,
-        prepared: Option<Prepared<'_>>,
         now: i64,
     ) -> Result<IngestResult> {
-        // Only images probe before preparation. Their indexed body is the dimension label.
-        let body = prepared.map_or_else(|| capture::indexed_body(&self.preview), |p| p.search);
-        let search = searchable(body, self.title.as_deref());
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
-            "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
-            search_text=?, deleted_at=NULL WHERE id=?",
-            params![stamp, s.source_app_id, s.source_app_name, search, self.id],
+            "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?, deleted_at=NULL WHERE id=?",
+            params![stamp, s.source_app_id, s.source_app_name, self.id],
         )?;
         Ok(self.result(query::by_id(tx, blobs, &self.id)?))
     }
@@ -231,22 +276,39 @@ impl Previous {
     }
 }
 
+pub(crate) enum CaptureData<'a> {
+    ExistingImage(String),
+    Prepared(Prepared<'a>),
+}
+
+pub(crate) fn thumbnail_hash(db: &Connection, hash: &blake3::Hash) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT thumb_blob_hash FROM items WHERE fingerprint=?",
+            [hash.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 pub(crate) fn save(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     device: &str,
     s: &RawClipboardSnapshot,
     hash: &blake3::Hash,
-    prepared: Option<Prepared<'_>>,
+    data: CaptureData<'_>,
     now: i64,
 ) -> Result<Option<IngestResult>> {
     let old = previous(tx, hash)?;
     if let Some(old) = &old
-        && old.ready(blobs)?
+        && (!old.image
+            || matches!(&data, CaptureData::ExistingImage(hash) if old.thumb.as_ref() == Some(hash)))
     {
-        return old.bump(tx, blobs, s, prepared, now).map(Some);
+        return old.bump(tx, blobs, s, now).map(Some);
     }
-    let Some(item) = prepared else {
+    let CaptureData::Prepared(item) = data else {
         return Ok(None);
     };
     let id = old
@@ -280,7 +342,7 @@ impl Prepared<'_> {
         :rich, :thumb, :app, :name, :bytes, :stamp, :stamp, :device
     ) ON CONFLICT(fingerprint) DO UPDATE SET
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
-        source_app_name = excluded.source_app_name, search_text = excluded.search_text,
+        source_app_name = excluded.source_app_name,
         thumb_blob_hash = excluded.thumb_blob_hash, deleted_at = NULL";
         tx.execute(
             sql,
@@ -371,7 +433,7 @@ pub(crate) fn item_count(db: &Connection) -> Result<u64> {
 
 pub(crate) fn database_bytes(dir: &Path) -> Result<u64> {
     let mut total = 0u64;
-    for name in ["paste.sqlite3", "paste.sqlite3-wal", "paste.sqlite3-shm"] {
+    for name in [DATABASE, "paste.sqlite3-wal", "paste.sqlite3-shm"] {
         match std::fs::metadata(dir.join(name)) {
             Ok(metadata) if metadata.is_file() => {
                 total = total.saturating_add(metadata.len());

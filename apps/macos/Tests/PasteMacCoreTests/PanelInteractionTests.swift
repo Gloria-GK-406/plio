@@ -1572,6 +1572,8 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
         ))
         let point = window.convertPoint(toScreen: NSPoint(x: x, y: y))
         event.location = CGPoint(x: point.x, y: primaryScreen.frame.maxY - point.y)
+        // Synthesized line events inherit held keys. Shift would turn vertical deltas into horizontal ones.
+        event.flags = []
         window.sendEvent(try #require(NSEvent(cgEvent: event)))
     }
 

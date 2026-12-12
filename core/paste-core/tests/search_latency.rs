@@ -3,6 +3,12 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn median_search_latency_in_ten_thousand_mixed_items() {
+    // Keep the timed queries separate from the other fixture's bulk database writes.
+    text_history();
+    indexed_screenshots();
+}
+
+fn text_history() {
     let dir = tempfile::tempdir().unwrap();
     let e = PasteEngine::open(dir.path(), "device", None).unwrap();
     let fragment = "季度交付记录 Project notes。";
@@ -35,13 +41,79 @@ fn median_search_latency_in_ten_thousand_mixed_items() {
         )
         .unwrap();
     eprintln!("10000 items including 20 × 5 MiB texts, database {db_bytes} bytes");
+    assert_latency(
+        &e,
+        &[
+            ("特标记", 10, false),
+            ("独", 10, false),
+            ("独特", 10, false),
+            ("剪贴板", 50, true),
+        ],
+    );
+    assert!(
+        db_bytes < 24 * 1024 * 1024,
+        "database grew to {db_bytes} bytes"
+    );
+}
+
+fn indexed_screenshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    engine
+        .update_settings(SettingsPatch {
+            image_text_search: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    // Skip image decoding and Vision. Exercise the actual queue, index writes and card queries.
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute_batch(
+        r#"
+        WITH RECURSIVE images(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM images WHERE n<10000)
+        INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,
+            source_app_name,byte_size,created_at,updated_at,origin_device_id)
+        SELECT n,'image',randomblob(32),'1440 × 900','1440 × 900',
+            '{"kind":"image","width":1440,"height":900,"format":"png"}',
+            'camera','Camera',100,n,unixepoch()*1000+n,'mac' FROM images;
+    "#,
+    )
+    .unwrap();
+    let body = "季度财务总结 2026 Q4 planning. 会议记录 审批申请进度 1234567890\n".repeat(32);
+    for n in 1..=10_000 {
+        let job = engine.next_image_text_job().unwrap().unwrap();
+        let tag = if n % 1000 == 0 { "稀缺词" } else { "" };
+        assert!(
+            engine
+                .finish_image_text(&job, Some(&format!("{body}{n}{tag}")))
+                .unwrap()
+        );
+    }
+    assert!(engine.next_image_text_job().unwrap().is_none());
+    eprintln!(
+        "10000 screenshots with {} bytes of recognized text each",
+        body.len()
+    );
+    assert_latency(
+        &engine,
+        &[
+            ("稀", 10, false),
+            ("稀缺", 10, false),
+            ("稀缺词", 10, false),
+            ("审批", 50, true),
+            ("planning", 50, true),
+            ("planing", 0, false),
+            (
+                "季度财务总结 2026 Q4 planning. 会议记录 审批申请进度 1234567891",
+                0,
+                false,
+            ),
+        ],
+    );
+}
+
+fn assert_latency(e: &PasteEngine, cases: &[(&str, usize, bool)]) {
     let mut medians = Vec::new();
-    for (term, expected, has_next) in [
-        ("特标记", 10, false),
-        ("独", 10, false),
-        ("独特", 10, false),
-        ("剪贴板", 50, true),
-    ] {
+    for &(term, expected, has_next) in cases {
         let mut durations = Vec::new();
         for _ in 0..31 {
             let filter = QueryFilter {
@@ -62,8 +134,4 @@ fn median_search_latency_in_ten_thousand_mixed_items() {
     for (term, median) in medians {
         assert!(median < Duration::from_millis(10), "{term:?}: {median:?}");
     }
-    assert!(
-        db_bytes < 24 * 1024 * 1024,
-        "database grew to {db_bytes} bytes"
-    );
 }

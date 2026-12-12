@@ -15,6 +15,7 @@ public final class ClipboardMonitor {
     private let source: @MainActor () -> SourceApplication
     private let feedback: @MainActor () -> Void
     var onItemCaptured: (@MainActor (_ card: CardSummary, _ sourceAppID: String) -> Void)?
+    var onStateRead: (@MainActor (MonitorState) -> Void)?
     private var lastChange: Int
     private var wasPaused: Bool
     private(set) var settings: Settings
@@ -110,11 +111,11 @@ public final class ClipboardMonitor {
     func poll() async throws -> IngestResult? {
         policyGeneration &+= 1
         let generation = policyGeneration
-        let paused = try await engine.readCapturePaused()
-        let latest = try await engine.readSettings()
+        let state = try await engine.readMonitorState()
         guard !Task.isCancelled, generation == policyGeneration else { return nil }
-        updateSettings(latest)
-        observePause(paused)
+        updateSettings(state.settings)
+        observePause(state.paused)
+        onStateRead?(state)
         return try await captureCurrentChange()
     }
 

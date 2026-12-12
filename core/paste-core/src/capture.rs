@@ -177,12 +177,13 @@ pub(crate) fn normalize(s: &str) -> String {
     s.trim().replace('\0', " ").to_lowercase()
 }
 
+pub(crate) const INDEXED_BODY_BYTES: usize = 32 * 1024;
+
 pub(crate) fn indexed_body(text: &str) -> String {
-    const MAX_BYTES: usize = 32 * 1024;
     let text = text.trim_start();
-    let mut body = normalize(&text[..text.floor_char_boundary(MAX_BYTES)]);
+    let mut body = normalize(&text[..text.floor_char_boundary(INDEXED_BODY_BYTES)]);
     // Lowercasing can expand a character, e.g. İ becomes i plus a combining dot.
-    body.truncate(body.floor_char_boundary(MAX_BYTES));
+    body.truncate(body.floor_char_boundary(INDEXED_BODY_BYTES));
     body
 }
 

@@ -59,6 +59,7 @@ struct SettingsView: View {
                 .frame(width: 0.5)
                 .ignoresSafeArea()
             detailPane
+                .disabled(model.isSavingImageTextSearch)
         }
         .frame(width: 700, height: 520)
         .background(detailCanvasBackground)
@@ -545,6 +546,26 @@ struct SettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .accessibilityLabel("在屏幕共享期间显示")
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "搜索图片中的文字",
+                    subtitle: model.imageTextSearchSubtitle
+                ) {
+                    Toggle("搜索图片中的文字", isOn: Binding(
+                        get: { model.settings.imageTextSearch },
+                        set: { enabled in
+                            Task {
+                                do { try await model.setImageTextSearch(enabled) }
+                                catch { errorMessage = error.localizedDescription }
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .accessibilityLabel("搜索图片中的文字")
                 }
 
                 SettingsRowDivider()

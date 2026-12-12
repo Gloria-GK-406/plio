@@ -367,6 +367,9 @@ struct GlassDeckView: View {
                         .onAppear {
                             viewModel.loadMoreIfNeeded(nearCardID: card.id)
                         }
+                        .onDisappear {
+                            viewModel.cardDisappeared(id: card.id)
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
