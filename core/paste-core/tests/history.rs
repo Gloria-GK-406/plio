@@ -579,14 +579,14 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
     #[derive(Default)]
     struct Observer {
         engine: OnceLock<Weak<PasteEngine>>,
-        updates: Mutex<Vec<String>>,
+        updates: Mutex<Vec<(String, ItemUpdateCause)>>,
         history_sizes: Mutex<Vec<usize>>,
     }
     impl EngineEventListener for Observer {
-        fn on_item_updated(&self, c: CardSummary) {
+        fn on_item_updated(&self, c: CardSummary, cause: ItemUpdateCause) {
             let engine = self.engine.get().unwrap().upgrade().unwrap();
             assert_eq!(search(&engine, "")[0], c);
-            self.updates.lock().unwrap().push(c.id);
+            self.updates.lock().unwrap().push((c.id, cause));
         }
         fn on_history_changed(&self) {
             let engine = self.engine.get().unwrap().upgrade().unwrap();
@@ -620,7 +620,10 @@ fn callbacks_can_reenter_and_only_observe_committed_changes() {
     e.clear_history().unwrap();
     assert_eq!(
         observer.updates.lock().unwrap().as_slice(),
-        [card.id.as_str(), card.id.as_str()]
+        [
+            (card.id.clone(), ItemUpdateCause::Capture),
+            (card.id, ItemUpdateCause::LinkMetadata)
+        ]
     );
     assert_eq!(*observer.history_sizes.lock().unwrap(), [1, 0, 0, 0]);
 }
@@ -913,6 +916,47 @@ fn long_link_search_bounds_body_and_preserves_source_and_title() {
 }
 
 #[test]
+fn title_only_hits_use_the_indexed_url_and_respect_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "device", None).unwrap();
+    e.update_settings(SettingsPatch {
+        link_previews: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let add = |prefix: usize| {
+        let url = format!("https://example.org/{}orchard", "a".repeat(prefix));
+        let card = inserted(e.ingest(snapshot(&url, "browser")).unwrap());
+        e.update_link_metadata(&card.id, Some("Orchard 果园".into()), None)
+            .unwrap();
+        card.id
+    };
+    let title_only = add(33 * 1024);
+    let also_in_url = add(600);
+    let query = |text: &str, cursor| {
+        e.query_cards(QueryFilter {
+            query: Some(text.into()),
+            limit: 1,
+            cursor,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let first = query("ORCHARD", None);
+    assert_eq!(first.items[0].id, also_in_url);
+    assert!(first.title_only_hit_ids.is_empty());
+    let second = query("orchard", first.next_cursor);
+    assert_eq!(second.title_only_hit_ids, [title_only]);
+    assert_eq!(query("果园", None).title_only_hit_ids, [also_in_url]);
+    assert!(
+        e.query_cards(Default::default())
+            .unwrap()
+            .title_only_hit_ids
+            .is_empty()
+    );
+}
+
+#[test]
 fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
     let dir = tempfile::tempdir().unwrap();
     let e = PasteEngine::open(dir.path(), "device", None).unwrap();
@@ -964,7 +1008,7 @@ fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        7
     );
     assert!(e.get_settings().unwrap().sound_enabled);
     assert_eq!(
@@ -1080,7 +1124,7 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
     #[derive(Default)]
     struct Changes(AtomicUsize);
     impl EngineEventListener for Changes {
-        fn on_item_updated(&self, _: CardSummary) {}
+        fn on_item_updated(&self, _: CardSummary, _: ItemUpdateCause) {}
         fn on_history_changed(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
@@ -1299,35 +1343,92 @@ fn protected_removal_checks_the_last_reference_at_commit() {
 }
 
 #[test]
-fn unicode_title_expansion_is_indexed_and_rebuilt_from_v4() {
-    let dir = tempfile::tempdir().unwrap();
-    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
-    let card = inserted(e.ingest(snapshot("original", "Editor")).unwrap());
-    let group = e
-        .create_pinboard_with_item("资料", PinboardColor::Blue, Some(&card.id))
+fn pinboard_v4_and_v5_keep_order_hidden_items_and_unicode_titles() {
+    for version in [4, 5] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+        db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+        db.execute_batch(r#"
+            INSERT INTO items (id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,byte_size,created_at,updated_at,history_removed_at,custom_title,origin_device_id)
+            SELECT value,'text',randomblob(32),value,value,'{"kind":"text","characters":1,"lines":1,"rich_format":null}',
+            'app','App',1,1,1,CASE WHEN value='a' THEN 2 END,'İx','mac' FROM json_each('["a","b"]');
+            INSERT INTO pinboards VALUES('group','资料','blue',0,1,1);
+            INSERT INTO pinboard_items VALUES('group','a',0,1),('group','b',1,2);"#).unwrap();
+        // v4 indexed the display title, v5 its lowercase expansion.
+        db.create_scalar_function(
+            "paste_normalize",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let title = ctx.get::<String>(0)?;
+                Ok(if version == 4 {
+                    title
+                } else {
+                    title.to_lowercase()
+                })
+            },
+        )
         .unwrap();
-    for title in ["İstanbul", "İx"] {
-        e.rename_item(&card.id, Some(title.into())).unwrap();
-        assert_eq!(search(&e, title).len(), 1, "{title}");
+        db.execute_batch(include_str!("../src/search.sql")).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
+        let hits = search(&e, "İx");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "b");
+        assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
+        let group = e
+            .query_cards(QueryFilter {
+                scope: QueryScope::Pinboard { id: "group".into() },
+                query: Some("İx".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            group
+                .items
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        e.rename_item("b", None).unwrap();
+        assert!(search(&e, "İx").is_empty());
+        e.rename_item("b", Some("İstanbul".into())).unwrap();
+        assert_eq!(search(&e, "İstanbul").len(), 1);
     }
-    drop(e);
-    // v4 indexed the original title. The two-scalar title had no trigram.
+}
+
+#[test]
+fn unknown_fork_rolls_back_migration() {
+    let dir = tempfile::tempdir().unwrap();
     let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute_batch(include_str!("fixtures/schema_v3.sql"))
+        .unwrap();
     db.execute_batch(
-        "DELETE FROM items_fts;
-        INSERT INTO items_fts(rowid,search_text,custom_title)
-        SELECT seq,search_text,custom_title FROM items WHERE deleted_at IS NULL;
-        PRAGMA user_version=4;",
+        "ALTER TABLE items ADD COLUMN history_removed_at INTEGER; PRAGMA user_version=5;",
     )
     .unwrap();
-    drop(db);
-    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
-    assert_eq!(e.list_pinboards().unwrap(), [group]);
-    let hits = search(&e, "İx");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
-    e.rename_item(&card.id, None).unwrap();
-    assert!(search(&e, "İx").is_empty());
+    assert!(PasteEngine::open(dir.path(), "mac", None).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='items_fts'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
 }
 
 #[test]

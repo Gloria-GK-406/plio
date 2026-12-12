@@ -11,6 +11,8 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     let release = DispatchSemaphore(value: 0)
     let blockedReads = Mutex(0)
     let mainThreadReads = Mutex(0)
+    let mainThreadWrites = Mutex(0)
+    let failWrite = Mutex(false)
     let paused = Mutex(false)
     let saved = Mutex<Settings?>(nil)
     let captured = Mutex<[String]>([])
@@ -32,12 +34,69 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     }
 
     override func isCapturePaused() -> Bool { read(paused.withLock { $0 }) }
+    override func monitorState() -> MonitorState {
+        read(.init(settings: saved.withLock { $0! }, paused: paused.withLock { $0 }, imageTextRevision: 0))
+    }
     override func getSettings() -> Settings { read(saved.withLock { $0! }) }
+    override func updateSettings(patch: SettingsPatch) throws -> Settings {
+        if Thread.isMainThread { mainThreadWrites.withLock { $0 += 1 } }
+        if failWrite.withLock({ $0 }) { throw PasteError.Storage(message: "disk full") }
+        return database.withLock {
+            saved.withLock {
+                if let enabled = patch.imageTextSearch { $0?.imageTextSearch = enabled }
+                return $0!
+            }
+        }
+    }
     override func getStorageStats() -> StorageStats { read(StorageStats(itemCount: 0, totalBytes: 0)) }
     override func ingest(snapshot: RawClipboardSnapshot) -> IngestResult {
         if let text = snapshot.text { captured.withLock { $0.append(text) } }
         return .ignored(.sensitive)
     }
+}
+
+@MainActor @Test func clearingImageTextIndexIsOffMainAndOnlyPublishesOnSuccess() async throws {
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let engine = LockedEngine(noPointer: .init())
+    let settings = try store.engine.updateSettings(patch: .init(imageTextSearch: true))
+    engine.saved.withLock { $0 = settings }
+    let model = SettingsViewModel(engine: engine, settings: settings, register: { _ in }, login: { _ in })
+    var published: [Bool] = []
+    model.onSave = { published.append($0.imageTextSearch) }
+    engine.failWrite.withLock { $0 = true }
+    await #expect(throws: PasteError.self) { try await model.setImageTextSearch(false) }
+    #expect(model.settings.imageTextSearch)
+    #expect(published.isEmpty)
+    #expect(model.pendingImageTextSearch == nil)
+    #expect(!model.isSavingImageTextSearch)
+    #expect(model.imageTextSearchSubtitle.contains("保留原图"))
+    engine.failWrite.withLock { $0 = false }
+    let clear = Task { try await engine.clearHistoryOffMain() }
+    defer { engine.release.signal() }
+    try await waitUntil { engine.holding.withLock { $0 } }
+    let update = Task { try await model.setImageTextSearch(false) }
+    try await waitUntil { model.pendingImageTextSearch == false }
+    #expect(model.isSavingImageTextSearch)
+    #expect(model.imageTextSearchSubtitle.contains("正在移除"))
+    model.observeImageTextSearch(false)
+    #expect(model.settings.imageTextSearch)
+    try await model.setImageTextSearch(true)
+    #expect(engine.holding.withLock { $0 })
+    #expect(published.isEmpty)
+    engine.release.signal()
+    try await clear.value
+    try await update.value
+    #expect(model.pendingImageTextSearch == nil)
+    #expect(engine.mainThreadWrites.withLock { $0 } == 0)
+    #expect(!model.settings.imageTextSearch)
+    #expect(published == [false])
+    #expect(!model.isSavingImageTextSearch)
+    model.observeImageTextSearch(true)
+    #expect(model.settings.imageTextSearch)
+    model.observeImageTextSearch(false)
+    #expect(!model.settings.imageTextSearch)
+    #expect(published == [false])
 }
 
 @MainActor @Test func clearLockLeavesPollingMenuAndSettingsResponsive() async throws {

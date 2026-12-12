@@ -17,11 +17,11 @@ struct TestStore {
 let pixel = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4b84EAANxATmj6axwAAAAAElFTkSuQmCC")!
 
 final class EventRecorder: EngineEventListener {
-    let updates = Mutex<[String]>([])
+    let updates = Mutex<[(String, ItemUpdateCause)]>([])
     let background = Mutex(false)
     let resets = Mutex(0)
-    func onItemUpdated(card: CardSummary) {
-        updates.withLock { $0.append(card.id) }
+    func onItemUpdated(card: CardSummary, cause: ItemUpdateCause) {
+        updates.withLock { $0.append((card.id, cause)) }
         background.withLock { $0 = $0 || !Thread.isMainThread }
     }
     func onHistoryChanged() { resets.withLock { $0 += 1 } }
@@ -62,7 +62,9 @@ final class EventRecorder: EngineEventListener {
     #expect(try engine.loadItemDetail(id: card.id) == .text(text: "blue note", rich: nil))
     let link = try #require(filtered.items.first)
     try engine.updateLinkMetadata(id: link.id, title: "Blue", faviconBlobHash: nil)
-    #expect(listener.updates.withLock { $0.last } == link.id)
+    let events = listener.updates.withLock { $0 }
+    #expect(events.map { $0.1 } == Array(repeating: .capture, count: 6) + [.linkMetadata])
+    #expect(events.last?.0 == link.id)
     let settings = try engine.updateSettings(patch: .init(retentionPolicy: .days365, soundEnabled: true))
     #expect(settings.soundEnabled && settings.retentionPolicy == .days365)
     #expect(try engine.getSettings() == settings)

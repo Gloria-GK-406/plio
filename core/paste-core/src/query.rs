@@ -63,44 +63,74 @@ fn in_clause(
     }
 }
 
-fn search_clause(sql: &mut String, args: &mut Vec<Value>, term: String) {
-    match term.chars().take(3).count() {
-        0 => {}
-        1 | 2 => {
-            sql.push_str(
-                " AND (instr(i.search_text,?)>0 OR (i.custom_title IS NOT NULL AND instr(paste_normalize(i.custom_title),?)>0))",
-            );
-            args.extend([term.clone().into(), term.into()]);
-        }
-        _ => {
-            // Keep the outer loop on the chronological index. SQLite materializes
-            // the FTS rowids once, then can stop as soon as this page is full.
-            // Unary + disqualifies seq as the outer lookup index.
-            sql.push_str(" AND +i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
-            args.push(format!("\"{}\"", term.replace('"', "\"\"")).into());
-        }
+fn search_clause(sql: &mut String, args: &mut Vec<Value>, filter: &QueryFilter, term: String) {
+    if term.is_empty() {
+        return;
     }
+    let images = term.len() <= capture::INDEXED_BODY_BYTES
+        && (filter.kinds.is_empty() || filter.kinds.contains(&ItemKind::Image));
+    if images {
+        // Bound the first posting list for frequent phrases. The chronological scan can
+        // stop after one page without expanding every matching image in the archive.
+        sql.insert_str(0, "WITH image_hits AS MATERIALIZED (
+            SELECT rowid FROM image_text_fts WHERE image_text_fts MATCH :ocr ORDER BY rowid DESC LIMIT 256
+        ), boundary AS (SELECT min(rowid) AS oldest FROM image_hits HAVING count(*)=256) ");
+        // The CTE precedes the title match parameter in the SELECT list.
+        args.insert(0, image_text::phrase(&term).into());
+    }
+    sql.push_str(" AND (");
+    if term.chars().nth(2).is_none() {
+        sql.push_str("instr(i.search_text,?)>0 OR (i.custom_title IS NOT NULL AND instr(paste_normalize(i.custom_title),?)>0)");
+        args.extend([term.clone().into(), term.into()]);
+    } else {
+        // Unary + keeps the outer loop on the chronological index.
+        sql.push_str("+i.seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)");
+        args.push(format!("\"{}\"", term.replace('"', "\"\"")).into());
+    }
+    if images {
+        // Rowids and last use can differ after a paste. Check the older postings lazily,
+        // even for a card that was just brought to the front.
+        sql.push_str(" OR (EXISTS(SELECT 1 FROM image_hits) AND CASE WHEN i.seq<(SELECT oldest FROM boundary)
+            THEN +i.seq IN (SELECT rowid FROM image_text_fts
+                WHERE rowid<(SELECT oldest FROM boundary) AND image_text_fts MATCH :ocr)
+            ELSE +i.seq IN (SELECT rowid FROM image_hits) END)");
+    }
+    sql.push(')');
 }
 
-fn scoped_select(scope: &QueryScope, args: &mut Vec<Value>) -> String {
+fn scoped_select(scope: &QueryScope, args: &mut Vec<Value>, title_only: &str) -> String {
     match scope {
         QueryScope::History => format!(
-            "SELECT {CARD_FIELDS} FROM items i WHERE i.deleted_at IS NULL AND i.history_removed_at IS NULL"
+            "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL AND i.history_removed_at IS NULL"
         ),
-        QueryScope::All => format!("SELECT {CARD_FIELDS} FROM items i WHERE i.deleted_at IS NULL"),
+        QueryScope::All => format!(
+            "SELECT {CARD_FIELDS}, {title_only} AS title_only FROM items i WHERE i.deleted_at IS NULL"
+        ),
         QueryScope::Pinboard { id } => {
             args.push(id.clone().into());
-            format!("SELECT {CARD_FIELDS},pi.position,pi.added_at FROM pinboard_items pi JOIN items i ON i.id=pi.item_id
+            format!("SELECT {CARD_FIELDS},{title_only} AS title_only,pi.position,pi.added_at FROM pinboard_items pi JOIN items i ON i.id=pi.item_id
                 WHERE pi.pinboard_id=? AND i.deleted_at IS NULL")
         }
     }
 }
 
-pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
+fn page_query(f: QueryFilter) -> Result<(String, Vec<Value>)> {
     let term = normalize(f.query.as_deref().unwrap_or_default());
     let mut args = Vec::new();
-    let mut sql = scoped_select(&f.scope, &mut args);
-    search_clause(&mut sql, &mut args, term);
+    // Links contain no whitespace. searchable() appends a newline before
+    // the title. Use the indexed URL, which can exceed the preview and can
+    // itself be shorter than the original URL.
+    let title_only = if term.is_empty() {
+        "0"
+    } else {
+        args.extend([term.clone().into(), term.clone().into()]);
+        "CASE WHEN i.kind='link' AND instr(i.search_text, char(10))>0
+         AND (i.custom_title IS NULL OR instr(paste_normalize(i.custom_title), ?)=0)
+         THEN instr(substr(i.search_text, 1, instr(i.search_text, char(10))-1), ?)=0
+         ELSE 0 END"
+    };
+    let mut sql = scoped_select(&f.scope, &mut args, title_only);
+    search_clause(&mut sql, &mut args, &f, term);
     in_clause(
         &mut sql,
         &mut args,
@@ -121,9 +151,16 @@ pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<Car
         " ORDER BY i.updated_at DESC,i.id DESC LIMIT ?"
     });
     args.push((i64::from(f.limit) + 1).into());
+    Ok((sql, args))
+}
+
+pub(crate) fn page(db: &Connection, blobs: &Blobs, f: QueryFilter) -> Result<CardPage> {
+    let limit = f.limit as usize;
+    let group = matches!(f.scope, QueryScope::Pinboard { .. });
+    let (sql, args) = page_query(f)?;
     let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(args))?;
-    let mut page = read_page(&mut rows, blobs, group, f.limit as usize)?;
+    let mut page = read_page(&mut rows, blobs, group, limit)?;
     fill_memberships(db, &mut page.items)?;
     Ok(page)
 }
@@ -183,6 +220,7 @@ fn read_page(
     limit: usize,
 ) -> Result<CardPage> {
     let mut items = Vec::new();
+    let mut title_only_hit_ids = Vec::new();
     let mut cursor = None;
     let mut has_more = false;
     while let Some(row) = rows.next()? {
@@ -194,10 +232,14 @@ fn read_page(
         if items.len() + 1 == limit {
             cursor = Some(page_cursor(group, row, &item)?);
         }
+        if row.get::<_, bool>("title_only")? {
+            title_only_hit_ids.push(item.id.clone());
+        }
         items.push(item);
     }
     Ok(CardPage {
         items,
+        title_only_hit_ids,
         next_cursor: cursor.filter(|_| has_more),
     })
 }
@@ -268,4 +310,62 @@ pub(crate) fn apps(db: &Connection) -> Result<Vec<SourceAppSummary>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn skip_image_index_when_no_image_can_match() {
+        let uses_image_index = |kinds, length| {
+            let filter = QueryFilter {
+                query: Some("a".repeat(length)),
+                kinds,
+                ..Default::default()
+            };
+            let (sql, _) = page_query(filter).unwrap();
+            sql.contains("image_text_fts")
+        };
+        assert!(uses_image_index(vec![], capture::INDEXED_BODY_BYTES));
+        assert!(uses_image_index(vec![ItemKind::Image], 2));
+        assert!(!uses_image_index(vec![ItemKind::Text], 2));
+        assert!(!uses_image_index(vec![], capture::INDEXED_BODY_BYTES + 1));
+    }
+
+    #[test]
+    fn search_and_capture_use_independent_committed_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        engine
+            .ingest(RawClipboardSnapshot {
+                text: Some("original".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            let mut writer = engine.db().unwrap();
+            let tx = writer.transaction().unwrap();
+            tx.execute("DELETE FROM items", []).unwrap();
+            let (send, receive) = mpsc::channel();
+            let engine = &engine;
+            let query = move || {
+                engine
+                    .query_cards(QueryFilter {
+                        query: Some("original".into()),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .items
+                    .len()
+            };
+            scope.spawn(move || send.send(query()).unwrap());
+            let count = receive.recv_timeout(Duration::from_secs(2));
+            tx.commit().unwrap();
+            drop(writer);
+            assert_eq!(count.unwrap(), 1);
+            assert_eq!(query(), 0);
+        });
+    }
 }

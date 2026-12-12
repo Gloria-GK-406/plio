@@ -18,6 +18,13 @@ final class SettingsViewModel {
     private let register: (String?) throws -> Void
     private let login: (Bool) throws -> Void
     private(set) var settings: PasteCoreBridge.Settings
+    private(set) var pendingImageTextSearch: Bool?
+    var isSavingImageTextSearch: Bool { pendingImageTextSearch != nil }
+    var imageTextSearchSubtitle: String {
+        pendingImageTextSearch == false
+            ? "正在移除本机的图片文字索引…"
+            : "在本机识别新图片和保留中的历史图片。关闭后移除文字索引，保留原图。"
+    }
     private(set) var storageStats: StorageStats?
     private let persist: (SettingsPatch) throws -> PasteCoreBridge.Settings
     private var effectiveShortcut: String?
@@ -51,7 +58,26 @@ final class SettingsViewModel {
     }
 
     func save(_ patch: SettingsPatch) throws {
-        settings = try persist(patch)
+        didSave(try persist(patch))
+    }
+
+    func setImageTextSearch(_ enabled: Bool) async throws {
+        guard pendingImageTextSearch == nil else { return }
+        pendingImageTextSearch = enabled
+        defer { pendingImageTextSearch = nil }
+        // Disabling also removes every OCR entry from FTS in the same transaction.
+        let updated = try await engine.updateImageTextSearch(enabled)
+        didSave(updated)
+    }
+
+    func observeImageTextSearch(_ enabled: Bool) {
+        guard pendingImageTextSearch == nil, settings.imageTextSearch != enabled else { return }
+        revision &+= 1
+        settings.imageTextSearch = enabled
+    }
+
+    private func didSave(_ updated: PasteCoreBridge.Settings) {
+        settings = updated
         revision &+= 1
         onSave(settings)
     }
@@ -219,7 +245,7 @@ extension UInt8 {
     private var permissionTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var storageRefreshTask: Task<Void, Never>?
-    private let model: SettingsViewModel
+    let model: SettingsViewModel
 
     init(model: SettingsViewModel, history: HistoryClearAction) {
         self.model = model

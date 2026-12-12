@@ -24,3 +24,4 @@
 - [暂停、辅助功能与设置](settings.md) E2E-08/09/11
 - [资源、清理与硬件体验](resources.md) E2E-12
 - [分组、手工排序、标题与清理](pinboards.md) E2E-13 至 E2E-17
+- [搜索图片中的文字](image-text.md) E2E-18

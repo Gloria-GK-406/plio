@@ -4,20 +4,34 @@ use crate::{
     query, *,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, functions::FunctionFlags,
-    named_params, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    functions::FunctionFlags, named_params, params,
 };
 use std::{collections::HashSet, path::Path};
 
+const DATABASE: &str = "paste.sqlite3";
+
 const SCHEMA: &str = concat!(include_str!("schema.sql"), "\n", include_str!("search.sql"));
 
+pub(crate) fn open_reader(dir: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    register_functions(&db)?;
+    Ok(db)
+}
+
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
-    let mut db = Connection::open(dir.join("paste.sqlite3"))?;
+    let mut db = Connection::open(dir.join(DATABASE))?;
     db.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )?;
     db.set_transaction_behavior(TransactionBehavior::Immediate);
-    // Install on every connection before either FTS triggers or queries can run.
+    register_functions(&db)?;
+    initialize_schema(&mut db)?;
+    Ok(db)
+}
+
+// Used by both the writer's FTS triggers and the reader's short-title searches.
+fn register_functions(db: &Connection) -> Result<()> {
     db.create_scalar_function(
         "paste_normalize",
         1,
@@ -31,22 +45,49 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
                 .map(capture::normalize))
         },
     )?;
-    initialize_schema(&mut db)?;
-    Ok(db)
+    Ok(())
 }
 
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    migrate_schema(&tx, version)?;
+    if version != 7 {
+        migrate_schema(&tx, version)?;
+        // Validate both sides before marking the transaction complete, including
+        // structures reused without a rebuild on their respective branches.
+        tx.prepare(
+            "SELECT p.id,p.name,p.color,p.position,p.created_at,p.updated_at,
+                    pi.item_id,pi.position,pi.added_at FROM pinboards p
+                    JOIN pinboard_items pi ON p.id=pi.pinboard_id",
+        )?;
+        tx.prepare("SELECT search_text,custom_title FROM items_fts")?;
+        tx.prepare("SELECT image_text_revision FROM config")?;
+        tx.prepare("SELECT terms FROM image_text_fts")?;
+        tx.execute_batch("PRAGMA user_version=7;")?;
+    }
     Ok(tx.commit()?)
 }
 
+// v4 and v5 were independently assigned on the pinboard and OCR branches.
+// Resolve the fork once, in the migration transaction. All runtime queries use v7.
 fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
     match version {
         0 => tx.execute_batch(SCHEMA)?,
         1 => migrate_v1(tx)?,
         2 | 3 => migrate_existing_items(tx, version)?,
+        4..=6 if is_legacy_ocr(tx, version)? => {
+            migrate_existing_items(tx, version)?;
+            match version {
+                4 => {
+                    tx.execute_batch(include_str!("schema_v5.sql"))?;
+                    image_text::migrate_v4(tx)?;
+                }
+                // The old contentless v5 tokens cannot be decoded. Requeue only those images.
+                5 => image_text::reset_index(tx)?,
+                _ => (),
+            }
+            return Ok(());
+        }
         4 => {
             drop_legacy_fts(tx)?;
             tx.execute_batch(include_str!("search.sql"))?;
@@ -58,7 +99,26 @@ fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
             )));
         }
     }
+    tx.execute_batch(include_str!("schema_v4.sql"))?;
+    tx.execute_batch(include_str!("schema_v5.sql"))?;
     Ok(())
+}
+
+fn is_legacy_ocr(tx: &Transaction<'_>, version: i64) -> Result<bool> {
+    let (boards, ocr): (i64, i64) = tx.query_row(
+        "SELECT sum(name IN ('history_removed_at','custom_title')),
+         sum(name IN ('image_text_state','image_generation','image_text_retry_at'))
+         FROM pragma_table_info('items')",
+        [],
+        |row| row.try_into(),
+    )?;
+    match (version, boards, ocr) {
+        (4 | 5, 2, 0) => Ok(false),
+        (4, 0, 2) | (5 | 6, 0, 3) => Ok(true),
+        _ => Err(PasteError::Storage(format!(
+            "unknown schema layout for version {version}"
+        ))),
+    }
 }
 
 fn migrate_existing_items(tx: &Transaction<'_>, version: i64) -> Result<()> {
@@ -144,6 +204,35 @@ pub(crate) fn settings(db: &Connection) -> Result<Settings> {
     let json: String = db.query_row("SELECT settings FROM config WHERE id=1", [], |r| r.get(0))?;
     Ok(serde_json::from_str(&json)?)
 }
+
+pub(crate) fn monitor_state(db: &Connection, now: i64) -> Result<MonitorState> {
+    let (json, paused, image_text_revision): (String, bool, i64) = db.query_row(
+        "SELECT settings, coalesce(paused_until>?,0), image_text_revision FROM config WHERE id=1",
+        [now],
+        |row| row.try_into(),
+    )?;
+    Ok(MonitorState {
+        settings: serde_json::from_str(&json)?,
+        paused,
+        image_text_revision,
+    })
+}
+
+pub(crate) fn save_settings(tx: &Transaction<'_>, patch: SettingsPatch) -> Result<Settings> {
+    let previous = settings(tx)?;
+    let was_enabled = previous.image_text_search;
+    let settings = patch.apply(previous);
+    if was_enabled && !settings.image_text_search {
+        image_text::reset_index(tx)?;
+    }
+    tx.execute(
+        // Merge user preferences without replacing the internal generation counters.
+        "UPDATE config SET settings=json_patch(settings, ?) WHERE id=1",
+        [serde_json::to_string(&settings)?],
+    )?;
+    Ok(settings)
+}
+
 pub(crate) fn paused(db: &Connection, now: i64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT coalesce(paused_until>?,0) FROM config WHERE id=1",
@@ -200,23 +289,19 @@ pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
 struct Previous {
     id: String,
     deleted: bool,
-    title: Option<String>,
-    preview: String,
     image: bool,
     thumb: Option<String>,
 }
 
 fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
-    let sql = "SELECT id, deleted_at IS NOT NULL, json_extract(meta_json, '$.title'), preview_text, kind='image', thumb_blob_hash
+    let sql = "SELECT id, deleted_at IS NOT NULL, kind='image', thumb_blob_hash
                FROM items WHERE fingerprint = ?";
     Ok(db
         .query_row(sql, [hash.as_bytes()], |row| {
-            let (id, deleted, title, preview, image, thumb) = row.try_into()?;
+            let (id, deleted, image, thumb) = row.try_into()?;
             Ok(Previous {
                 id,
                 deleted,
-                title,
-                preview,
                 image,
                 thumb,
             })
@@ -251,21 +336,14 @@ impl Previous {
         tx: &Transaction<'_>,
         blobs: &Blobs,
         s: &RawClipboardSnapshot,
-        prepared: Option<&Prepared<'_>>,
         now: i64,
     ) -> Result<IngestResult> {
-        // Only images probe before preparation. Their indexed body is the dimension label.
-        let body = prepared.map_or_else(
-            || capture::indexed_body(&self.preview),
-            |p| p.search.clone(),
-        );
-        let search = searchable(body, self.title.as_deref());
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
             "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
-            search_text=?, custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
-            history_removed_at=NULL, deleted_at=NULL WHERE id=?",
-            params![stamp, s.source_app_id, s.source_app_name, search, self.id],
+             custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
+             history_removed_at=NULL, deleted_at=NULL WHERE id=?",
+            params![stamp, s.source_app_id, s.source_app_name, self.id],
         )?;
         Ok(self.result(query::by_id(tx, blobs, &self.id)?))
     }
@@ -317,14 +395,14 @@ pub(crate) fn save(
             let Some(prior) = old.filter(|prior| prior.thumb.as_ref() == Some(&hash)) else {
                 return Ok(None);
             };
-            return prior.bump(tx, blobs, s, None, now).map(Some);
+            return prior.bump(tx, blobs, s, now).map(Some);
         }
         CaptureData::Prepared(item, hashes) => (item, hashes),
     };
     if let Some(prior) = &old
         && !prior.image
     {
-        return prior.bump(tx, blobs, s, Some(item), now).map(Some);
+        return prior.bump(tx, blobs, s, now).map(Some);
     }
     let id = old
         .as_ref()
@@ -358,7 +436,7 @@ impl Prepared<'_> {
         :rich, :thumb, :app, :name, :bytes, :stamp, :stamp, :device
     ) ON CONFLICT(fingerprint) DO UPDATE SET
         updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
-        source_app_name = excluded.source_app_name, search_text = excluded.search_text,
+        source_app_name = excluded.source_app_name,
         thumb_blob_hash = excluded.thumb_blob_hash,
         custom_title = CASE WHEN items.deleted_at IS NULL THEN items.custom_title END,
         history_removed_at = NULL, deleted_at = NULL";
@@ -457,7 +535,7 @@ pub(crate) fn item_count(db: &Connection) -> Result<u64> {
 
 pub(crate) fn database_bytes(dir: &Path) -> Result<u64> {
     let mut total = 0u64;
-    for name in ["paste.sqlite3", "paste.sqlite3-wal", "paste.sqlite3-shm"] {
+    for name in [DATABASE, "paste.sqlite3-wal", "paste.sqlite3-shm"] {
         match std::fs::metadata(dir.join(name)) {
             Ok(metadata) if metadata.is_file() => {
                 total = total.saturating_add(metadata.len());
@@ -498,7 +576,7 @@ mod tests {
         #[derive(Default)]
         struct Events(AtomicUsize);
         impl EngineEventListener for Events {
-            fn on_item_updated(&self, _: CardSummary) {}
+            fn on_item_updated(&self, _: CardSummary, _: ItemUpdateCause) {}
             fn on_history_changed(&self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }

@@ -129,15 +129,15 @@ async fn parses_final_page_entities_and_rejects_oversize_icon() {
 }
 
 use crate::{
-    CardMetadata, CardSummary, EngineEventListener, IngestResult, PasteEngine,
+    CardMetadata, CardSummary, EngineEventListener, IngestResult, ItemUpdateCause, PasteEngine,
     RawClipboardSnapshot, SettingsPatch,
 };
 use std::sync::mpsc;
 
-struct Events(mpsc::Sender<CardSummary>);
+struct Events(mpsc::Sender<(CardSummary, ItemUpdateCause)>);
 impl EngineEventListener for Events {
-    fn on_item_updated(&self, card: CardSummary) {
-        self.0.send(card).unwrap();
+    fn on_item_updated(&self, card: CardSummary, cause: ItemUpdateCause) {
+        self.0.send((card, cause)).unwrap();
     }
     fn on_history_changed(&self) {}
 }
@@ -180,7 +180,7 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         ..Default::default()
     };
     engine.ingest(snapshot.clone()).unwrap();
-    events.try_recv().expect("ingest must emit an item update");
+    assert_eq!(events.try_recv().unwrap().1, ItemUpdateCause::Capture);
     assert!(events.recv_timeout(Duration::from_millis(80)).is_err());
     assert!(requests.lock().unwrap().is_empty());
     enabled(true);
@@ -189,7 +189,7 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
     };
     assert_eq!(
         events.try_recv().expect("ingest must emit an item update"),
-        card
+        (card.clone(), ItemUpdateCause::Capture)
     );
     // The icon is staged while another handle owns SQLite's writer slot. The CAS
     // lease must keep even a concurrent sweep from removing it before commit.
@@ -222,7 +222,8 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
         assert_eq!(premature_snapshot, Err(mpsc::RecvTimeoutError::Timeout));
         snapshots.recv().unwrap();
     });
-    let update = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (update, cause) = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::LinkMetadata);
     assert_eq!(update.id, card.id);
     assert_eq!(update.updated_at, card.updated_at);
     let CardMetadata::Link {
@@ -270,7 +271,8 @@ fn clear_revokes_pending_preview_even_when_the_link_survives_in_a_pinboard() {
             ..Default::default()
         })
         .unwrap();
-    let card = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (card, cause) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::Capture);
     let board = engine
         .create_pinboard_with_item("保留", crate::PinboardColor::Teal, Some(&card.id))
         .unwrap();

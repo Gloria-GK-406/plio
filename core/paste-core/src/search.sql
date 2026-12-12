@@ -16,4 +16,3 @@ END;
 
 INSERT INTO items_fts(rowid,search_text,custom_title)
     SELECT seq,search_text,paste_normalize(custom_title) FROM items WHERE deleted_at IS NULL;
-PRAGMA user_version=5;

@@ -1,10 +1,10 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
     CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata, DeletePinboardResult,
-    FileReference, IgnoreReason, IngestResult, ItemDetail, ItemKind, PasteError, PasteMode,
-    Pinboard, PinboardColor, PlainTextModifier, QueryFilter, QueryScope, QuickPasteModifier,
-    RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary,
-    StorageStats,
+    FileReference, IgnoreReason, ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause,
+    MonitorState, PasteError, PasteMode, Pinboard, PinboardColor, PlainTextModifier, QueryFilter,
+    QueryScope, QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload,
+    Settings, SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
 
@@ -16,6 +16,29 @@ uniffi::custom_type!(Count, u64, { remote, lower: |n| n as u64, try_lift: |n| Ok
 uniffi::custom_type!(PathBuf, String, { remote, lower: |p| p.to_string_lossy().into_owned(), try_lift: |p| Ok(p.into()) });
 uniffi::custom_type!(Rgba, Vec<u8>, { remote, lower: |a| a.to_vec(), try_lift: |v| v.try_into().map_err(|_| uniffi::deps::anyhow::anyhow!("expected four RGBA components")) });
 uniffi::custom_type!(Hsl, Vec<f32>, { remote, lower: |a| a.to_vec(), try_lift: |v| v.try_into().map_err(|_| uniffi::deps::anyhow::anyhow!("expected three HSL components")) });
+
+#[uniffi::remote(Record)]
+struct MonitorState {
+    settings: Settings,
+    paused: bool,
+    image_text_revision: i64,
+}
+
+#[uniffi::remote(Record)]
+struct ImageTextJob {
+    id: String,
+    blob_hash: String,
+    item_generation: i64,
+    clear_generation: i64,
+    settings_generation: i64,
+    retry: bool,
+}
+
+#[uniffi::remote(Enum)]
+enum ItemUpdateCause {
+    Capture,
+    LinkMetadata,
+}
 
 #[uniffi::remote(Enum)]
 enum ItemKind {
@@ -230,6 +253,8 @@ struct QueryFilter {
 struct CardPage {
     items: Vec<CardSummary>,
     next_cursor: Option<CardCursor>,
+    #[uniffi(default = [])]
+    title_only_hit_ids: Vec<String>,
 }
 
 #[uniffi::remote(Record)]
@@ -282,6 +307,8 @@ struct Settings {
     max_item_bytes: u64,
     ignored_apps: Vec<String>,
     link_previews: bool,
+    #[uniffi(default = false)]
+    image_text_search: bool,
     sound_enabled: bool,
     launch_at_login: bool,
     /// None selects the host platform's default shortcut.

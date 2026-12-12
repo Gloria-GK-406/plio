@@ -23,8 +23,8 @@ private final class Fixture {
             })
         }, feedback: { [unowned self] in self.sounds += 1 }
     )
-    init() throws {
-        store = try TestStore()
+    init(listener: (any EngineEventListener)? = nil) throws {
+        store = try TestStore(listener: listener)
         initialSettings = try store.engine.getSettings()
         icons = AppIconCache(dataDirectory: store.dir)
         _ = monitor // establish starting version before the first external write
@@ -38,6 +38,68 @@ private final class Fixture {
         for (type, data) in values { #expect(item.setData(data, forType: type)) }
         board.clearContents()
         try #require(board.writeObjects([item]))
+    }
+}
+
+extension LiveCardArrivalTests {
+    @Test(arguments: [false, true])
+    func screenshotInOpenPanelSelectsAndPastesTheImage(onSecondPage: Bool) async throws {
+        _ = NSApplication.shared
+        let events = EngineEventForwarder()
+        let fixture = try Fixture(listener: events)
+        defer { fixture.clean() }
+        let engine = fixture.store.engine
+        if onSecondPage {
+            for number in 1...56 {
+                _ = try engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "App", text: "old \(number)"))
+            }
+        }
+        let executor = PasteExecutor(engine: engine, board: fixture.board, monitor: fixture.monitor,
+                                     isTrusted: { false }, frontmostPID: { nil })
+        let backend = PasteEngineBackend(engine: engine, dataDirectory: fixture.store.dir)
+        var outcome: PasteOutcome?
+        let vm = PanelViewModel(dataSource: backend, appIcons: fixture.icons) { id, plain, dismiss in
+            let result = try await executor.paste(id: id, asPlainText: plain, dismiss: dismiss)
+            outcome = result
+            return result
+        }
+        events.attach(vm)
+        vm.openPanel()
+        await vm.queryTask?.value
+        var strip: MountedStrip?
+        defer { strip?.window.orderOut(nil) }
+        if onSecondPage {
+            try #require(vm.cards.count == 40)
+            vm.loadMoreIfNeeded(nearCardID: vm.cards[39].id)
+            try await waitUntil { vm.cards.count == 56 }
+            let mounted = try MountedStrip(vm)
+            strip = mounted
+            mounted.scroll(to: 44 * (GlassCardView.size + DeckCardStrip.spacing))
+            let selected = vm.cards[45].id
+            vm.dispatch(.selectCard(id: selected))
+            try #require(mounted.offset > 10_000)
+            try #require((0..<800).contains(try mounted.screenX(of: selected)))
+        }
+
+        try fixture.write([(.png, pixel)])
+        _ = try await fixture.monitor.poll()
+        try await waitUntil { vm.cards.first?.kind == .image }
+        let image = try #require(vm.cards.first)
+        #expect(vm.focusState.selectedCardID == image.id)
+        #expect(vm.scrollTarget?.cardID == image.id)
+        #expect(vm.arrivals.revision == 1)
+        if let strip {
+            try await strip.settle()
+            #expect(abs(strip.offset) < 1)
+            #expect(abs(try strip.screenX(of: image.id) - DeckCardStrip.inset) < 1)
+        }
+        vm.dispatch(.confirmPrimary(plainText: false, hasMarkedText: false))
+        try await waitUntil { outcome != nil }
+        #expect(outcome == .copiedNeedsAccessibilityPermission)
+        #expect(fixture.board.types?.contains(.pasteSelfOrigin) == true)
+        #expect(fixture.board.data(forType: .png) == pixel)
+        #expect(NSImage(pasteboard: fixture.board) != nil)
+        #expect(try await fixture.monitor.poll() == nil)
     }
 }
 

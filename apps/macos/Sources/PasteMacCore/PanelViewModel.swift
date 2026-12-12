@@ -93,6 +93,15 @@ public final class PanelViewModel: EngineEventReceiver {
         guard let page = displayedPage, page.deck == activeDeck else { return [] }
         return page.cards
     }
+    // A preview bubble points at a specific on-screen card. Keep the strip and
+    // its numbered shortcuts on that snapshot while the live page refreshes.
+    private struct PreviewSnapshot {
+        var cards: [CardSummary]
+        var latestCaptureID: String?
+    }
+    private var preview: PreviewSnapshot?
+    var deckCards: [CardSummary] { preview?.cards ?? cards }
+    let arrivals = LiveCardArrivals()
     public private(set) var sourceApps: [SourceAppSummary] = []
     public var nextCursor: CardCursor? { isCurrentPageReady ? displayedPage?.cursor : nil }
     public private(set) var isPaused: Bool = false
@@ -131,10 +140,12 @@ public final class PanelViewModel: EngineEventReceiver {
     private var panelSession: UInt64 = 0
     private var interactionGeneration: UInt64 = 0
     private var currentFilterVersion: UInt64 = 0
-    private var userOverrodeSelectionInCurrentGeneration: Bool = false
+    @ObservationIgnored private var mountedCardIDs: Set<String> = []
+    private var pendingResetToFirst = false
     private var scrollNonce: UInt64 = 0
+    @ObservationIgnored private var pendingUpdates = PanelCardUpdates()
     private(set) var queryTask: Task<Void, Never>?
-    private var loadMoreTask: Task<Void, Never>?
+    private(set) var loadMoreTask: Task<Void, Never>?
     private var sourceAppsTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
 
@@ -178,7 +189,9 @@ public final class PanelViewModel: EngineEventReceiver {
         (focusState.searchState ?? SearchState()).queryFilter(activeDeck: activeDeck)
     }
 
-    var showsPinboardDots: Bool {
+    var showsPinboardDots: Bool { usesRecentOrder }
+
+    private var usesRecentOrder: Bool {
         if case .pinboard = (focusState.searchState?.scope ?? .activeDeck).resolve(activeDeck) { return false }
         return true
     }
@@ -196,7 +209,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public var emptyState: PanelEmptyState {
-        isCurrentPageReady ? displayedPage?.emptyState ?? .none : .none
+        isCurrentPageReady && deckCards.isEmpty ? displayedPage?.emptyState ?? .none : .none
     }
 
     public func openPanel(targetPID: pid_t? = nil) {
@@ -211,6 +224,7 @@ public final class PanelViewModel: EngineEventReceiver {
         activeDeck = .history
         deckTransitionDirection = 0
         refreshPinboards()
+        preview = nil
         dispatch(.open(firstCardID: nil))
         refreshSourceApps()
         refreshMetadata()
@@ -226,6 +240,9 @@ public final class PanelViewModel: EngineEventReceiver {
         pinboardRefresh?.cancel()
         sourceAppsTask?.cancel()
         metadataTask?.cancel()
+        preview = nil
+        resetLiveArrivals()
+        pendingResetToFirst = false
         isCommandPressed = false
         isPlainTextModifierPressed = false
         focusState = .hidden
@@ -298,7 +315,7 @@ public final class PanelViewModel: EngineEventReceiver {
         switch input {
         case .selectCard, .moveSelection:
             if !cards.isEmpty {
-                userOverrodeSelectionInCurrentGeneration = true
+                pendingResetToFirst = false
             }
         default:
             break
@@ -312,7 +329,7 @@ public final class PanelViewModel: EngineEventReceiver {
         case .open:
             return []
         default:
-            return isCurrentPageReady ? cards : []
+            return isCurrentPageReady ? deckCards : []
         }
     }
 
@@ -327,7 +344,8 @@ public final class PanelViewModel: EngineEventReceiver {
         cancelPageReads()
         if reason == .resetToFirst {
             currentFilterVersion &+= 1
-            userOverrodeSelectionInCurrentGeneration = false
+            pendingResetToFirst = true
+            resetLiveArrivals()
             dragCoordinator.endCardDrag()
             lastQueryError = nil
         }
@@ -335,50 +353,142 @@ public final class PanelViewModel: EngineEventReceiver {
         // started before a write are cancelled when that write is enqueued.
         guard writeTask == nil else { return }
         var filter = currentQueryFilter
-        if isCurrentPageReady, let page = displayedPage {
-            // A successful reorder invalidates the old cursor. If its refresh
-            // failed, the last visible row will not necessarily appear again.
-            let extra = lastQueryError == nil ? 0 : Int(filter.limit)
-            filter.limit = max(filter.limit, UInt32(clamping: page.loadedCount + extra))
+        let loaded = isCurrentPageReady ? displayedPage?.loadedCount ?? 0 : 0
+        // A failed reorder refresh can leave the tail without a usable cursor.
+        let extra = lastQueryError != nil && !usesRecentOrder ? Int(filter.limit) : 0
+        let windowLimit = max(Int(filter.limit), loaded + extra)
+        filter.limit = UInt32(clamping: windowLimit)
+        // Only recent-order queries need lookahead for newly captured rows.
+        if usesRecentOrder {
+            filter.limit = pendingUpdates.queryLimit(loaded: loaded, minimum: filter.limit)
         }
-        let version = currentFilterVersion
-        let deck = activeDeck
-        let filtered = focusState.searchState?.hasActiveFilters == true
-        queryTask = Task { [weak self, dataSource, filter] in
-            do {
-                let result = try await dataSource.queryCards(filter: filter)
+        let previewID = previewToVerify
+        queryTask = Task { [weak self, dataSource] in
+            while !Task.isCancelled {
+                let result = await PanelCardUpdates.fetch(filter, from: dataSource, previewID: previewID)
                 guard !Task.isCancelled, let self else { return }
-                self.queryTask = nil
-                self.applyLoadedPage(DeckPage(deck: deck, scope: filter.scope, version: version,
-                                              filtered: filtered, result: result))
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.queryTask = nil
-                self.lastQueryError = error.localizedDescription
-                Logger.paste.error("Card query failed: \(error.localizedDescription)")
+                // OCR can displace the selection without an item event. Check it
+                // again after each await, including changes made during a search.
+                if case let .success(snapshot) = result, needsLargerWindow(snapshot.page) {
+                    filter.limit = UInt32(clamping: snapshot.page.items.count * 2)
+                    continue
+                }
+                finishReload(result, windowLimit: windowLimit)
+                return
             }
         }
     }
 
-    private func applyLoadedPage(_ page: DeckPage) {
-        let shouldReset = !isCurrentPageReady && !userOverrodeSelectionInCurrentGeneration
-        if let previous = displayedPage?.deck, previous != page.deck {
+    private func finishReload(_ result: Result<PanelCardUpdates.Snapshot, Error>, windowLimit: Int) {
+        queryTask = nil
+        let resumeTail = isCurrentPageReady && hasMountedTail
+        switch result {
+        case let .success(snapshot):
+            applyLoadedPage(snapshot, windowLimit: windowLimit)
+        case let .failure(error):
+            pendingUpdates.silenceCaptures()
+            lastQueryError = error.localizedDescription
+            Logger.paste.error("Card query failed: \(error.localizedDescription)")
+        }
+        loadMountedTailIfNeeded(resuming: resumeTail)
+    }
+
+    private func needsLargerWindow(_ page: CardPage) -> Bool {
+        guard isCurrentPageReady, case let .recent(updatedAt, id) = page.nextCursor else { return false }
+        let selected = focusState.selectedCardID
+        let returnID: String? = switch focusState {
+        case let .previewing(_, .browsing(id)): id
+        case let .previewing(_, .searching(search)): search.selectedCardID
+        default: nil
+        }
+        return cards.contains { card in
+            guard card.id == selected || card.id == returnID else { return false }
+            return (card.updatedAt, card.id) < (updatedAt, id)
+                && !page.items.contains { $0.id == card.id }
+        }
+    }
+
+    private var previewToVerify: String? {
+        guard pendingUpdates.historyChanged, case let .previewing(id, .searching(search)) = focusState,
+              search.hasActiveFilters else { return nil }
+        return id
+    }
+
+    private func applyLoadedPage(_ snapshot: PanelCardUpdates.Snapshot, windowLimit: Int) {
+        let captures = isCurrentPageReady && usesRecentOrder
+            ? pendingUpdates.captures(in: snapshot.page, previous: cards, limit: windowLimit) : []
+        // A live capture directs the strip back to the front. Only a passive
+        // refresh or an open preview needs to retain displaced rows.
+        let preserveWindow = captures.isEmpty || preview != nil
+        let page = snapshot.page.keepingWindow(
+            limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
+        )
+        let selectFirst = pendingResetToFirst || cards.isEmpty
+        let historyChanged = pendingUpdates.historyChanged
+        pendingUpdates = PanelCardUpdates()
+        showArrivals(captures, on: page)
+        lastQueryError = nil
+        if let previous = displayedPage?.deck, previous != activeDeck {
             let choices = decks
-            if let old = choices.firstIndex(of: previous), let new = choices.firstIndex(of: page.deck) {
+            if let old = choices.firstIndex(of: previous), let new = choices.firstIndex(of: activeDeck) {
                 deckTransitionDirection = (new - old).signum()
             }
         }
-        lastQueryError = nil
-        committed.page = page
-        dragCoordinator.pruneCardFrames(keeping: Set(page.cards.map(\.id)))
-        dispatch(.reconcileCards(resetToFirst: shouldReset))
+        committed.page = DeckPage(deck: activeDeck, scope: currentQueryFilter.scope, version: currentFilterVersion,
+                                  filtered: focusState.searchState?.hasActiveFilters == true, result: page)
+        dragCoordinator.pruneCardFrames(keeping: Set(page.items.map(\.id)))
+        if preview != nil {
+            if let latest = captures.first { preview?.latestCaptureID = latest.id }
+            if historyChanged { reconcilePreview(verifiedID: snapshot.verifiedPreviewID) }
+        } else {
+            dispatch(.reconcileCards(resetToFirst: selectFirst, capturedID: captures.first?.id))
+        }
+        pendingResetToFirst = false
+    }
+
+    private func showArrivals(_ captures: [MatchedCapture], on page: CardPage) {
+        if isDeckRevealed && preview == nil {
+            arrivals.present(captures, in: page.items.map(\.id))
+        } else {
+            arrivals.clear()
+        }
+    }
+
+    private func reconcilePreview(verifiedID: String?) {
+        guard case let .previewing(id, _) = focusState else { return }
+        var liveIDs = Set(cards.map(\.id))
+        if let verifiedID { liveIDs.insert(verifiedID) }
+        guard liveIDs.contains(id) else {
+            dispatch(.closePreview)
+            return
+        }
+        // A deletion or retention pass must not leave stale cards visible.
+        preview?.cards.removeAll { !liveIDs.contains($0.id) }
+    }
+
+    private func resetLiveArrivals() {
+        pendingUpdates = PanelCardUpdates()
+        arrivals.clear()
     }
 
     public func loadMoreIfNeeded(nearCardID id: String) {
-        guard writeTask == nil, queryTask == nil, loadMoreTask == nil,
-              let cursor = nextCursor,
-              let index = cards.firstIndex(where: { $0.id == id }),
-              index >= max(0, cards.count - 6) else { return }
+        mountedCardIDs.insert(id)
+        loadMountedTailIfNeeded()
+    }
+
+    func cardDisappeared(id: String) {
+        mountedCardIDs.remove(id)
+    }
+
+    private var hasMountedTail: Bool {
+        cards.suffix(6).contains { mountedCardIDs.contains($0.id) }
+    }
+
+    // A refresh can introduce a cursor or interrupt pagination without remounting the tail.
+    private func loadMountedTailIfNeeded(resuming: Bool = false) {
+        guard focusState.isVisible, resuming || hasMountedTail,
+              writeTask == nil, queryTask == nil, loadMoreTask == nil,
+              let cursor = nextCursor else { return }
         var filter = currentQueryFilter
         filter.cursor = cursor
         loadMoreTask = Task { [weak self, dataSource, filter] in
@@ -399,7 +509,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public func refreshSourceApps() {
         sourceAppsTask?.cancel()
         sourceAppsTask = Task { [weak self] in
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             do {
                 let apps = try await self.dataSource.listSourceApps()
                 guard !Task.isCancelled else { return }
@@ -479,7 +589,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private func canAct(on cardID: String) -> Bool {
         guard focusState.isVisible else { return false }
         if case .modal = focusState { return false }
-        return isCurrentPageReady && cards.contains(where: { $0.id == cardID })
+        return isCurrentPageReady && deckCards.contains(where: { $0.id == cardID })
     }
 
     private func dismissAndRun(_ action: () -> Void) {
@@ -516,27 +626,44 @@ public final class PanelViewModel: EngineEventReceiver {
             && canAct(on: cardID)
     }
 
-    public func engineDidUpdateItem(_ card: CardSummary) {
-        guard focusState.isVisible, writeTask == nil else { return }
-        if isCurrentPageReady, let index = cards.firstIndex(where: { $0.id == card.id }) {
-            let previous = cards[index]
-            guard card.updatedAt >= previous.updatedAt else { return }
-            // Link fetches have no ordering authority over title or membership.
-            if card.updatedAt == previous.updatedAt, card.kind == .link,
-               displayedPage?.filtered == false, queryTask == nil {
-                committed.page?.cards[index].metadata = card.metadata
-                return
-            }
+    // A title can add or remove a search hit. An in-flight query may also
+    // contain the old title. Both cases need a fresh snapshot.
+    private func applyMetadataIfPossible(_ card: CardSummary, at index: Int?) -> Bool {
+        guard currentQueryFilter.query == nil,
+              isCurrentPageReady, writeTask == nil, queryTask == nil, loadMoreTask == nil else { return false }
+        if let index, cards[index].updatedAt == card.updatedAt {
+            committed.page?.cards[index].metadata = card.metadata
         }
-        reloadCards()
-        refreshSourceApps()
+        return true
+    }
+
+    public func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause = .linkMetadata) {
+        guard focusState.isVisible else { return }
+        let index = cards.firstIndex { $0.id == card.id }
+        if let index, cards[index].updatedAt > card.updatedAt { return }
+        if cause == .linkMetadata, applyMetadataIfPossible(card, at: index) { return }
+
+        pendingUpdates.record(card, cause: cause, query: currentQueryFilter.query)
+        reloadCards(reason: .preserveSelection)
+        if cause == .capture { refreshSourceApps() }
+    }
+
+    func imageTextIndexChanged() {
+        guard focusState.isVisible else { return }
+        let filter = currentQueryFilter
+        guard filter.query != nil, filter.kinds.isEmpty || filter.kinds.contains(.image) else { return }
+        reloadCards(reason: .preserveSelection)
     }
 
     public func engineDidChangeHistory() {
-        guard focusState.isVisible, writeTask == nil, !clearingHistory else { return }
-        refreshPinboards()
-        reloadCards()
-        refreshSourceApps()
+        if focusState.isVisible, writeTask == nil, !clearingHistory {
+            refreshPinboards()
+            // History changes can invalidate a preview. A capture or title update
+            // alone can merely move a card out of the current filter.
+            pendingUpdates.historyChanged = true
+            reloadCards(reason: .preserveSelection)
+            refreshSourceApps()
+        }
     }
 
     private func perform(_ effect: PanelEffect) {
@@ -552,10 +679,15 @@ public final class PanelViewModel: EngineEventReceiver {
         case let .paste(id, plainText):
             pasteCard(id: id, plainText: plainText)
         case let .openPreview(id):
+            arrivals.clear()
             if let card = cards.first(where: { $0.id == id }) {
+                preview = PreviewSnapshot(cards: cards)
                 onRequestPreview(card)
             }
         case .closePreview:
+            let latest = preview?.latestCaptureID
+            preview = nil
+            dispatch(.reconcileCards(resetToFirst: false, capturedID: latest))
             onClosePreview()
         case let .switchDeck(deck):
             switchDeck(deck)
@@ -653,6 +785,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func projectWrites() {
+        let selected = focusState.selectedCardID
         if writes.isEmpty {
             projected = nil
         } else {
@@ -661,7 +794,10 @@ public final class PanelViewModel: EngineEventReceiver {
             projected = result
         }
         if isCurrentPageReady {
-            dispatch(.reconcileCards(resetToFirst: false))
+            // Local edits can remove the selection deliberately. Passive
+            // refreshes must never retarget Return to a different search hit.
+            let removed = selected.map { id in !cards.contains { $0.id == id } } ?? false
+            dispatch(.reconcileCards(resetToFirst: removed))
         }
     }
 
@@ -765,6 +901,10 @@ public final class PanelViewModel: EngineEventReceiver {
         guard let card = cards.first(where: { $0.id == id }) else { return }
         let retained = (boardID != nil && card.inHistory) || card.pinboardIds.contains { $0 != boardID }
         enqueue(.removeReference(id: id, boardID: boardID, requireRetained: retained))
+        if !cards.contains(where: { $0.id == id }) {
+            pendingUpdates.remove(id: id)
+            arrivals.remove(id: id)
+        }
     }
 
     func renameCard(id: String, title: String?) {

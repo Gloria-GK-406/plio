@@ -86,6 +86,7 @@ public final class AppCoordinator {
     lazy var clearHistory = HistoryClearAction(panel: panelViewModel, clear: { [engine] in
         try await engine.clearHistoryOffMain()
     }, onError: Self.presentError)
+    private let imageTextWorker: ImageTextWorker
     private let monitor: ClipboardMonitor
     private let eventForwarder: EngineEventForwarder
     public var onShowPanel: () -> Void = {}
@@ -109,14 +110,17 @@ public final class AppCoordinator {
         engine = try PasteEngine.open(dataDir: dataDirectory.path, deviceId: DataDirectory.deviceID(in: dataDirectory),
                                       eventListener: forwarder)
         icons = AppIconCache(dataDirectory: dataDirectory)
-        monitor = try ClipboardMonitor(board: board, engine: engine, icons: icons,
-                                       settings: engine.getSettings(), paused: engine.isCapturePaused())
+        let initial = try engine.monitorState()
+        monitor = ClipboardMonitor(board: board, engine: engine, icons: icons,
+                                   settings: initial.settings, paused: initial.paused)
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
         let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
         let pasteExecutor = executor
         panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) { id, plainText, target, isCurrent, dismiss in
             try await pasteExecutor.paste(id: id, asPlainText: plainText, target: target, isCurrent: isCurrent, dismiss: dismiss)
         }
+        imageTextWorker = ImageTextWorker(initialRevision: initial.imageTextRevision, indexBatch: backend.indexImageTextBatch,
+                                          onIndexChanged: panelViewModel.imageTextIndexChanged)
         forwarder.attach(panelViewModel)
         onShowSettings = { [weak self] in self?.showSettings() }
         onShowPanel = { [weak self] in self?.togglePanel() }
@@ -128,6 +132,10 @@ public final class AppCoordinator {
             guard let self else { return }
             do { try executor.copyText(text) }
             catch { panelViewModel.presentHUD(.init(message: "无法写入剪贴板")) }
+        }
+        monitor.onStateRead = { [weak self] state in
+            self?.settingsWindow?.model.observeImageTextSearch(state.settings.imageTextSearch)
+            self?.imageTextWorker.poll(state)
         }
         monitor.onItemCaptured = { [weak panelViewModel] _, bundleID in
             panelViewModel?.notifyAppIconCached(bundleID: bundleID)
@@ -176,6 +184,7 @@ public final class AppCoordinator {
     }
 
     private func applySettings(_ settings: Settings) {
+        if !settings.imageTextSearch { imageTextWorker.cancel() }
         monitor.updateSettings(settings)
         panelViewModel.applySettings(settings)
         panel?.applySettings(settings)
@@ -207,6 +216,7 @@ public final class AppCoordinator {
     }
 
     private func reflectPause(_ paused: Bool) {
+        if paused { imageTextWorker.cancel() }
         monitor.observePause(paused)
         status?.update(paused: paused)
         panelViewModel.setPaused(paused)
@@ -226,6 +236,7 @@ public final class AppCoordinator {
     }
 
     public func stop() {
+        imageTextWorker.cancel()
         monitor.stop()
         settingsWindow?.close()
         settingsWindow = nil

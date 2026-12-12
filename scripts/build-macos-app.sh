@@ -18,14 +18,15 @@ swift build --package-path apps/macos -c release --product PasteApp
 products=$(swift build --package-path apps/macos -c release --show-bin-path)
 
 mkdir -p dist
-tmp=$(mktemp -d dist/.paste-build.XXXXXXXX)
+# The asset compiler can reuse a working directory from a different checkout.
+tmp=$(mktemp -d "$PWD/dist/.paste-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 staged="$tmp/Paste.app"
 bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$products/PasteApp" "$bundle/MacOS/PasteApp"
 install -m 644 apps/macos/Sources/PasteMacCore/Sounds/{Copy,Paste}.aiff "$bundle/Resources/"
-if ! xcrun actool assets/Paste.icon \
+if ! xcrun actool "$PWD/assets/Paste.icon" \
     --compile "$bundle/Resources" \
     --output-format human-readable-text \
     --notices --warnings --errors \

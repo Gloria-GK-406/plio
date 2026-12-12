@@ -6,7 +6,7 @@ import class SwiftUI.NSHostingView
 import Synchronization
 import Testing
 
-private func makeCard(
+func makeCard(
     id: String,
     kind: ItemKind = .text,
     preview: String = "sample",
@@ -364,7 +364,7 @@ private final class TrackingReceiver: EngineEventReceiver {
     var updatedIDs: [String] = []
     var historyChanges = 0
 
-    func engineDidUpdateItem(_ card: CardSummary) {
+    func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause) {
         updatedIDs.append(card.id)
     }
 
@@ -485,7 +485,7 @@ private final class TrackingReceiver: EngineEventReceiver {
     // Metadata-only update replaces card in place without changing order
     var updated = linkCard
     updated.metadata = .link(domain: "swift.org", path: "/", title: "Swift.org", faviconBlobHash: nil)
-    vm.engineDidUpdateItem(updated)
+    vm.engineDidUpdateItem(updated, cause: .linkMetadata)
     #expect(vm.cards.first?.id == linkCard.id)
     #expect(vm.cards.first?.metadata == updated.metadata)
     try #require(vm.cards.count == 46)
@@ -568,7 +568,7 @@ func waitUntil(timeout: Duration = .seconds(3), sourceLocation: SourceLocation =
     #expect(vm.scrollTarget?.cardID == cardB.id)
 }
 
-private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
+final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     enum Failure: Error { case simulatedFailure }
 
     private let state = Mutex<(
@@ -576,6 +576,7 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
         waiting: [CheckedContinuation<CardPage, Never>],
         detailWaiting: [CheckedContinuation<ItemDetail, Never>]
     )>(([], [], []))
+    let requestedFilters = Mutex<[QueryFilter]>([])
     let holdQueries = Mutex(false)
     let holdDetails = Mutex(false)
     let failNextQuery = Mutex(false)
@@ -605,6 +606,7 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     }
 
     func queryCards(filter: QueryFilter) async throws -> CardPage {
+        requestedFilters.withLock { $0.append(filter) }
         if failNextQuery.withLock({ let flag = $0; $0 = false; return flag }) {
             throw Failure.simulatedFailure
         }
@@ -927,7 +929,7 @@ func externalOverlayClickKeepsPanelSession(showsInCapture: Bool) async throws {
 }
 
 @MainActor
-private func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
+func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     window?.contentView?.layoutSubtreeIfNeeded()
     CATransaction.flush()
@@ -1137,7 +1139,7 @@ private func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = n
     #expect(controller.hudFrame.minY >= controller.panelFrame.maxY)
 }
 
-private final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
+final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     private let underlying: PasteEngineBackend
     private let state = Mutex<(
         holdNextFirstPage: Bool,
@@ -1597,6 +1599,8 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
         ))
         let point = window.convertPoint(toScreen: NSPoint(x: x, y: y))
         event.location = CGPoint(x: point.x, y: primaryScreen.frame.maxY - point.y)
+        // Synthesized line events inherit held keys. Shift would turn vertical deltas into horizontal ones.
+        event.flags = []
         window.sendEvent(try #require(NSEvent(cgEvent: event)))
     }
 

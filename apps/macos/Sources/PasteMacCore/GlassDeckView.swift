@@ -392,7 +392,21 @@ struct GlassDeckView: View {
 
     @ViewBuilder
     private func deckContent(_ page: DeckPage) -> some View {
-        switch page.emptyState {
+        let empty = viewModel.deckCards.isEmpty ? page.emptyState : .none
+        ZStack {
+            DeckCardStrip(viewModel: viewModel, page: page)
+                .allowsHitTesting(empty == .none)
+                .accessibilityHidden(empty != .none)
+            emptyContent(page, state: empty)
+                .transition(.opacity)
+                .zIndex(1)
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: viewModel.arrivals.revision)
+    }
+
+    @ViewBuilder
+    private func emptyContent(_ page: DeckPage, state: PanelEmptyState) -> some View {
+        switch state {
         case .noHistory:
             if case let .pinboard(id) = page.scope,
                let board = viewModel.pinboards.first(where: { $0.id == id }) {
@@ -407,7 +421,7 @@ struct GlassDeckView: View {
         case .noSearchResults:
             noSearchResultsView
         case .none:
-            DeckCardStripView(viewModel: viewModel, page: page)
+            EmptyView()
         }
     }
 
@@ -461,82 +475,6 @@ struct GlassDeckView: View {
             .background(Color.accentColor.opacity(0.14), in: Capsule())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct DeckCardStripView: View {
-    let viewModel: PanelViewModel
-    let page: DeckPage
-
-    @State private var geometryOwner = UUID()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let displayedCards = viewModel.canReorderActivePinboard && page.deck == viewModel.activeDeck
-            ? viewModel.dragCoordinator.displayedCards(page.cards, id: \.id)
-            : page.cards
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
-                    ForEach(Array(displayedCards.enumerated()), id: \.element.id) { index, card in
-                        cardRow(card: card, index: index)
-                    }
-                }
-                .animation(
-                    reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.10),
-                    value: viewModel.dragCoordinator.reorderTargetIndex
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-            }
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { rect in
-                viewModel.dragCoordinator.updateCardStripViewport(rect, owner: geometryOwner)
-            }
-            .onChange(of: viewModel.scrollTarget) { _, target in
-                guard let target else { return }
-                if reduceMotion {
-                    proxy.scrollTo(target.cardID, anchor: .center)
-                } else {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        proxy.scrollTo(target.cardID, anchor: .center)
-                    }
-                }
-            }
-        }
-        .onAppear {
-            viewModel.dragCoordinator.activateCardOwner(geometryOwner)
-        }
-        .onDisappear {
-            viewModel.dragCoordinator.clearCardOwner(geometryOwner)
-        }
-    }
-
-    private func cardRow(card: CardSummary, index: Int) -> some View {
-        let staggerDelay = Double(min(index, 10)) * 0.018
-        return GlassCardView(
-            card: card,
-            pageVersion: page.version,
-            model: viewModel,
-            shortcutNumber: index < 9 ? index + 1 : nil,
-            revealDelay: staggerDelay,
-            fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
-        )
-        .modalAnchor(.card(card.id))
-        .onGeometryChange(for: CardSlotGeometry.self) { [index] proxy in
-            CardSlotGeometry(slotIndex: index, frame: proxy.frame(in: .named("deck")))
-        } action: { slot in
-            viewModel.dragCoordinator.updateCardSlot(slot, for: card.id, owner: geometryOwner)
-        }
-        .id(card.id)
-        .onAppear {
-            if page.version == viewModel.displayedPage?.version {
-                viewModel.loadMoreIfNeeded(nearCardID: card.id)
-            }
-        }
-        .onDisappear {
-            viewModel.dragCoordinator.updateCardSlot(nil, for: card.id, owner: geometryOwner)
-        }
     }
 }
 
