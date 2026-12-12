@@ -34,21 +34,6 @@ pub(crate) fn phrase(term: &str) -> String {
 
 const INSERT: &str = "INSERT INTO image_text_fts(rowid, terms) VALUES (?,?)";
 
-pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> Result<()> {
-    let mut read = tx.prepare(
-        "SELECT seq, substr(search_text,length(preview_text)+2) FROM items
-         WHERE kind='image' AND image_text_state='indexed' AND deleted_at IS NULL",
-    )?;
-    let mut insert = tx.prepare(INSERT)?;
-    let rows = read.query_map([], |row| <(i64, String)>::try_from(row))?;
-    for row in rows {
-        let (seq, body) = row?;
-        insert.execute((seq, tokens(&body)))?;
-    }
-    tx.execute("UPDATE items SET search_text=preview_text WHERE kind='image' AND image_text_state='indexed'", [])?;
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 pub struct ImageTextJob {
     pub id: String,
@@ -208,7 +193,7 @@ impl PasteEngine {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queries_remain_compatible_with_version_six_tokens() {
+    fn queries_match_persisted_ocr_terms() {
         // Persisted terms must remain readable even when both encoder and query change.
         assert_eq!(super::phrase("a"), "\"62 \"");
         assert_eq!(

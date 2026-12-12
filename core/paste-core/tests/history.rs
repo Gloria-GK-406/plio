@@ -986,50 +986,23 @@ fn normalized_body_index_obeys_byte_limit_after_case_expansion() {
 }
 
 #[test]
-fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
+fn vacuum_preserves_fts_identity_after_deletions() {
     let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let insert = |text| inserted(e.ingest(snapshot(text, "Editor")).unwrap()).id;
+    let first = insert("first entry");
+    let second = insert("deleted second");
+    let third = insert("third entry");
+    e.delete_item(&second).unwrap();
     let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("fixtures/schema_v1.sql"))
+    db.execute("DELETE FROM items WHERE id=?", [&first])
         .unwrap();
-    db.execute(
-        "UPDATE config SET settings='{\"sound_enabled\":true}', paused_until=123",
-        [],
-    )
-    .unwrap();
-    for (n, text) in [
-        (5, "first entry"),
-        (17, "deleted second"),
-        (31, "third entry"),
-    ] {
-        db.execute("INSERT INTO items(rowid,id,kind,fingerprint,preview_text,search_text,meta_json,inline_text,source_app_id,source_app_name,byte_size,created_at,updated_at,deleted_at,origin_device_id)
-            VALUES (?1,?2,'text',randomblob(32),?2,?2,'{\"kind\":\"text\",\"characters\":11,\"lines\":1,\"rich_format\":null}',?2,'app','App',11,1,2,?3,'old')", rusqlite::params![n,text,(n == 17).then_some(3)]).unwrap();
-    }
-    let e = PasteEngine::open(dir.path(), "new", None).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        7
-    );
-    assert!(e.get_settings().unwrap().sound_enabled);
-    assert_eq!(
-        db.query_row("SELECT paused_until FROM config", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        123
-    );
-    assert_eq!(
-        db.query_row("SELECT seq FROM items WHERE deleted_at=3", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        17
-    );
-    db.execute("DELETE FROM items WHERE seq=5", []).unwrap();
     db.execute_batch("VACUUM").unwrap();
-    assert_eq!(search(&e, "third")[0].id, "third entry");
+    assert_eq!(search(&e, "third")[0].id, third);
     assert!(search(&e, "first").is_empty());
     assert!(search(&e, "second").is_empty());
     assert_eq!(
-        e.load_item_detail("third entry").unwrap(),
+        e.load_item_detail(&third).unwrap(),
         ItemDetail::Text {
             text: "third entry".into(),
             rich: None
@@ -1153,43 +1126,6 @@ fn committed_gc_changes_notify_even_when_blob_root_is_unreadable() {
             0
         );
     }
-}
-
-#[test]
-fn migrates_v2_search_text_to_exclude_source_app_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("fixtures/schema_v3.sql"))
-        .unwrap();
-    for (id, body, metadata) in [
-        (
-            "text",
-            "alpha payload\nt3 code",
-            r#"{"kind":"text","characters":13,"lines":1,"rich_format":null}"#,
-        ),
-        (
-            "link",
-            "https://example.org/guide\nt3 code\nawesome title",
-            r#"{"kind":"link","domain":"example.org","path":"/guide","title":"Awesome Title"}"#,
-        ),
-    ] {
-        db.execute("INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,byte_size,created_at,updated_at,origin_device_id)
-            VALUES (?1,?1,randomblob(32),'',?2,?3,'t3 code','T3 Code',13,1,1,'old')", rusqlite::params![id,body,metadata]).unwrap();
-    }
-    db.execute_batch("PRAGMA user_version=2;").unwrap();
-    drop(db);
-
-    let reopened = PasteEngine::open(dir.path(), "device", None).unwrap();
-    assert!(search(&reopened, "t3 code").is_empty());
-    assert_eq!(search(&reopened, "alpha").len(), 1);
-    assert_eq!(search(&reopened, "awesome title")[0].id, "link");
-    let by_app = reopened
-        .query_cards(QueryFilter {
-            source_app_ids: vec!["t3 code".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(by_app.items.len(), 2);
 }
 
 #[test]
@@ -1343,92 +1279,42 @@ fn protected_removal_checks_the_last_reference_at_commit() {
 }
 
 #[test]
-fn pinboard_v4_and_v5_keep_order_hidden_items_and_unicode_titles() {
-    for version in [4, 5] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-        db.execute_batch(include_str!("../src/schema.sql")).unwrap();
-        db.execute_batch(r#"
-            INSERT INTO items (id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,byte_size,created_at,updated_at,history_removed_at,custom_title,origin_device_id)
-            SELECT value,'text',randomblob(32),value,value,'{"kind":"text","characters":1,"lines":1,"rich_format":null}',
-            'app','App',1,1,1,CASE WHEN value='a' THEN 2 END,'İx','mac' FROM json_each('["a","b"]');
-            INSERT INTO pinboards VALUES('group','资料','blue',0,1,1);
-            INSERT INTO pinboard_items VALUES('group','a',0,1),('group','b',1,2);"#).unwrap();
-        // v4 indexed the display title, v5 its lowercase expansion.
-        db.create_scalar_function(
-            "paste_normalize",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            move |ctx| {
-                let title = ctx.get::<String>(0)?;
-                Ok(if version == 4 {
-                    title
-                } else {
-                    title.to_lowercase()
-                })
-            },
-        )
-        .unwrap();
-        db.execute_batch(include_str!("../src/search.sql")).unwrap();
-        db.pragma_update(None, "user_version", version).unwrap();
-        let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            7
-        );
-        assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
-        let hits = search(&e, "İx");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "b");
-        assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
-        let group = e
-            .query_cards(QueryFilter {
-                scope: QueryScope::Pinboard { id: "group".into() },
-                query: Some("İx".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(
-            group
-                .items
-                .iter()
-                .map(|c| c.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-        e.rename_item("b", None).unwrap();
-        assert!(search(&e, "İx").is_empty());
-        e.rename_item("b", Some("İstanbul".into())).unwrap();
-        assert_eq!(search(&e, "İstanbul").len(), 1);
-    }
-}
-
-#[test]
-fn unknown_fork_rolls_back_migration() {
+fn reopening_preserves_manual_order_hidden_items_and_normalized_titles() {
     let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("fixtures/schema_v3.sql"))
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let a = inserted(e.ingest(snapshot("first", "Editor")).unwrap()).id;
+    let b = inserted(e.ingest(snapshot("second", "Editor")).unwrap()).id;
+    let order = [a, b];
+    let board = e
+        .create_pinboard_with_items("资料", PinboardColor::Blue, &order)
         .unwrap();
-    db.execute_batch(
-        "ALTER TABLE items ADD COLUMN history_removed_at INTEGER; PRAGMA user_version=5;",
-    )
-    .unwrap();
-    assert!(PasteEngine::open(dir.path(), "mac", None).is_err());
+    for id in &order {
+        e.rename_item(id, Some("İx".into())).unwrap();
+    }
+    e.delete_item(&order[0]).unwrap();
+    drop(e);
+
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    assert_eq!(e.list_pinboards().unwrap()[0].item_count, 2);
+    let hits = search(&e, "İx");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, order[1]);
+    assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
+    let group = e
+        .query_cards(QueryFilter {
+            scope: QueryScope::Pinboard { id: board.id },
+            query: Some("İx".into()),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(
-        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        5
+        group.items.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+        order
     );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='items_fts'",
-            [],
-            |row| row.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
+    e.rename_item(&order[1], None).unwrap();
+    assert!(search(&e, "İx").is_empty());
+    e.rename_item(&order[1], Some("İstanbul".into())).unwrap();
+    assert_eq!(search(&e, "İstanbul").len(), 1);
 }
 
 #[test]
@@ -1587,23 +1473,10 @@ fn board_order_membership_pagination_and_reingest() {
 }
 
 #[test]
-fn v3_migration_backfills_only_live_rows_and_expiry_protects_pinned_blobs() {
+fn expiry_protects_pinned_blobs_until_the_last_membership_is_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
-    db.execute_batch(include_str!("fixtures/schema_v3.sql"))
-        .unwrap();
-    for (id, deleted) in [("live", None), ("dead", Some(2))] {
-        db.execute("INSERT INTO items(id,kind,fingerprint,preview_text,search_text,meta_json,source_app_id,source_app_name,byte_size,created_at,updated_at,deleted_at,origin_device_id)
-            VALUES (?1,'text',randomblob(32),?1,?1,'{\"kind\":\"text\",\"characters\":4,\"lines\":1,\"rich_format\":null}','app','App',4,1,1,?2,'old')",rusqlite::params![id,deleted]).unwrap();
-    }
     let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
-    assert_eq!(search(&e, "live")[0].id, "live");
-    assert!(search(&e, "dead").is_empty());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM items_fts", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
     let data = "payload".repeat(25000);
     let card = inserted(e.ingest(snapshot(&data, "Mail")).unwrap());
     let b = e.create_pinboard("永久", PinboardColor::Green).unwrap();

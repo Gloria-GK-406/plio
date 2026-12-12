@@ -12,7 +12,7 @@ struct PresentationErrorTests {
             NSLocalizedDescriptionKey: Self.diagnostic
         ])
         for error: any Error in [Self.internalError, foreign, PasteError.Io(message: Self.diagnostic)] {
-            for operation: PresentationError.Operation in [.readSettings, .saveSettings, .shortcut, .imageSearch,
+            for operation: PresentationError.Operation in [.openDatabase, .readSettings, .saveSettings, .shortcut, .imageSearch,
                                                             .clearHistory, .capture, .webPreview] {
                 let presented = PresentationError(error, during: operation)
                 #expect(presented.localizedDescription == operation.rawValue)
@@ -22,6 +22,12 @@ struct PresentationErrorTests {
             let batch = PanelEdit.batch(ids: ["a", "b"], action: .deletePermanently)
             #expect(batch.failureNotice(for: error).message == "未能删除卡片，请重试")
         }
+    }
+
+    @Test func unsupportedDatabaseExplainsHowToAccessTheOriginalData() {
+        let error = PasteError.UnsupportedSchema(message: Self.diagnostic)
+        let presented = PresentationError(error, during: .openDatabase)
+        #expect(presented.localizedDescription == "当前版本的 Paste 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。")
     }
 
     @Test func actionableHintsComeFromKnownConditions() {

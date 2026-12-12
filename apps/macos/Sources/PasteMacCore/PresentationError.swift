@@ -7,6 +7,7 @@ import PasteCoreBridge
 /// database diagnostics and implementation details.
 struct PresentationError: LocalizedError {
     enum Operation: String {
+        case openDatabase = "无法打开剪贴板数据库，请检查数据目录和访问权限。"
         case readSettings = "无法读取设置，请稍后重试。"
         case saveSettings = "未能保存设置，请重试。"
         case shortcut = "未能保存快捷键，请重试。"
@@ -22,6 +23,8 @@ struct PresentationError: LocalizedError {
     init(_ error: any Error, during operation: Operation) {
         Logger.paste.error("\(operation.rawValue, privacy: .public) \(String(reflecting: error), privacy: .private)")
         switch error {
+        case PasteError.UnsupportedSchema:
+            message = "当前版本的 Paste 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。"
         case let shortcut as HotkeyShortcut.Failure:
             message = shortcut.errorDescription ?? operation.rawValue
         case let settings as SettingsFailure:

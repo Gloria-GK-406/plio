@@ -10,8 +10,7 @@ use rusqlite::{
 use std::{collections::HashSet, path::Path};
 
 const DATABASE: &str = "paste.sqlite3";
-
-const SCHEMA: &str = concat!(include_str!("schema.sql"), "\n", include_str!("search.sql"));
+const SCHEMA_VERSION: i64 = 7;
 
 pub(crate) fn open_reader(dir: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(dir.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -21,12 +20,12 @@ pub(crate) fn open_reader(dir: &Path) -> Result<Connection> {
 
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
     let mut db = Connection::open(dir.join(DATABASE))?;
-    db.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
-    )?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
     db.set_transaction_behavior(TransactionBehavior::Immediate);
     register_functions(&db)?;
     initialize_schema(&mut db)?;
+    // WAL changes the database header, so only enable it after accepting the schema.
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     Ok(db)
 }
 
@@ -51,174 +50,42 @@ fn register_functions(db: &Connection) -> Result<()> {
 fn initialize_schema(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 7 {
-        migrate_schema(&tx, version)?;
-        validate_schema(&tx)?;
-        tx.execute_batch("PRAGMA user_version=7;")?;
+    let empty = "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)";
+    match version {
+        SCHEMA_VERSION => (),
+        // A zero version alone cannot distinguish a new file from unversioned data.
+        0 if tx.query_row(empty, [], |r| r.get(0))? => {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        _ => return Err(PasteError::UnsupportedSchema(version)),
     }
+    validate_schema(&tx)?;
     Ok(tx.commit()?)
 }
 
 fn validate_schema(tx: &Transaction<'_>) -> Result<()> {
-    // Validate both sides before marking the transaction complete, including
-    // structures reused without a rebuild on their respective branches.
     tx.prepare(
         "SELECT p.id,p.name,p.color,p.position,p.created_at,p.updated_at,
-                    pi.item_id,pi.position,pi.added_at FROM pinboards p
-                    JOIN pinboard_items pi ON p.id=pi.pinboard_id",
+                pi.item_id,pi.position,pi.added_at,i.history_removed_at,i.custom_title
+         FROM pinboards p JOIN pinboard_items pi ON p.id=pi.pinboard_id
+         JOIN items i ON i.id=pi.item_id",
     )?;
-    tx.prepare("SELECT search_text,custom_title FROM items_fts")?;
-    tx.prepare("SELECT image_text_revision FROM config")?;
-    tx.prepare("SELECT terms FROM image_text_fts")?;
+    tx.prepare("SELECT search_text,custom_title FROM items_fts WHERE items_fts MATCH ?")?;
+    tx.prepare("SELECT terms FROM image_text_fts WHERE image_text_fts MATCH ?")?;
     tx.prepare(image_text::NEXT_JOB_SQL)?;
-    Ok(())
-}
-
-// v4 and v5 were independently assigned on the pinboard and OCR branches.
-// Resolve the fork once, in the migration transaction. All runtime queries use v7.
-fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    match version {
-        0 => tx.execute_batch(SCHEMA)?,
-        1 => migrate_v1(tx)?,
-        2 | 3 => migrate_existing_items(tx, version)?,
-        4..=6 => return upgrade_fork(tx, version),
-        _ => {
-            return Err(PasteError::Storage(format!(
-                "unsupported schema version {version}"
-            )));
-        }
-    }
-    install_ocr(tx)
-}
-
-fn upgrade_fork(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    if is_legacy_ocr(tx, version)? {
-        return upgrade_from_ocr(tx, version);
-    }
-    // Pinboard v4 indexed the display title without Unicode normalization.
-    if version == 4 {
-        drop_legacy_fts(tx)?;
-        tx.execute_batch(include_str!("search.sql"))?;
-    }
-    install_ocr(tx)
-}
-
-fn install_ocr(tx: &Transaction<'_>) -> Result<()> {
-    Ok(tx.execute_batch(concat!(
-        include_str!("schema_v4.sql"),
-        "\n",
-        include_str!("schema_v5.sql")
-    ))?)
-}
-
-fn upgrade_from_ocr(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    migrate_existing_items(tx, version)?;
-    match version {
-        4 => {
-            tx.execute_batch(include_str!("schema_v5.sql"))?;
-            image_text::migrate_v4(tx)?;
-        }
-        // The old contentless v5 tokens cannot be decoded. Requeue only those images.
-        5 => image_text::reset_index(tx)?,
-        _ => (),
-    }
-    Ok(())
-}
-
-fn is_legacy_ocr(tx: &Transaction<'_>, version: i64) -> Result<bool> {
-    let (boards, ocr): (i64, i64) = tx.query_row(
-        "SELECT sum(name IN ('history_removed_at','custom_title')),
-         sum(name IN ('image_text_state','image_generation','image_text_retry_at'))
-         FROM pragma_table_info('items')",
+    monitor_state(tx, now()?)?;
+    // Missing triggers would silently leave stale entries in the search indexes.
+    let triggers_present: bool = tx.query_row(
+        "SELECT count(*)=5 FROM sqlite_schema WHERE type='trigger' AND tbl_name='items'
+         AND name IN ('items_insert','items_update','items_delete','image_text_delete','image_text_purge')",
         [],
-        |row| row.try_into(),
+        |r| r.get(0),
     )?;
-    match (version, boards, ocr) {
-        (4 | 5, 2, 0) => Ok(false),
-        (4, 0, 2) | (5 | 6, 0, 3) => Ok(true),
-        _ => Err(PasteError::Storage(format!(
-            "unknown schema layout for version {version}"
-        ))),
-    }
-}
-
-fn migrate_existing_items(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    drop_legacy_fts(tx)?;
-    tx.execute_batch(
-        "ALTER TABLE items ADD COLUMN history_removed_at INTEGER;
-        ALTER TABLE items ADD COLUMN custom_title TEXT;
-        UPDATE items SET history_removed_at=deleted_at WHERE deleted_at IS NOT NULL;",
-    )?;
-    if version == 2 {
-        migrate_v2(tx)?;
-    }
-    Ok(tx.execute_batch(SCHEMA)?)
-}
-
-fn drop_legacy_fts(tx: &Transaction<'_>) -> Result<()> {
-    Ok(tx.execute_batch(
-        "DROP TRIGGER items_insert; DROP TRIGGER items_update;
-        DROP TRIGGER items_delete; DROP TABLE items_fts;",
-    )?)
-}
-
-fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
-    drop_legacy_fts(tx)?;
-    tx.execute_batch(
-        "DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
-                ALTER TABLE items RENAME TO items_v1;",
-    )?;
-    tx.execute_batch(SCHEMA)?;
-    copy_v1_items(tx)?;
-    migrate_v2(tx)
-}
-
-fn copy_v1_items(tx: &Transaction<'_>) -> Result<()> {
-    // Preserve all v1 columns, including tombstones.
-    tx.execute_batch("INSERT INTO items (seq, id, kind, fingerprint, preview_text, search_text,
-                meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash,
-                source_app_id, source_app_name, byte_size, created_at, updated_at, deleted_at, history_removed_at, origin_device_id)
-                SELECT rowid, id, kind, fingerprint, preview_text, search_text, meta_json, inline_text,
-                payload_blob_hash, rich_payload_blob_hash, thumb_blob_hash, source_app_id, source_app_name,
-                byte_size, created_at, updated_at, deleted_at, deleted_at, origin_device_id FROM items_v1;
-                DROP TABLE items_v1;")?;
-    Ok(())
-}
-
-/// Remove legacy `source_app_name` segments from `search_text` so free-text queries
-/// match item content only, while source app filtering uses explicit `source_app_ids`.
-fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
-    let rows: Vec<(i64, String, String, Option<String>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT seq, search_text, source_app_name, json_extract(meta_json, '$.title') FROM items",
-        )?;
-        stmt.query_map([], |row| row.try_into())?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let mut update = tx.prepare("UPDATE items SET search_text = ? WHERE seq = ?")?;
-    for (seq, search_text, app_name, title) in rows {
-        let cleaned = strip_legacy_app_from_search(&search_text, &app_name, title.as_deref());
-        if cleaned != search_text {
-            update.execute(params![cleaned, seq])?;
-        }
+    if !triggers_present {
+        return Err(PasteError::Storage("missing search triggers".into()));
     }
     Ok(())
-}
-
-fn strip_legacy_app_from_search(search_text: &str, app_name: &str, title: Option<&str>) -> String {
-    let normalized_app = capture::normalize(app_name);
-    if let Some(title) = title {
-        let normalized_title = capture::normalize(title);
-        let legacy_suffix = format!("\n{normalized_app}\n{normalized_title}");
-        if let Some(prefix) = search_text.strip_suffix(&legacy_suffix) {
-            return searchable(prefix.to_string(), Some(title));
-        }
-    }
-    let legacy_tail = format!("\n{normalized_app}");
-    if let Some(prefix) = search_text.strip_suffix(&legacy_tail) {
-        return prefix.to_string();
-    }
-    search_text.to_string()
 }
 
 pub(crate) fn settings(db: &Connection) -> Result<Settings> {
@@ -590,6 +457,86 @@ pub(crate) fn live_blob_hashes(db: &Connection) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_database_starts_at_v7_and_reopens_without_rebuilding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE);
+        let db = open(dir.path()).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        db.execute("UPDATE config SET paused_until=123 WHERE id=1", [])
+            .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let reopened = open(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("SELECT paused_until FROM config", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            123
+        );
+        drop(reopened);
+        assert!(std::fs::read(path).unwrap() == before);
+    }
+
+    #[test]
+    fn unversioned_data_and_unsupported_versions_are_rejected_without_writes() {
+        for version in [0, 1, 2, 3, 4, 5, 6, 8, -1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE);
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE existing(data TEXT); INSERT INTO existing VALUES('keep');",
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                matches!(open(dir.path()), Err(PasteError::UnsupportedSchema(found)) if found == version),
+                "unexpected result for version {version}"
+            );
+            assert!(
+                std::fs::read(path).unwrap() == before,
+                "modified version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_v7_is_rejected_without_repairing_or_resetting_it() {
+        for ddl in [
+            "DROP TABLE pinboard_items",
+            "DROP TABLE items_fts",
+            "DROP TABLE image_text_fts",
+            "DROP INDEX image_text_pending",
+            "DROP INDEX image_text_retries",
+            "DROP TRIGGER items_insert",
+            "DROP TRIGGER image_text_purge",
+            "DELETE FROM config",
+            "UPDATE config SET settings='invalid'",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE);
+            let db = open(dir.path()).unwrap();
+            db.execute_batch(ddl).unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                open(dir.path()).is_err(),
+                "accepted incomplete schema after {ddl}"
+            );
+            assert!(
+                std::fs::read(path).unwrap() == before,
+                "modified schema after {ddl}"
+            );
+        }
+    }
 
     #[test]
     fn failed_compaction_still_sweeps_orphans_and_notifies_after_clear() {

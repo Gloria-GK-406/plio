@@ -348,4 +348,5 @@ enum PasteError {
     InvalidInput(String),
     Storage(String),
     Io(std::io::Error),
+    UnsupportedSchema(i64),
 }

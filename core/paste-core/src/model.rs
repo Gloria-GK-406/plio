@@ -482,6 +482,8 @@ pub enum PasteError {
     Storage(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("unsupported database schema version {0}")]
+    UnsupportedSchema(i64),
 }
 impl From<rusqlite::Error> for PasteError {
     fn from(e: rusqlite::Error) -> Self {

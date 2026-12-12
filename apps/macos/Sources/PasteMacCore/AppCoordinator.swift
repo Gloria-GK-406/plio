@@ -205,6 +205,14 @@ public final class AppCoordinator {
         settingsWindow?.show()
     }
 
+    public static func reportStartupFailure(_ error: any Error) {
+        guard error is PasteError else {
+            FileHandle.standardError.write(Data("Paste 启动失败：\(error)\n".utf8))
+            return
+        }
+        presentError(error, during: .openDatabase)
+    }
+
     static func presentError(_ error: any Error, during operation: PresentationError.Operation) {
         guard !(error is CancellationError) else { return }
         let presented = PresentationError(error, during: operation)
