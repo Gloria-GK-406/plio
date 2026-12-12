@@ -4,9 +4,12 @@ use crate::{
     query, *,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, functions::FunctionFlags,
+    named_params, params,
 };
 use std::{collections::HashSet, path::Path};
+
+const SCHEMA: &str = concat!(include_str!("schema.sql"), "\n", include_str!("search.sql"));
 
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
     let mut db = Connection::open(dir.join("paste.sqlite3"))?;
@@ -14,6 +17,20 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )?;
     db.set_transaction_behavior(TransactionBehavior::Immediate);
+    // Install on every connection before either FTS triggers or queries can run.
+    db.create_scalar_function(
+        "paste_normalize",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .as_deref()
+                .map(capture::normalize))
+        },
+    )?;
     initialize_schema(&mut db)?;
     Ok(db)
 }
@@ -26,12 +43,15 @@ fn initialize_schema(db: &mut Connection) -> Result<()> {
 }
 
 fn migrate_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    const SCHEMA: &str = include_str!("schema.sql");
     match version {
         0 => tx.execute_batch(SCHEMA)?,
         1 => migrate_v1(tx)?,
         2 | 3 => migrate_existing_items(tx, version)?,
-        4 => (),
+        4 => {
+            drop_legacy_fts(tx)?;
+            tx.execute_batch(include_str!("search.sql"))?;
+        }
+        5 => (),
         _ => {
             return Err(PasteError::Storage(format!(
                 "unsupported schema version {version}"
@@ -51,7 +71,7 @@ fn migrate_existing_items(tx: &Transaction<'_>, version: i64) -> Result<()> {
     if version == 2 {
         migrate_v2(tx)?;
     }
-    Ok(tx.execute_batch(include_str!("schema.sql"))?)
+    Ok(tx.execute_batch(SCHEMA)?)
 }
 
 fn drop_legacy_fts(tx: &Transaction<'_>) -> Result<()> {
@@ -67,7 +87,7 @@ fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
         "DROP INDEX items_recent; DROP INDEX items_kind_recent; DROP INDEX items_app_recent;
                 ALTER TABLE items RENAME TO items_v1;",
     )?;
-    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute_batch(SCHEMA)?;
     copy_v1_items(tx)?;
     migrate_v2(tx)
 }
@@ -136,6 +156,16 @@ pub(crate) struct CapturePolicy {
     pub clear_generation: i64,
     pub ignored: Option<IgnoreReason>,
     pub link_previews: bool,
+}
+
+impl CapturePolicy {
+    pub(crate) fn rejection_since(&self, generation: i64) -> Option<IgnoreReason> {
+        if self.clear_generation == generation {
+            self.ignored
+        } else {
+            Some(IgnoreReason::Empty)
+        }
+    }
 }
 
 pub(crate) fn capture_policy(
@@ -221,11 +251,14 @@ impl Previous {
         tx: &Transaction<'_>,
         blobs: &Blobs,
         s: &RawClipboardSnapshot,
-        prepared: Option<Prepared<'_>>,
+        prepared: Option<&Prepared<'_>>,
         now: i64,
     ) -> Result<IngestResult> {
         // Only images probe before preparation. Their indexed body is the dimension label.
-        let body = prepared.map_or_else(|| capture::indexed_body(&self.preview), |p| p.search);
+        let body = prepared.map_or_else(
+            || capture::indexed_body(&self.preview),
+            |p| p.search.clone(),
+        );
         let search = searchable(body, self.title.as_deref());
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
@@ -248,7 +281,14 @@ impl Previous {
 
 pub(crate) enum CaptureData<'a> {
     ExistingThumbnail(String),
-    Prepared(Prepared<'a>),
+    Prepared(&'a Prepared<'a>, BlobHashes),
+}
+
+#[derive(Default)]
+pub(crate) struct BlobHashes {
+    pub payload: Option<String>,
+    pub rich: Option<String>,
+    pub thumb: Option<String>,
 }
 
 pub(crate) fn thumbnail_hash(db: &Connection, hash: &blake3::Hash) -> Result<Option<String>> {
@@ -272,14 +312,14 @@ pub(crate) fn save(
     now: i64,
 ) -> Result<Option<IngestResult>> {
     let old = previous(tx, hash)?;
-    let item = match data {
+    let (item, hashes) = match data {
         CaptureData::ExistingThumbnail(hash) => {
             let Some(prior) = old.filter(|prior| prior.thumb.as_ref() == Some(&hash)) else {
                 return Ok(None);
             };
             return prior.bump(tx, blobs, s, None, now).map(Some);
         }
-        CaptureData::Prepared(item) => item,
+        CaptureData::Prepared(item, hashes) => (item, hashes),
     };
     if let Some(prior) = &old
         && !prior.image
@@ -290,7 +330,8 @@ pub(crate) fn save(
         .as_ref()
         .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
     let stamp = newest_time(tx, &id, now)?;
-    let card = item.write(tx, blobs, device, s, hash, (stamp, &id))?;
+    item.write(tx, hashes, device, s, hash, (stamp, &id))?;
+    let card = query::by_id(tx, blobs, &id)?;
     Ok(Some(match old {
         Some(previous) => previous.result(card),
         None => IngestResult::Inserted(card),
@@ -301,12 +342,12 @@ impl Prepared<'_> {
     fn write(
         &self,
         tx: &Transaction<'_>,
-        blobs: &Blobs,
+        blobs: BlobHashes,
         device: &str,
         s: &RawClipboardSnapshot,
         hash: &blake3::Hash,
         sort_key: (i64, &str),
-    ) -> Result<CardSummary> {
+    ) -> Result<()> {
         let (stamp, id) = sort_key;
         let sql = "INSERT INTO items (
         id, kind, fingerprint, preview_text, search_text, meta_json, inline_text, payload_blob_hash,
@@ -331,9 +372,9 @@ impl Prepared<'_> {
                 ":search": self.search,
                 ":meta": self.meta.to_string(),
                 ":inline": self.inline,
-                ":payload": blobs.put_optional(self.payload)?,
-                ":rich": blobs.put_optional(self.rich)?,
-                ":thumb": blobs.put_optional(self.thumb.as_deref())?,
+                ":payload": blobs.payload,
+                ":rich": blobs.rich,
+                ":thumb": blobs.thumb,
                 ":app": s.source_app_id,
                 ":name": s.source_app_name,
                 ":bytes": self.byte_size as i64,
@@ -341,7 +382,7 @@ impl Prepared<'_> {
                 ":device": device,
             },
         )?;
-        query::by_id(tx, blobs, id)
+        Ok(())
     }
 }
 
@@ -349,27 +390,18 @@ pub(crate) fn update_link(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     id: &str,
+    body: String,
     title: Option<String>,
     favicon: Option<String>,
 ) -> Result<CardSummary> {
-    let card = query::by_id(tx, blobs, id)?;
-    if card.kind != ItemKind::Link {
-        return Err(PasteError::InvalidInput("expected a link".into()));
-    }
-    if let Some(hash) = &favicon
-        && !blobs.path(hash)?.is_file()
-    {
-        return Err(PasteError::InvalidInput("favicon blob is missing".into()));
-    }
-    let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) = detail::load(tx, blobs, id)? else {
-        unreachable!("link metadata")
-    };
     let title = title.as_deref().map(capture::preview);
-    let search = searchable(capture::indexed_body(&url), title.as_deref());
+    let search = searchable(body, title.as_deref());
     let sql =
         "UPDATE items SET meta_json = json_set(meta_json, '$.title', ?, '$.favicon_blob_hash', ?),
-               search_text = ? WHERE id = ?";
-    tx.execute(sql, params![title, favicon, search, id])?;
+               search_text = ? WHERE id = ? AND kind='link' AND deleted_at IS NULL";
+    if tx.execute(sql, params![title, favicon, search, id])? == 0 {
+        return Err(PasteError::NotFound);
+    }
     query::by_id(tx, blobs, id)
 }
 
@@ -443,27 +475,69 @@ pub(crate) fn compact(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Take the SQLite writer lock *after* committing deletions, so rollbacks cannot
-/// restore references to removed files and other handles cannot race the sweep.
-pub(crate) fn sweep(db: &mut Connection, blobs: &Blobs) -> Result<()> {
-    let tx = db.transaction()?;
+pub(crate) fn live_blob_hashes(db: &Connection) -> Result<HashSet<String>> {
     let sql = "SELECT payload_blob_hash FROM items WHERE payload_blob_hash IS NOT NULL
         UNION ALL SELECT rich_payload_blob_hash FROM items WHERE rich_payload_blob_hash IS NOT NULL
         UNION ALL SELECT thumb_blob_hash FROM items WHERE thumb_blob_hash IS NOT NULL
         UNION ALL SELECT json_extract(meta_json, '$.favicon_blob_hash') FROM items
             WHERE kind = 'link' AND json_extract(meta_json, '$.favicon_blob_hash') IS NOT NULL";
-    let hashes: HashSet<String> = tx
+    let hashes = db
         .prepare(sql)?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    blobs.sweep(&hashes)?;
-    tx.commit()?;
-    Ok(())
+    Ok(hashes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_compaction_still_sweeps_orphans_and_notifies_after_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Events(AtomicUsize);
+        impl EngineEventListener for Events {
+            fn on_item_updated(&self, _: CardSummary) {}
+            fn on_history_changed(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Events::default());
+        let engine = PasteEngine::open(dir.path(), "test", Some(events.clone())).unwrap();
+        let insert = |text: String| {
+            let path = engine
+                .blobs
+                .path(&blake3::hash(text.as_bytes()).to_hex())
+                .unwrap();
+            let IngestResult::Inserted(card) = engine
+                .ingest(RawClipboardSnapshot {
+                    text: Some(text),
+                    ..Default::default()
+                })
+                .unwrap()
+            else {
+                panic!("expected a new card")
+            };
+            assert!(path.exists());
+            (card, path)
+        };
+        let (saved, retained) = insert("保留".repeat(8_000));
+        let (_, orphan) = insert("清理".repeat(8_000));
+        engine
+            .create_pinboard_with_item("资料", PinboardColor::Green, Some(&saved.id))
+            .unwrap();
+        let before = events.0.load(Ordering::SeqCst);
+        let result = engine.collect_history(true, || {
+            assert!(!orphan.exists());
+            assert!(retained.exists());
+            Err(PasteError::Storage("disk full".into()))
+        });
+        assert!(matches!(result, Err(PasteError::Storage(message)) if message == "disk full"));
+        assert_eq!(events.0.load(Ordering::SeqCst), before + 1);
+        assert!(engine.load_item_detail(&saved.id).is_ok());
+    }
 
     #[test]
     fn delete_sync_settings_are_restored_after_sweep_error() {

@@ -403,7 +403,7 @@ public enum PanelFocusMachine {
         case .closeModal, .escape(hasMarkedText: false):
             state = restore(previous)
             return []
-        case .open, .close: return nil
+        case .open, .close, .reconcileCards: return nil
         default: return []
         }
     }
@@ -804,7 +804,18 @@ public enum PanelFocusMachine {
             search.selectedCardID = next
             state = .searching(search)
             return scrollEffectsForReconcile(next: next, previous: previous, resetToFirst: resetToFirst)
-        case .hidden, .previewing, .modal:
+        case let .modal(modal, previous):
+            let selected = state.selectedCardID
+            let next = resetToFirst ? cards.first?.id : resolvedSelection(selected, cards: cards)
+            switch previous {
+            case .browsing:
+                state = .modal(modal, returnState: .browsing(selectedCardID: next))
+            case var .searching(search):
+                search.selectedCardID = next
+                state = .modal(modal, returnState: .searching(search))
+            }
+            return scrollEffectsForReconcile(next: next, previous: selected, resetToFirst: resetToFirst)
+        case .hidden, .previewing:
             return []
         }
     }

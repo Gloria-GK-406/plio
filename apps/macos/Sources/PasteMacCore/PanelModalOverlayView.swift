@@ -43,6 +43,7 @@ struct PanelModalOverlayView: View {
     let modal: PanelModal
     @State private var name: String
     @State private var color: PinboardColor
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(model: PanelViewModel, modal: PanelModal) {
         self.model = model
@@ -65,24 +66,39 @@ struct PanelModalOverlayView: View {
         default: false
         }
     }
-    private var valid: Bool { !editsBoard || (1...24).contains(trimmed.unicodeScalars.count) }
+    private var lengthLimit: Int { editsBoard ? 24 : 120 }
+    private var exceedsLimit: Bool { trimmed.unicodeScalars.count > lengthLimit }
+    private var valid: Bool { !exceedsLimit && (!editsBoard || !trimmed.isEmpty) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(modal.heading).font(.headline)
             if case let .confirmDeletePinboard(board) = modal {
-                Text("将从「\(board.name)」移出 \(board.itemCount) 张卡片。仍在历史或其他分组中的卡片会保留。")
+                Text("将从「\(board.name)」移出 \(board.itemCount) 张卡片。仅保存在此分组的卡片会被删除，历史与其他分组中的卡片会保留。")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             } else {
                 ModalTextField(text: $name, placeholder: editsBoard ? "分组名称（最多 24 字）" : "留空恢复默认标题",
                                submit: submit, cancel: close)
                     .frame(height: 25)
+                if exceedsLimit {
+                    Text(editsBoard ? "分组名称最多 24 字" : "卡片标题最多 120 字")
+                        .font(.caption).foregroundStyle(.red)
+                }
                 if editsBoard {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 0) {
                         ForEach(PinboardColor.palette, id: \.self) { choice in
                             Button { color = choice } label: {
                                 Circle().fill(choice.tint).frame(width: 17, height: 17)
-                                    .overlay { if choice == color { Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.white) } }
+                                    .overlay {
+                                        if choice == color {
+                                            Circle().strokeBorder(.primary.opacity(0.65), lineWidth: 1.5)
+                                                .frame(width: 23, height: 23)
+                                            Image(systemName: "checkmark").font(.caption2.bold())
+                                                .foregroundStyle(choice == .yellow ? Color.black : Color.white)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 26)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain).accessibilityLabel(choice.label)
                             .accessibilityAddTraits(color == choice ? .isSelected : [])
@@ -96,13 +112,18 @@ struct PanelModalOverlayView: View {
                 if case .confirmDeletePinboard = modal {
                     Button("删除", role: .destructive, action: submit).keyboardShortcut(.defaultAction)
                 } else {
-                    Button("保存", action: submit).disabled(!valid)
+                    Button("保存", action: submit).buttonStyle(.borderedProminent).disabled(!valid)
                 }
             }
         }
         .padding(16)
         .frame(width: 290)
-        .background { PanelGlassBackground(shape: RoundedRectangle(cornerRadius: 16)) }
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            // Form fields sit directly above other text. Keep contrast even without glass compositing.
+            PanelGlassBackground(shape: shape)
+                .background(Color(nsColor: .windowBackgroundColor).opacity(reduceTransparency ? 1 : 0.92), in: shape)
+        }
     }
 
     private func close() { model.dispatch(.closeModal) }

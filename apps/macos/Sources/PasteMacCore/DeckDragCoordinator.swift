@@ -408,9 +408,10 @@ enum ModalOverlayPlacement {
 @MainActor
 @Observable
 public final class DeckDragCoordinator {
-    private struct ActiveDragSession {
+    private struct ActiveDragSession: Equatable {
         let cardID: String
         let sourceID: ObjectIdentifier
+        var target: DeckDragTarget = .none
     }
 
     private struct PinboardGeometryBucket {
@@ -423,12 +424,18 @@ public final class DeckDragCoordinator {
         var slots: [String: CardSlotGeometry] = [:]
     }
 
-    public private(set) var draggingCardID: String?
-    public private(set) var hoveredPinboardID: String?
-    public private(set) var reorderTargetIndex: Int?
+    private var activeSession: ActiveDragSession?
+    public var draggingCardID: String? { activeSession?.cardID }
+    public var hoveredPinboardID: String? {
+        guard case let .pinToBoard(id) = activeSession?.target else { return nil }
+        return id
+    }
+    public var reorderTargetIndex: Int? {
+        guard case let .reorder(index) = activeSession?.target else { return nil }
+        return index
+    }
     public private(set) var recentlyDroppedPinboardID: String?
 
-    @ObservationIgnored private var activeSession: ActiveDragSession?
     @ObservationIgnored private var activePinboardOwner: UUID?
     @ObservationIgnored private var pinboardBuckets: [UUID: PinboardGeometryBucket] = [:]
     @ObservationIgnored private var activeCardOwner: UUID?
@@ -475,6 +482,7 @@ public final class DeckDragCoordinator {
     }
 
     public func updatePinboardFrame(_ frame: CGRect?, for id: String, owner: UUID) {
+        guard frame != nil || pinboardBuckets[owner] != nil else { return }
         var bucket = pinboardBuckets[owner] ?? PinboardGeometryBucket()
         if let frame {
             bucket.frames[id] = frame
@@ -513,6 +521,7 @@ public final class DeckDragCoordinator {
     }
 
     public func updateCardSlot(_ slot: CardSlotGeometry?, for id: String, owner: UUID) {
+        guard slot != nil || cardBuckets[owner] != nil else { return }
         var bucket = cardBuckets[owner] ?? CardGeometryBucket()
         if let slot {
             bucket.slots[id] = slot
@@ -538,8 +547,6 @@ public final class DeckDragCoordinator {
 
     public func beginDrag(cardID: String, source: AnyObject) {
         activeSession = ActiveDragSession(cardID: cardID, sourceID: ObjectIdentifier(source))
-        draggingCardID = cardID
-        clearTarget()
     }
 
     public func matchesActiveSession(cardID: String, source: Any?) -> Bool {
@@ -571,19 +578,16 @@ public final class DeckDragCoordinator {
             cardStripViewport: cardStripViewport,
             committedCardIDs: committedCardIDs
         )
-        applyTarget(target)
+        if activeSession?.target != target { activeSession?.target = target }
         return target
     }
 
     public func clearTarget() {
-        if hoveredPinboardID != nil { hoveredPinboardID = nil }
-        if reorderTargetIndex != nil { reorderTargetIndex = nil }
+        activeSession?.target = .none
     }
 
     public func endCardDrag() {
         activeSession = nil
-        if draggingCardID != nil { draggingCardID = nil }
-        clearTarget()
     }
 
     public func triggerDropPulse(pinboardID: String) {
@@ -609,24 +613,6 @@ public final class DeckDragCoordinator {
         return DeckDragGeometry.reordered(cards, movingID: draggingCardID, to: reorderTargetIndex, id: id)
     }
 
-    private func applyTarget(_ target: DeckDragTarget) {
-        let nextHovered: String?
-        let nextReorder: Int?
-        switch target {
-        case .none:
-            nextHovered = nil
-            nextReorder = nil
-        case let .pinToBoard(id):
-            nextHovered = id
-            nextReorder = nil
-        case let .reorder(toIndex):
-            nextHovered = nil
-            nextReorder = toIndex
-        }
-        if hoveredPinboardID != nextHovered { hoveredPinboardID = nextHovered }
-        if reorderTargetIndex != nextReorder { reorderTargetIndex = nextReorder }
-    }
-
     isolated deinit {
         pulseTask?.cancel()
     }
@@ -635,11 +621,10 @@ public final class DeckDragCoordinator {
 @MainActor
 final class DeckDropContainerView: NSView {
     private let viewModel: PanelViewModel
-    private let coordinator: DeckDragCoordinator
+    private var coordinator: DeckDragCoordinator { viewModel.dragCoordinator }
 
-    init(viewModel: PanelViewModel, coordinator: DeckDragCoordinator) {
+    init(viewModel: PanelViewModel) {
         self.viewModel = viewModel
-        self.coordinator = coordinator
         super.init(frame: .zero)
         registerForDraggedTypes([.pasteCardID])
     }
@@ -682,16 +667,15 @@ final class DeckDropContainerView: NSView {
         switch target {
         case let .pinToBoard(boardID):
             viewModel.pinCardFromDrag(cardID: cardID, to: boardID)
-            coordinator.endCardDrag()
-            return true
         case let .reorder(toIndex):
             viewModel.moveCardInActivePinboard(cardID: cardID, to: toIndex)
-            coordinator.endCardDrag()
-            return true
         case .none:
             coordinator.clearTarget()
             return false
         }
+        (sender.draggingSource as? CardDragSource.SourceView)?.didDropInsideDeck()
+        coordinator.endCardDrag()
+        return true
     }
 
     override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) {
@@ -725,7 +709,9 @@ final class DeckDropContainerView: NSView {
     }
 
     private func validatedCardID(from sender: any NSDraggingInfo) -> String? {
-        guard let cardID = sender.draggingPasteboard.string(forType: .pasteCardID),
+        guard viewModel.isCurrentPageReady, viewModel.focusState.acceptsDeckSwitch,
+              let cardID = sender.draggingPasteboard.string(forType: .pasteCardID),
+              viewModel.cards.contains(where: { $0.id == cardID }),
               coordinator.matchesActiveSession(cardID: cardID, source: sender.draggingSource) else {
             return nil
         }

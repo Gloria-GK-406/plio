@@ -113,10 +113,13 @@ final class EventRecorder: EngineEventListener {
     let renamed = try engine.renameItem(id: card.id, title: "封面")
     #expect(renamed.pinboardIds == [board.id])
     #expect(renamed.customTitle == "封面")
+    #expect(renamed.inHistory)
     try engine.clearHistory()
     #expect(try engine.queryCards(filter: .init()).items.isEmpty)
-    #expect(try engine.queryCards(filter: .init(scope: .all, query: "封")).items == [renamed])
-    #expect(try engine.queryCards(filter: .init(scope: .pinboard(id: board.id))).items == [renamed])
+    var pinnedOnly = renamed
+    pinnedOnly.inHistory = false
+    #expect(try engine.queryCards(filter: .init(scope: .all, query: "封")).items == [pinnedOnly])
+    #expect(try engine.queryCards(filter: .init(scope: .pinboard(id: board.id))).items == [pinnedOnly])
     #expect(try engine.listPinboards().first?.itemCount == 1)
     try engine.deleteItemPermanently(id: card.id)
     #expect(try engine.listPinboards().first?.itemCount == 0)

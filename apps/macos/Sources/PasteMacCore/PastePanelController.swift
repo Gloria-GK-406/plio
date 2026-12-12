@@ -182,7 +182,7 @@ public final class PastePanelController {
         let glassView = NSGlassEffectView()
         glassView.style = .regular
         glassView.cornerRadius = PanelLayoutGeometry.panelCornerRadius
-        let dropContainer = DeckDropContainerView(viewModel: viewModel, coordinator: viewModel.dragCoordinator)
+        let dropContainer = DeckDropContainerView(viewModel: viewModel)
         let hosting = NSHostingView(rootView: GlassDeckView(viewModel: viewModel, fieldBridge: fieldBridge))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         hosting.wantsLayer = true
@@ -454,7 +454,30 @@ public final class PastePanelController {
     }
 
     private func handleShortcut(_ event: NSEvent) -> Bool {
-        handleDeckShortcut(event) || handleModalKey(event) || handleQuickPasteKey(event)
+        if handleFieldEditing(event) { return true }
+        // A key the modal declines belongs to its field editor (e.g. ⌥2).
+        if case .modal = viewModel.focusState { return handleModalKey(event) }
+        return handleDeckShortcut(event) || handleQuickPasteKey(event)
+    }
+
+    // The nonactivating panel has no Edit menu to route these equivalents.
+    // Restrict them to our own first responder and leave composition to the IME.
+    private func handleFieldEditing(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.shortcutFlags
+        guard flags.contains(.command),
+              let editor = panel.firstResponder as? NSTextView,
+              editor.isFieldEditor, editor.isEditable, !editor.hasMarkedText(),
+              let character = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        switch (flags, character) {
+        case (.command, "a"): editor.selectAll(nil)
+        case (.command, "c"): editor.copy(nil)
+        case (.command, "x"): editor.cut(nil)
+        case (.command, "v"): editor.paste(nil)
+        case (.command, "z"): editor.undoManager?.undo()
+        case ([.command, .shift], "z"): editor.undoManager?.redo()
+        default: return false
+        }
+        return true
     }
 
     private func handleDeckShortcut(_ event: NSEvent) -> Bool {
@@ -471,7 +494,6 @@ public final class PastePanelController {
     }
 
     private func handleModalKey(_ event: NSEvent) -> Bool {
-        guard case .modal = viewModel.focusState else { return false }
         if event.keyCode == UInt16(kVK_Escape) {
             guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
             viewModel.dispatch(.closeModal)

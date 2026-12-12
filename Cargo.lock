@@ -1274,6 +1274,7 @@ dependencies = [
  "hickory-resolver",
  "http",
  "image",
+ "libc",
  "reqwest",
  "rusqlite",
  "scraper",

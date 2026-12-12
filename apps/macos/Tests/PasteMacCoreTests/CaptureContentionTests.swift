@@ -70,10 +70,14 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     window.show()
     #expect(model.shortcutDraft == "⇧⌘V")
     let poll = Task { try await monitor.poll() }
-    try await waitUntil { engine.blockedReads.withLock { $0 >= 2 } }
+    // Polling can start multiple reads before AppKit finishes activation.
+    // Wait for our own window, even when other tests also open settings.
+    try await waitUntil {
+        engine.blockedReads.withLock { $0 >= 2 } &&
+            NSApp.windows.contains { $0.delegate === window && $0.title == "Paste 设置" && $0.isVisible }
+    }
     #expect(engine.holding.withLock { $0 })
     #expect(engine.mainThreadReads.withLock { $0 } == 0)
-    #expect(NSApp.windows.contains { $0.title == "Paste 设置" && $0.isVisible })
     engine.release.signal()
     _ = try await poll.value
     try await waitUntil { !clear.isRunning && model.shortcutDraft == "opt+j" }

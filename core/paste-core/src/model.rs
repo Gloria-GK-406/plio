@@ -110,6 +110,8 @@ impl CardMetadata {
 pub struct CardSummary {
     pub custom_title: Option<String>,
     pub pinboard_ids: Vec<String>,
+    /// An all-records view needs this to distinguish unpinning from losing the last reference.
+    pub in_history: bool,
     pub id: String,
     pub kind: ItemKind,
     pub preview_text: String,

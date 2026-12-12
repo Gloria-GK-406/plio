@@ -307,7 +307,16 @@ PY
 if [[ "$mode" != paste || "${PASTE_VERIFY_CASE:-}" != E2E-04-delete ]]; then
     capture
 fi
-if [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
+if [[ "$mode" == paste && "${PASTE_VERIFY_PINBOARDS:-0}" == 1 ]]; then
+    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    PASTE_VERIFY_IN_SESSION=1 source "$scripts/pinboards"
+    run_case E2E-13 board_manage
+    run_case E2E-14 board_drag_and_paste
+    run_case E2E-15 board_navigation
+    run_case E2E-16 board_title
+    run_case E2E-17 board_lifetime
+    check_case_count 5
+elif [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
     PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
     run_case E2E-01-render render_cards
     run_case E2E-04-preview-delete preview_delete
@@ -322,9 +331,7 @@ if [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
     run_case E2E-05-loopback loopback_link
     run_case E2E-11-settings-clear settings_clear
     run_case E2E-11-copy-settings paste_preferences
-    expected_cases=13
-    [[ -z "${PASTE_VERIFY_CASE:-}" ]] || expected_cases=1
-    awk -v expected="$expected_cases" '$2 != 0 { fail=1 } END { exit (NR != expected || fail) }' "$evidence/journeys.tsv"
+    check_case_count 13
 elif [[ "$mode" == paste ]]; then
     paste_route() {
         local route="$1" decoy="paste verify newer $1"
@@ -418,15 +425,9 @@ PY
         }
     ' "$evidence/hotkey.log"
 elif [[ "$mode" == fallback ]]; then
-    for attempt in 1 2 3 4 5; do
-        "$helper" ax "$paste_pid" >"$evidence/fallback-settings-menu.log"
-        if "$helper" press "$paste_pid" AXMenuItem '打开设置…' 2>>"$evidence/fallback-settings-menu-errors.log"; then
-            break
-        fi
-        "$helper" press "$paste_pid" AXMenuBarItem 'Paste · 正在记录' 2>>"$evidence/fallback-settings-menu-errors.log" || true
-        sleep 0.2
-    done
-    sleep 0.3
+    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    menu_item '打开设置…'
+    snapshot_ax fallback-settings '权限'
     "$helper" press "$paste_pid" AXButton '权限'
     sleep 0.26
     "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"

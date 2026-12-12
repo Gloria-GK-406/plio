@@ -30,12 +30,24 @@ struct GlassDeckView: View {
                 .opacity(isDeckRevealed ? 1 : 0)
                 .animation(deckRevealAnimation, value: viewModel.isDeckRevealed)
             ZStack {
-                deckContent
-                    .id(viewModel.activeDeck)
-                    .transition(deckContentTransition)
+                if !viewModel.isCurrentPageReady, viewModel.lastQueryError != nil {
+                    VStack(spacing: 10) {
+                        Text("无法加载卡片").foregroundStyle(.secondary)
+                        Button("重试") { viewModel.reloadCards(reason: .resetToFirst) }
+                    }
+                } else if let page = viewModel.displayedPage {
+                    deckContent(page)
+                        .id(page.deck)
+                        // Keep the scroll view live during incremental searches.
+                        // Each card validates its own page before acting.
+                        .allowsHitTesting(page.deck == viewModel.activeDeck)
+                        .accessibilityHidden(!viewModel.isCurrentPageReady)
+                        .transition(deckContentTransition)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.08), value: viewModel.activeDeck)
+            .animation(reduceMotion || viewModel.deckTransitionDirection == 0 ? nil : .spring(duration: 0.26, bounce: 0.08),
+                       value: viewModel.displayedPage?.deck)
         }
         .padding(.top, 10)
         .padding(.bottom, 10)
@@ -70,7 +82,10 @@ struct GlassDeckView: View {
                     panelSize: geometry.size,
                     overlaySize: modalOverlaySize
                 )
-                Color.clear.contentShape(Rectangle()).onTapGesture { viewModel.dispatch(.closeModal) }
+                Color.clear.contentShape(Rectangle()).onTapGesture { point in
+                    guard !CGRect(origin: origin, size: modalOverlaySize).contains(point) else { return }
+                    viewModel.dispatch(.closeModal)
+                }
                 PanelModalOverlayView(model: viewModel, modal: modal)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { modalOverlaySize = $0 }
                     .offset(x: origin.x, y: origin.y)
@@ -105,6 +120,11 @@ struct GlassDeckView: View {
         HStack(spacing: 8) {
             searchControl
             Spacer(minLength: 0)
+            if viewModel.isCurrentPageReady, viewModel.lastQueryError != nil {
+                Button("刷新失败，重试", systemImage: "arrow.clockwise") { viewModel.reloadCards() }
+                    .controlSize(.small)
+                    .fixedSize()
+            }
             if viewModel.isPaused { pausedBanner }
             moreMenuButton
         }
@@ -151,8 +171,8 @@ struct GlassDeckView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isMagnifierHovered)
         .onHover { isMagnifierHovered = $0 }
         .disabled(!canActivateSearch)
-        .help("搜索剪贴板历史 (⌘F 或直接打字)")
-        .accessibilityLabel("搜索剪贴板历史")
+        .help("搜索\(viewModel.activeDeckScopeTitle) (⌘F 或直接打字)")
+        .accessibilityLabel("搜索\(viewModel.activeDeckScopeTitle)")
     }
 
     private var moreMenuButton: some View {
@@ -371,10 +391,10 @@ struct GlassDeckView: View {
     }
 
     @ViewBuilder
-    private var deckContent: some View {
-        switch viewModel.emptyState {
+    private func deckContent(_ page: DeckPage) -> some View {
+        switch page.emptyState {
         case .noHistory:
-            if case let .pinboard(id) = viewModel.currentQueryFilter.scope,
+            if case let .pinboard(id) = page.scope,
                let board = viewModel.pinboards.first(where: { $0.id == id }) {
                 VStack(spacing: 10) {
                     Circle().fill(board.color.tint).frame(width: 12, height: 12)
@@ -387,7 +407,7 @@ struct GlassDeckView: View {
         case .noSearchResults:
             noSearchResultsView
         case .none:
-            DeckCardStripView(viewModel: viewModel)
+            DeckCardStripView(viewModel: viewModel, page: page)
         }
     }
 
@@ -446,14 +466,15 @@ struct GlassDeckView: View {
 
 private struct DeckCardStripView: View {
     let viewModel: PanelViewModel
+    let page: DeckPage
 
     @State private var geometryOwner = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let displayedCards = viewModel.canReorderActivePinboard
-            ? viewModel.dragCoordinator.displayedCards(viewModel.cards, id: \.id)
-            : viewModel.cards
+        let displayedCards = viewModel.canReorderActivePinboard && page.deck == viewModel.activeDeck
+            ? viewModel.dragCoordinator.displayedCards(page.cards, id: \.id)
+            : page.cards
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
@@ -495,29 +516,10 @@ private struct DeckCardStripView: View {
         let staggerDelay = Double(min(index, 10)) * 0.018
         return GlassCardView(
             card: card,
+            pageVersion: page.version,
             model: viewModel,
             shortcutNumber: index < 9 ? index + 1 : nil,
-            showShortcutNumber: viewModel.isCommandPressed,
-            isPlainTextMode: viewModel.isPlainTextModifierPressed,
-            isPlainTextShortcut: viewModel.isPlainTextShortcut,
-            isSelected: viewModel.focusState.selectedCardID == card.id,
-            isDragging: viewModel.dragCoordinator.draggingCardID == card.id,
-            dataSource: viewModel.dataSource,
-            appIcons: viewModel.appIcons,
-            imageCache: viewModel.imageCache,
-            iconRevision: viewModel.iconRevision,
-            onSelect: { viewModel.dispatch(.selectCard(id: card.id)) },
-            onPaste: { plain in viewModel.pasteCard(id: card.id, plainText: plain) },
-            onPreview: { viewModel.dispatch(.requestPreview(cardID: card.id)) },
-            onOpenLink: { viewModel.openLink(cardID: card.id) },
-            onRevealInFinder: { viewModel.revealInFinder(cardID: card.id) },
-            onDelete: { viewModel.dispatch(.deleteCard(cardID: card.id)) },
-            visible: viewModel.focusState.isVisible,
-            isRevealed: viewModel.isDeckRevealed,
             revealDelay: staggerDelay,
-            onDragOutside: viewModel.onDragOutside,
-            onMissing: { viewModel.presentHUD(HUDNotice(message: card.kind == .files ? "文件已失效" : "无法读取该条记录")) },
-            onNoPlainText: { viewModel.presentHUD(.noPlainText) },
             fileStatus: card.kind == .files ? viewModel.fileStatus(for: card.id) : nil
         )
         .modalAnchor(.card(card.id))
@@ -528,7 +530,9 @@ private struct DeckCardStripView: View {
         }
         .id(card.id)
         .onAppear {
-            viewModel.loadMoreIfNeeded(nearCardID: card.id)
+            if page.version == viewModel.displayedPage?.version {
+                viewModel.loadMoreIfNeeded(nearCardID: card.id)
+            }
         }
         .onDisappear {
             viewModel.dragCoordinator.updateCardSlot(nil, for: card.id, owner: geometryOwner)

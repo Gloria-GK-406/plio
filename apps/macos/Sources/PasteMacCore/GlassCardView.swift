@@ -6,30 +6,17 @@ import UniformTypeIdentifiers
 struct GlassCardView: View {
     static let selectedLift: CGFloat = 4
     let card: CardSummary
+    let pageVersion: UInt64
     let model: PanelViewModel
     let shortcutNumber: Int?
-    let showShortcutNumber: Bool
-    let isPlainTextMode: Bool
-    let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
-    let isSelected: Bool
-    let isDragging: Bool
-    let dataSource: any PanelDataSource
-    let appIcons: AppIconCache
-    let imageCache: ImageMemoryCache
-    let iconRevision: UInt64
-    let onSelect: () -> Void
-    let onPaste: (_ plainText: Bool) -> Void
-    let onPreview: () -> Void
-    let onOpenLink: () -> Void
-    let onRevealInFinder: () -> Void
-    let onDelete: () -> Void
-    let visible: Bool
-    let isRevealed: Bool
     let revealDelay: Double
-    let onDragOutside: () -> Void
-    let onMissing: () -> Void
-    let onNoPlainText: () -> Void
     let fileStatus: FileAvailability?
+
+    private var isSelected: Bool { model.focusState.selectedCardID == card.id }
+    private var isDragging: Bool { model.dragCoordinator.draggingCardID == card.id }
+    private var isPlainTextMode: Bool { model.isPlainTextModifierPressed }
+    private var isRevealed: Bool { model.isDeckRevealed }
+    private var visible: Bool { model.focusState.isVisible }
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
@@ -51,12 +38,7 @@ struct GlassCardView: View {
             .onHover { isHovered = $0 }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                CardDragSource(card: card, source: dataSource, dragCoordinator: model.dragCoordinator,
-                               canStartDrag: { !model.focusState.hasModalFocus },
-                               allowsInternalOnlyDrag: { !model.pinboards.isEmpty },
-                               isPlainTextShortcut: isPlainTextShortcut,
-                               onSelect: onSelect, onDoubleClick: onPaste,
-                               onMissing: onMissing, onNoPlainText: onNoPlainText, onExit: onDragOutside, menu: contextMenu)
+                CardDragSource(card: card, model: model, pageVersion: pageVersion, menu: contextMenu)
             }
             .task(id: visible && card.kind == .files ? card.id : nil) {
                 guard visible, let fileStatus else { return }
@@ -65,8 +47,8 @@ struct GlassCardView: View {
                     do { try await Task.sleep(for: FileAvailability.freshness) } catch { return }
                 }
             }
-            .task(id: "\(card.sourceAppId)-\(iconRevision)") {
-                appIcon = await imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: appIcons)
+            .task(id: "\(card.sourceAppId)-\(model.iconRevision)") {
+                appIcon = await model.imageCache.loadAppIcon(bundleID: card.sourceAppId, diskCache: model.appIcons)
             }
             .task(id: card.thumbnailPath) {
                 await loadThumbnail()
@@ -139,15 +121,15 @@ struct GlassCardView: View {
             thumbnailImage = nil
             return
         }
-        thumbnailImage = await imageCache.loadImage(at: URL(fileURLWithPath: path))
+        thumbnailImage = await model.imageCache.loadImage(at: URL(fileURLWithPath: path))
     }
 
     private func loadFavicon() async {
-        guard let hash = linkFaviconHash, let url = dataSource.blobURL(for: hash) else {
+        guard let hash = linkFaviconHash, let url = model.dataSource.blobURL(for: hash) else {
             faviconImage = nil
             return
         }
-        faviconImage = await imageCache.loadImage(at: url)
+        faviconImage = await model.imageCache.loadImage(at: url)
     }
 
     private var headerBand: some View {
@@ -405,7 +387,7 @@ struct GlassCardView: View {
 
     private var footerBar: some View {
         let showsPlainTextIcon = isPlainTextMode && card.kind != .image
-        let number = showShortcutNumber ? shortcutNumber : nil
+        let number = model.isCommandPressed ? shortcutNumber : nil
         let showsShortcut = number != nil
         let showsCornerBadge = showsPlainTextIcon || showsShortcut
         let isMergedBadge = showsPlainTextIcon && showsShortcut
@@ -462,16 +444,21 @@ struct GlassCardView: View {
             )
     }
 
+    private func menuItem(_ title: String, action: @escaping () -> Void) -> NSMenuItem {
+        let isCurrent = model.cardInteractionCheck(id: card.id, version: pageVersion)
+        return CardMenuItem(title) { if isCurrent() { action() } }
+    }
+
     private func pinMenuItem() -> NSMenuItem {
         let pinMenu = NSMenu()
         for board in model.pinboards {
             let pinned = card.pinboardIds.contains(board.id)
-            let action = CardMenuItem(board.name) { model.setPinned(!pinned, boardID: board.id, cardID: card.id) }
+            let action = menuItem(board.name) { model.setPinned(!pinned, boardID: board.id, cardID: card.id) }
             action.state = pinned ? .on : .off
             pinMenu.addItem(action)
         }
         if !model.pinboards.isEmpty { pinMenu.addItem(.separator()) }
-        pinMenu.addItem(CardMenuItem("新建分组并固定…") {
+        pinMenu.addItem(menuItem("新建分组并固定…") {
             model.dispatch(.openModal(.createPinboard(pinCardID: card.id)))
         })
         let pin = NSMenuItem(title: "固定到", action: nil, keyEquivalent: "")
@@ -481,25 +468,25 @@ struct GlassCardView: View {
 
     private func contextMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(CardMenuItem("粘贴") { onPaste(false) })
+        menu.addItem(menuItem("粘贴") { model.pasteCard(id: card.id) })
         if card.kind != .image {
-            menu.addItem(CardMenuItem("粘贴为纯文本") { onPaste(true) })
+            menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })
         }
-        menu.addItem(CardMenuItem("预览", action: onPreview))
-        if card.kind == .link { menu.addItem(CardMenuItem("在浏览器中打开", action: onOpenLink)) }
-        if card.kind == .files { menu.addItem(CardMenuItem("在 Finder 中显示", action: onRevealInFinder)) }
+        menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
+        if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
+        if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }
         menu.addItem(.separator())
         menu.addItem(pinMenuItem())
-        menu.addItem(CardMenuItem("重命名…") {
+        menu.addItem(menuItem("重命名…") {
             model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))
         })
         switch model.currentQueryFilter.scope {
-        case .history: menu.addItem(CardMenuItem("从历史移除", action: onDelete))
-        case .pinboard: menu.addItem(CardMenuItem("从分组移出", action: onDelete))
+        case .history: menu.addItem(menuItem("从历史移除") { model.dispatch(.deleteCard(cardID: card.id)) })
+        case .pinboard: menu.addItem(menuItem("从分组移出") { model.dispatch(.deleteCard(cardID: card.id)) })
         case .all: break
         }
         if model.currentQueryFilter.scope != .history {
-            menu.addItem(CardMenuItem("彻底删除") { model.dispatch(.deletePermanently(id: card.id)) })
+            menu.addItem(menuItem("彻底删除") { model.dispatch(.deletePermanently(id: card.id)) })
         }
         return menu
     }

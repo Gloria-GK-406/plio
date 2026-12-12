@@ -188,6 +188,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
     override func paste(_ sender: Any?) {
         super.paste(sender)
         record(["event": "paste", "text": string,
+                "attachment": textStorage.map { $0.length > 0 && $0.attribute(.attachment, at: 0, effectiveRange: nil) != nil } ?? false,
                 "types": NSPasteboard.general.pasteboardItems?.first?.types.map(\.rawValue) ?? [],
                 "bold": textStorage.flatMap { $0.length == 0 ? nil : $0.attribute(.font, at: $0.length - 1, effectiveRange: nil) as? NSFont }
                     .map { NSFontManager.shared.traits(of: $0).contains(.boldFontMask) } ?? false])
@@ -272,6 +273,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         scroll.documentView = text
         scroll.hasVerticalScroller = true
         text.isRichText = true
+        text.importsGraphics = true
         text.isEditable = true
         text.isVerticallyResizable = true
         text.autoresizingMask = [.width]
@@ -498,8 +500,20 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         if command != "ax" {
             guard let match else { throw VerificationFailure("缺少可访问性元素 \(args[2]) \(args[3])") }
             if command == "point" {
-                guard let center = point(match) else { throw VerificationFailure("元素没有可点击区域") }
-                print("\(center.x) \(center.y)")
+                guard var center = point(match) else { throw VerificationFailure("元素没有可点击区域") }
+                // An AX node may exist while its panel or scroll view is moving.
+                // Check the same node again before posting a real pointer event.
+                for _ in 0..<12 {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    guard let next = point(match) else { throw VerificationFailure("元素在定位时消失") }
+                    if hypot(next.x - center.x, next.y - center.y) < 0.5 {
+                        print("\(next.x) \(next.y)")
+                        return
+                    }
+                    FileHandle.standardError.write(Data("moving \(args[2]) \(center) -> \(next)\n".utf8))
+                    center = next
+                }
+                throw VerificationFailure("未能定位稳定的元素 \(args[2]) \(args[3])")
             } else {
                 let action = command == "increment" ? kAXIncrementAction : kAXPressAction
                 let result = AXUIElementPerformAction(match, action as CFString)
@@ -550,6 +564,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         if modifiers.contains("cmd") { flags.insert(.maskCommand) }
         if modifiers.contains("shift") { flags.insert(.maskShift) }
         if modifiers.contains("alt") { flags.insert(.maskAlternate) }
+        if modifiers.contains("ctrl") { flags.insert(.maskControl) }
         let board = NSPasteboard.general
         var previous = board.changeCount
         if command == "watch-key" { print("before=\(previous)") }
@@ -592,8 +607,9 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
             throw VerificationFailure("无法投递指针事件")
         }
         let start = CGPoint(x: x, y: y)
+        let right = command == "click" && args.dropFirst(3).first == "right"
         func post(_ type: CGEventType, _ point: CGPoint, clicks: Int64 = 1) throws {
-            guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
+            guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: right ? .right : .left) else {
                 throw VerificationFailure("无法构造指针事件")
             }
             event.flags = [] // These pointer recipes perform an unmodified click or drag.
@@ -604,11 +620,15 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         defer { if let original { CGWarpMouseCursorPosition(original) } }
         try post(.mouseMoved, start)
         Thread.sleep(forTimeInterval: 0.06)
+        if let actual = CGEvent(source: nil)?.location, hypot(actual.x - x, actual.y - y) > 2 {
+            throw VerificationFailure("指针未到达 \(start)，实际位置 \(actual)")
+        }
         if command == "click" {
             let count = args.count > 3 && args[3] == "double" ? 2 : 1
             for clicks in 1...count {
-                try post(.leftMouseDown, start, clicks: Int64(clicks))
-                try post(.leftMouseUp, start, clicks: Int64(clicks))
+                try post(right ? .rightMouseDown : .leftMouseDown, start, clicks: Int64(clicks))
+                Thread.sleep(forTimeInterval: 0.035)
+                try post(right ? .rightMouseUp : .leftMouseUp, start, clicks: Int64(clicks))
                 Thread.sleep(forTimeInterval: 0.08)
             }
         } else {
@@ -621,6 +641,8 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             try post(.leftMouseUp, CGPoint(x: endX, y: endY))
+            // Let WindowServer finish the drop before restoring the pointer.
+            Thread.sleep(forTimeInterval: 0.10)
         }
     default:
         throw VerificationFailure("未知 Desktop 子命令 \(command)")

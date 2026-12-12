@@ -9,6 +9,28 @@ public enum PasteOutcome: Equatable, Sendable {
     case pasted, copied, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
+/// The only disposable URL is the one created by this image export. File
+/// cards also carry file URLs, but those always belong to the user.
+@MainActor
+final class PasteboardPayload {
+    let items: [NSPasteboardItem]
+    private var imageExport: URL?
+
+    fileprivate init(_ items: [NSPasteboardItem], imageExport: URL? = nil) {
+        self.items = items
+        self.imageExport = imageExport
+    }
+
+    func handedToReceiver() { imageExport = nil }
+
+    deinit {
+        guard let imageExport else { return }
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: imageExport)
+        }
+    }
+}
+
 @MainActor
 public final class PasteExecutor {
     enum Failure: Error { case writeFailed, eventUnavailable, clipboardChanged }
@@ -47,7 +69,7 @@ public final class PasteExecutor {
         let settings = try await engine.readSettings()
         let effectivePlain = asPlainText || settings.alwaysPastePlainText
         let detail = try await readDetail(id)
-        let items = try await Self.representations(of: detail, plain: effectivePlain)
+        let items = try await Self.representations(of: detail, plain: effectivePlain).items
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         guard !items.isEmpty else {
@@ -94,22 +116,22 @@ public final class PasteExecutor {
         return version
     }
 
-    static func representations(of detail: ItemDetail, plain: Bool, forDrag: Bool = false) async throws -> [NSPasteboardItem] {
+    static func representations(of detail: ItemDetail, plain: Bool, forDrag: Bool = false) async throws -> PasteboardPayload {
         let item = NSPasteboardItem()
         switch detail {
         case let .text(text, rich):
-            return [textItem(text, rich: plain ? nil : rich)]
+            return PasteboardPayload([textItem(text, rich: plain ? nil : rich)])
         case let .link(url, _, _, _, _):
             item.setString(url, forType: .string)
             if !plain { item.setString(url, forType: .URL) }
         case let .color(text, _):
             item.setString(text, forType: .string)
         case let .image(path, _, _, format):
-            return [try await imageItem(path: path, format: format, includeURL: forDrag)]
+            return try await imageItem(path: path, format: format, includeURL: forDrag)
         case let .files(files):
-            return fileItems(files, plain: plain)
+            return PasteboardPayload(fileItems(files, plain: plain))
         }
-        return [item]
+        return PasteboardPayload([item])
     }
 
     private static func textItem(_ text: String, rich: RichPayload?) -> NSPasteboardItem {
@@ -119,18 +141,19 @@ public final class PasteExecutor {
         return item
     }
 
-    private static func imageItem(path: String, format: String, includeURL: Bool) async throws -> NSPasteboardItem {
+    private static func imageItem(path: String, format: String, includeURL: Bool) async throws -> PasteboardPayload {
         guard let type = UTType(filenameExtension: format, conformingTo: .image) else { throw Failure.writeFailed }
         let item = NSPasteboardItem()
         let (bytes, export) = try await imageData(at: URL(fileURLWithPath: path), exportExtension: includeURL ? format : nil)
         item.setData(bytes, forType: .init(type.identifier))
         if let export { item.setString(export.absoluteString, forType: .fileURL) }
-        return item
+        return PasteboardPayload([item], imageExport: export)
     }
 
     @concurrent
     private static func imageData(at url: URL, exportExtension: String?) async throws -> (Data, URL?) {
         let bytes = try Data(contentsOf: url)
+        try Task.checkCancellation()
         let export = try exportExtension.map { try DragImageExports.shared.write(bytes, fileExtension: $0) }
         return (bytes, export)
     }

@@ -1,7 +1,7 @@
 use super::{Metadata, Network, fetch};
 use crate::{
     Blobs, CardMetadata, CardSummary, EngineEventListener, IngestResult, ItemDetail, PasteError,
-    Result, detail, query, storage,
+    Result, capture, detail, query, storage,
 };
 use rusqlite::Connection;
 use std::{
@@ -167,7 +167,8 @@ impl WorkerState {
     ) {
         let state = self.clone();
         let id = job.id.clone();
-        let Ok(Some(url)) = tokio::task::spawn_blocking(move || state.pending_url(&id)).await
+        let Ok(Some((url, body))) =
+            tokio::task::spawn_blocking(move || state.pending_url(&id)).await
         else {
             return;
         };
@@ -178,32 +179,37 @@ impl WorkerState {
             value = authorized_fetch(net.as_ref(), url, job.epoch.previews, &permit) => value,
         };
         if let Some(metadata) = metadata {
-            let _ = tokio::task::spawn_blocking(move || self.finish(job, metadata, &changes)).await;
+            let _ = tokio::task::spawn_blocking(move || self.finish(job, body, metadata, &changes))
+                .await;
         }
     }
 
-    fn pending_url(&self, id: &str) -> Option<Url> {
-        let db = self.db.lock().ok()?;
-        if !storage::settings(&db).ok()?.link_previews {
-            return None;
-        }
+    fn pending_url(&self, id: &str) -> Option<(Url, String)> {
+        let _access = self.blobs.access().ok()?;
+        let stored = {
+            let db = self.db.lock().ok()?;
+            if !storage::settings(&db).ok()?.link_previews {
+                return None;
+            }
+            detail::load(&db, id).ok()?
+        };
         let detail::Snapshot::Ready(ItemDetail::Link {
             url,
             title,
             favicon_blob_hash,
             ..
-        }) = detail::load(&db, &self.blobs, id).ok()?
+        }) = stored.decode(&self.blobs).ok()?
         else {
             return None;
         };
         if title.is_some() && favicon_blob_hash.is_some() {
             return None;
         }
-        Url::parse(url.trim()).ok()
+        Some((Url::parse(url.trim()).ok()?, capture::indexed_body(&url)))
     }
 
-    fn finish(&self, job: Job, metadata: Metadata, changes: &watch::Receiver<u64>) {
-        if let Ok(Some(card)) = self.persist(&job, metadata, changes)
+    fn finish(&self, job: Job, body: String, metadata: Metadata, changes: &watch::Receiver<u64>) {
+        if let Ok(Some(card)) = self.persist(&job, body, metadata, changes)
             && let Some(listener) = &self.listener
         {
             listener.on_item_updated(card);
@@ -213,18 +219,42 @@ impl WorkerState {
     fn persist(
         &self,
         job: &Job,
+        body: String,
         metadata: Metadata,
         changes: &watch::Receiver<u64>,
     ) -> Result<Option<CardSummary>> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| PasteError::Storage("database lock poisoned".into()))?;
+        let access = self.blobs.access()?;
+        let database = || {
+            self.db
+                .lock()
+                .map_err(|_| PasteError::Storage("database lock poisoned".into()))
+        };
+        if !self.accepts(job, changes) || !job.epoch.permits_write(&*database()?)? {
+            return Ok(None);
+        }
+        let icon = access.put_optional(metadata.icon.as_deref())?;
+        let mut db = database()?;
         let tx = db.transaction()?;
         if !self.accepts(job, changes) || !job.epoch.permits_write(&tx)? {
             return Ok(None);
         }
-        let card = Self::merge(&tx, &self.blobs, &job.id, metadata)?;
+        let card = query::by_id(&tx, &self.blobs, &job.id)?;
+        let CardMetadata::Link {
+            title,
+            favicon_blob_hash,
+            ..
+        } = card.metadata
+        else {
+            return Err(PasteError::NotFound);
+        };
+        let card = storage::update_link(
+            &tx,
+            &self.blobs,
+            &job.id,
+            body,
+            title.or(metadata.title),
+            favicon_blob_hash.or(icon),
+        )?;
         if !self.accepts(job, changes) {
             return Ok(None);
         }
@@ -234,28 +264,6 @@ impl WorkerState {
 
     fn accepts(&self, job: &Job, changes: &watch::Receiver<u64>) -> bool {
         self.stopped.has_changed().is_ok() && job.epoch.previews == *changes.borrow()
-    }
-
-    fn merge(
-        tx: &rusqlite::Transaction,
-        blobs: &Blobs,
-        id: &str,
-        metadata: Metadata,
-    ) -> Result<CardSummary> {
-        let card = query::by_id(tx, blobs, id)?;
-        let CardMetadata::Link {
-            title,
-            favicon_blob_hash,
-            ..
-        } = card.metadata
-        else {
-            return Err(PasteError::NotFound);
-        };
-        let icon = match (favicon_blob_hash, metadata.icon) {
-            (None, Some(bytes)) => Some(blobs.put(&bytes)?),
-            (old, _) => old,
-        };
-        storage::update_link(tx, blobs, id, title.or(metadata.title), icon)
     }
 }
 

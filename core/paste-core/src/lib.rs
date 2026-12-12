@@ -108,12 +108,29 @@ impl PasteEngine {
             Ok(prepared) => prepared,
             Err(reason) => return Ok((IngestResult::Ignored(reason), None)),
         };
+        // Skip the filesystem entirely for inline captures. A clear during decode
+        // must not even recreate unreferenced files after the sweep has finished.
+        let has_blobs = item.payload.is_some() || item.rich.is_some() || item.thumb.is_some();
+        let access = has_blobs.then(|| self.blobs.access()).transpose()?;
+        let hashes = if let Some(access) = &access {
+            let current = self.capture_policy(snapshot)?;
+            if let Some(reason) = current.rejection_since(policy.clear_generation) {
+                return Ok((IngestResult::Ignored(reason), None));
+            }
+            storage::BlobHashes {
+                payload: access.put_optional(item.payload)?,
+                rich: access.put_optional(item.rich)?,
+                thumb: access.put_optional(item.thumb.as_deref())?,
+            }
+        } else {
+            storage::BlobHashes::default()
+        };
         Ok(self
             .write_capture(
                 snapshot,
                 policy.clear_generation,
                 &hash,
-                storage::CaptureData::Prepared(item),
+                storage::CaptureData::Prepared(&item, hashes),
             )?
             .expect("prepared capture is complete"))
     }
@@ -139,10 +156,7 @@ impl PasteEngine {
         let tx = db.transaction()?;
         let now = now()?;
         let policy = storage::capture_policy(&tx, snapshot, now)?;
-        if policy.clear_generation != clear_generation {
-            return Ok(Some((IngestResult::Ignored(IgnoreReason::Empty), None)));
-        }
-        if let Some(reason) = policy.ignored {
+        if let Some(reason) = policy.rejection_since(clear_generation) {
             return Ok(Some((IngestResult::Ignored(reason), None)));
         }
         let result = storage::save(&tx, &self.blobs, &self.device_id, snapshot, hash, item, now)?;
@@ -206,38 +220,26 @@ impl PasteEngine {
         probe: impl Fn(&Path) -> std::io::Result<bool>,
     ) -> Result<ItemDetail> {
         let snapshot = {
-            let mut db = self.db()?;
-            let tx = db.transaction()?;
-            let snapshot = detail::load(&tx, &self.blobs, id)?;
-            tx.commit()?;
-            snapshot
+            let _access = self.blobs.access()?;
+            let stored = detail::load(&*self.db()?, id)?;
+            stored.decode(&self.blobs)?
         };
-        Ok(snapshot.resolve(probe))
+        snapshot.resolve(probe)
     }
     pub fn delete_item(&self, id: &str) -> Result<()> {
-        let changed = self.db()?.execute(
-            "UPDATE items SET history_removed_at=?1, deleted_at=CASE WHEN NOT EXISTS
-             (SELECT 1 FROM pinboard_items WHERE item_id=items.id) THEN ?1 END
-             WHERE id=?2 AND deleted_at IS NULL AND history_removed_at IS NULL",
-            params![now()?, id],
-        )?;
-        if changed == 0 {
-            return Err(PasteError::NotFound);
-        }
-        self.notify_history();
-        Ok(())
+        self.remove_item_reference(id, None, false)
     }
     pub fn clear_history(&self) -> Result<()> {
-        self.collect_history(true)
+        self.collect_history(true, || storage::compact(&*self.db()?))
     }
     pub fn run_maintenance_gc(&self) -> Result<()> {
-        self.collect_history(false)
+        self.collect_history(false, || Ok(()))
     }
-    fn collect_history(&self, clear: bool) -> Result<()> {
+    fn collect_history(&self, clear: bool, finish: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut notify = false;
         let result = {
             let mut db = self.db()?;
-            let result = storage::with_durable_deletes(&mut db, |db| {
+            storage::with_durable_deletes(&mut db, |db| {
                 let tx = db.transaction()?;
                 let changes = if clear {
                     self.worker.invalidate();
@@ -247,14 +249,13 @@ impl PasteEngine {
                 };
                 tx.commit()?;
                 notify = clear || changes > 0;
-                storage::sweep(db, &self.blobs)
-            });
-            if clear {
-                result.and_then(|()| storage::compact(&db))
-            } else {
-                result
-            }
-        };
+                Ok(())
+            })
+        }
+        // Release disk space before VACUUM needs room for a second copy. A
+        // failed compaction must not strand all the blobs we just unreferenced.
+        .and_then(|()| self.blobs.sweep(|| storage::live_blob_hashes(&*self.db()?)))
+        .and_then(|()| finish());
         if notify {
             self.notify_history();
         }
@@ -310,9 +311,20 @@ impl PasteEngine {
         favicon_blob_hash: Option<String>,
     ) -> Result<()> {
         let card = {
+            let access = self.blobs.access()?;
+            let stored = detail::load(&*self.db()?, id)?;
+            let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) =
+                stored.decode(&self.blobs)?
+            else {
+                return Err(PasteError::InvalidInput("expected a link".into()));
+            };
+            let body = capture::indexed_body(&url);
+            if let Some(hash) = &favicon_blob_hash {
+                access.require_file(hash)?;
+            }
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let card = storage::update_link(&tx, &self.blobs, id, title, favicon_blob_hash)?;
+            let card = storage::update_link(&tx, &self.blobs, id, body, title, favicon_blob_hash)?;
             tx.commit()?;
             card
         };

@@ -99,6 +99,8 @@ struct CardSummary {
     custom_title: Option<String>,
     #[uniffi(default = [])]
     pinboard_ids: Vec<String>,
+    #[uniffi(default = true)]
+    in_history: bool,
     id: String,
     kind: ItemKind,
     preview_text: String,

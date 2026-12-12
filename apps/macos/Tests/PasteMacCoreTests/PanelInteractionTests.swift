@@ -626,12 +626,13 @@ private final class GatedQueryDataSource: PanelDataSource, @unchecked Sendable {
     func deletePinboard(id: String) async throws { throw Failure.simulatedFailure }
     func reorderPinboards(ids: [String]) async throws { throw Failure.simulatedFailure }
     func pinItem(pinboardId: String, itemId: String) async throws -> Bool { throw Failure.simulatedFailure }
-    func unpinItem(pinboardId: String, itemId: String) async throws { throw Failure.simulatedFailure }
+    func removeItemReference(itemId: String, pinboardId: String?, requireRetained: Bool) async throws {
+        if pinboardId != nil { throw Failure.simulatedFailure }
+    }
     func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws { throw Failure.simulatedFailure }
     func renameItem(id: String, title: String?) async throws -> CardSummary { throw Failure.simulatedFailure }
     func deleteItemPermanently(id: String) async throws { throw Failure.simulatedFailure }
     func listSourceApps() async throws -> [SourceAppSummary] { [] }
-    func deleteItem(id: String) async throws {}
     func loadItemDetail(id: String) async throws -> ItemDetail {
         if holdDetails.withLock({ $0 }) {
             detailInFlightCount.withLock { $0 += 1 }
@@ -1193,12 +1194,13 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     func deletePinboard(id: String) async throws { try await underlying.deletePinboard(id: id) }
     func reorderPinboards(ids: [String]) async throws { try await underlying.reorderPinboards(ids: ids) }
     func pinItem(pinboardId: String, itemId: String) async throws -> Bool { try await underlying.pinItem(pinboardId: pinboardId, itemId: itemId) }
-    func unpinItem(pinboardId: String, itemId: String) async throws { try await underlying.unpinItem(pinboardId: pinboardId, itemId: itemId) }
+    func removeItemReference(itemId: String, pinboardId: String?, requireRetained: Bool) async throws {
+        try await underlying.removeItemReference(itemId: itemId, pinboardId: pinboardId, requireRetained: requireRetained)
+    }
     func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws { try await underlying.movePinboardItem(pinboardId: pinboardId, itemId: itemId, toIndex: toIndex) }
     func renameItem(id: String, title: String?) async throws -> CardSummary { try await underlying.renameItem(id: id, title: title) }
     func deleteItemPermanently(id: String) async throws { try await underlying.deleteItemPermanently(id: id) }
     func listSourceApps() async throws -> [SourceAppSummary] { try await underlying.listSourceApps() }
-    func deleteItem(id: String) async throws { try await underlying.deleteItem(id: id) }
     func loadItemDetail(id: String) async throws -> ItemDetail { try await underlying.loadItemDetail(id: id) }
     func isCapturePaused() async throws -> Bool { try await underlying.isCapturePaused() }
     func getSettings() async throws -> Settings { try await underlying.getSettings() }
@@ -1497,9 +1499,9 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     let backend = PasteEngineBackend(engine: store.engine, dataDirectory: store.dir)
 
     // Plain-text drag strips HTML representation and keeps only plain string
-    let richDrag = try await backend.dragItems(id: card.id, plain: false)
+    let richDrag = try await backend.dragPayload(id: card.id, plain: false).items
     #expect(richDrag.first?.data(forType: .html) == html)
-    let plainDrag = try await backend.dragItems(id: card.id, plain: true)
+    let plainDrag = try await backend.dragPayload(id: card.id, plain: true).items
     #expect(plainDrag.first?.string(forType: .string) == "hello")
     #expect(plainDrag.first?.data(forType: .html) == nil)
 
@@ -1955,7 +1957,14 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     model.dispatch(.openModal(.editPinboard(board)))
     try await waitUntil { modalEditor()?.string == "项目" }
     let edit = try #require(modalEditor())
-    edit.insertText("新名称", replacementRange: NSRange(location: 0, length: edit.string.utf16.count))
+    edit.setSelectedRange(NSRange(location: edit.string.utf16.count, length: 0))
+    let selectAll = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "a",
+        charactersIgnoringModifiers: "a", isARepeat: false, keyCode: UInt16(kVK_ANSI_A)))
+    #expect(window.performKeyEquivalent(with: selectAll))
+    #expect(edit.selectedRange() == NSRange(location: 0, length: edit.string.utf16.count))
+    edit.insertText("新名称", replacementRange: edit.selectedRange())
+    #expect(edit.string == "新名称")
     edit.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
     #expect(model.focusState.acceptsDeckSwitch)
     #expect(try store.engine.listPinboards()[0].name == "项目")
@@ -1983,7 +1992,7 @@ private final class GateableBackendDataSource: PanelDataSource, @unchecked Senda
     model.dispatch(.selectDeck(.pinboard(id: a.id)))
     try await waitUntil { model.isCurrentPageReady && model.cards.count == 2 }
     let id = try #require(model.cards.first?.id)
-    model.movePinboardItem(boardID: a.id, cardID: id, toIndex: 1)
+    model.moveCardInActivePinboard(cardID: id, to: 1)
     let filter = QueryFilter(scope: .pinboard(id: a.id))
     try await waitUntil { (try? engine.queryCards(filter: filter).items.last?.id) == id }
     model.renameCard(id: id, title: "第二稿")

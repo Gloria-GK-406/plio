@@ -184,10 +184,32 @@ impl PasteEngine {
     }
 
     pub fn unpin_item(&self, pinboard_id: &str, item_id: &str) -> Result<()> {
+        self.remove_item_reference(item_id, Some(pinboard_id), false)
+    }
+
+    /// A missing board ID means the history reference. When the user saw
+    /// another reference, do not turn a failed pin into a permanent deletion.
+    pub fn remove_item_reference(
+        &self,
+        item_id: &str,
+        pinboard_id: Option<&str>,
+        require_retained: bool,
+    ) -> Result<()> {
         self.change_pinboards(|tx| {
-            tx.execute("DELETE FROM pinboard_items WHERE pinboard_id=? AND item_id=?", [pinboard_id,item_id])?;
-            tx.execute("UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM pinboard_items WHERE item_id=items.id)",params![now()?,item_id])?;
+            let stamp = now()?;
+            if let Some(board) = pinboard_id {
+                tx.execute("DELETE FROM pinboard_items WHERE pinboard_id=? AND item_id=?", [board,item_id])?;
+            } else {
+                required(tx.execute(
+                    "UPDATE items SET history_removed_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NULL",
+                    params![stamp,item_id],
+                )?)?;
+            }
+            let orphaned = tx.execute("UPDATE items SET deleted_at=? WHERE id=? AND deleted_at IS NULL AND history_removed_at IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM pinboard_items WHERE item_id=items.id)",params![stamp,item_id])?;
+            if require_retained && orphaned > 0 {
+                return Err(PasteError::InvalidInput("移出后卡片将不再保留，已取消操作".into()));
+            }
             Ok(())
         })
     }

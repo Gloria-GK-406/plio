@@ -3,24 +3,20 @@ import PasteCoreBridge
 import SwiftUI
 
 extension PanelDataSource {
-    @MainActor func dragItems(id: String, plain: Bool = false) async throws -> [NSPasteboardItem] {
+    @MainActor func dragPayload(id: String, plain: Bool = false) async throws -> PasteboardPayload {
         try await PasteExecutor.representations(of: loadItemDetail(id: id), plain: plain, forDrag: true)
     }
 }
 
 struct CardDragSource: NSViewRepresentable {
     let card: CardSummary
-    let source: any PanelDataSource
-    let dragCoordinator: DeckDragCoordinator
-    let canStartDrag: () -> Bool
-    let allowsInternalOnlyDrag: () -> Bool
-    let isPlainTextShortcut: (NSEvent.ModifierFlags) -> Bool
-    let onSelect: () -> Void
-    let onDoubleClick: (_ plainText: Bool) -> Void
-    let onMissing: () -> Void
-    let onNoPlainText: () -> Void
-    let onExit: () -> Void
+    let model: PanelViewModel
+    let pageVersion: UInt64
     let menu: () -> NSMenu
+
+    private func interactionCheck() -> @MainActor () -> Bool {
+        model.cardInteractionCheck(id: card.id, version: pageVersion)
+    }
 
     static func pasteboardItems(
         from items: [NSPasteboardItem],
@@ -42,72 +38,89 @@ struct CardDragSource: NSViewRepresentable {
     func updateNSView(_ view: SourceView, context: Context) { view.card = self }
 
     final class SourceView: NSView, NSDraggingSource {
+        private struct Press {
+            let event: NSEvent
+            let id: String
+            let isCurrent: @MainActor () -> Bool
+        }
+
         var card: CardDragSource?
-        private var down: NSEvent?
+        private var down: Press?
         private var preparing: Task<Void, Never>?
+        private var dragPayload: PasteboardPayload?
         private var leftDeck = false
         private var isInternalOnlySession = false
 
         override func menu(for event: NSEvent) -> NSMenu? {
-            guard let card, card.canStartDrag() else { return nil }
+            guard let card else { return nil }
+            let isCurrent = card.interactionCheck()
+            guard isCurrent() else { return nil }
             // AppKit asks for a context menu before delivering a Control-click.
-            if event.type == .leftMouseDown, card.isPlainTextShortcut(event.modifierFlags) { return nil }
+            if event.type == .leftMouseDown, card.model.isPlainTextShortcut(event.modifierFlags) { return nil }
             return card.menu()
         }
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func mouseDown(with event: NSEvent) {
-            guard let card, card.canStartDrag() else {
-                down = nil
-                return
-            }
-            down = event
+            down = nil
+            guard let card else { return }
+            // The same click can close a preview before being delivered here.
+            // Bind the session to this press, not the previous SwiftUI render.
+            let isCurrent = card.interactionCheck()
+            guard isCurrent() else { return }
+            down = Press(event: event, id: card.card.id, isCurrent: isCurrent)
             leftDeck = false
-            card.onSelect()
+            card.model.dispatch(.selectCard(id: card.card.id))
         }
         override func mouseUp(with event: NSEvent) {
             preparing?.cancel()
             preparing = nil
-            down = nil
-            if event.clickCount == 2, let card, card.canStartDrag() {
-                card.onDoubleClick(card.isPlainTextShortcut(event.modifierFlags))
-            }
+            defer { down = nil }
+            guard event.clickCount == 2, let press = down, let card = currentCard(for: press) else { return }
+            card.model.pasteCard(id: press.id, plainText: card.model.isPlainTextShortcut(event.modifierFlags))
+        }
+        private func currentCard(for press: Press) -> CardDragSource? {
+            guard window?.isVisible == true, card?.card.id == press.id, press.isCurrent() else { return nil }
+            return card
         }
         override func mouseDragged(with event: NSEvent) {
-            guard let start = down, let card, card.canStartDrag() else { return }
-            let a = start.locationInWindow
+            guard let press = down, let card = currentCard(for: press) else { return }
+            let a = press.event.locationInWindow
             let b = event.locationInWindow
             guard hypot(a.x - b.x, a.y - b.y) >= 4 else { return }
-            let plain = card.isPlainTextShortcut(start.modifierFlags) || card.isPlainTextShortcut(event.modifierFlags)
+            let plain = card.model.isPlainTextShortcut(press.event.modifierFlags) || card.model.isPlainTextShortcut(event.modifierFlags)
             down = nil
             preparing = Task { [weak self] in
-                let items = try? await card.source.dragItems(id: card.card.id, plain: plain)
-                guard !Task.isCancelled else { return }
-                self?.startDrag(items ?? [], card: card, event: start, plain: plain)
+                do {
+                    let payload = try await card.model.dataSource.dragPayload(id: press.id, plain: plain)
+                    guard !Task.isCancelled, let self, let current = currentCard(for: press) else { return }
+                    let items = prepareDrag(payload, card: current, plain: plain)
+                    guard !items.isEmpty else { return }
+                    beginDraggingSession(
+                        with: draggingItems(items, card: current.card, event: press.event), event: press.event, source: self)
+                } catch {
+                    guard !Task.isCancelled, let current = self?.currentCard(for: press) else { return }
+                    current.model.presentHUD(.readFailed)
+                }
             }
         }
 
-        private func startDrag(_ items: [NSPasteboardItem], card: CardDragSource, event: NSEvent, plain: Bool) {
-            guard window?.isVisible == true, self.card?.card.id == card.card.id, card.canStartDrag() else { return }
+        func prepareDrag(_ payload: PasteboardPayload, card: CardDragSource, plain: Bool) -> [NSPasteboardItem] {
             let prepared = CardDragSource.pasteboardItems(
-                from: items,
+                from: payload.items,
                 card: card.card,
                 plain: plain,
-                allowsInternalOnly: card.allowsInternalOnlyDrag()
+                allowsInternalOnly: !card.model.pinboards.isEmpty
             )
             guard !prepared.items.isEmpty else {
-                if plain, card.card.kind == .image {
-                    card.onNoPlainText()
-                } else {
-                    card.onMissing()
-                }
-                return
+                card.model.presentHUD(plain && card.card.kind == .image ? .noPlainText : .missingDragFiles)
+                return []
             }
+            dragPayload = payload
             isInternalOnlySession = prepared.isInternalOnly
-            card.dragCoordinator.beginDrag(cardID: card.card.id, source: self)
-            beginDraggingSession(
-                with: draggingItems(prepared.items, card: card.card, event: event), event: event, source: self)
+            card.model.dragCoordinator.beginDrag(cardID: card.card.id, source: self)
+            return prepared.items
         }
 
         private func draggingItems(_ items: [NSPasteboardItem], card: CardSummary, event: NSEvent)
@@ -138,20 +151,32 @@ struct CardDragSource: NSViewRepresentable {
                 leftDeck = false
             }
         }
+        func didDropInsideDeck() {
+            dragPayload = nil
+        }
+
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            finishDrag(operation: operation)
+        }
+
+        func finishDrag(operation: NSDragOperation) {
+            // Internal drops released their payload in performDragOperation.
+            // Only successful external receivers may still need the file later.
+            if !operation.isEmpty { dragPayload?.handedToReceiver() }
+            dragPayload = nil
             isInternalOnlySession = false
             leftDeck = false
-            card?.dragCoordinator.endCardDrag()
+            card?.model.dragCoordinator.endCardDrag()
         }
         private func leaveDeck() {
             guard !leftDeck else { return }
             leftDeck = true
             if isInternalOnlySession {
-                card?.dragCoordinator.clearTarget()
-                card?.onMissing()
+                card?.model.dragCoordinator.clearTarget()
+                card?.model.presentHUD(.missingDragFiles)
             } else {
-                card?.dragCoordinator.endCardDrag()
-                card?.onExit()
+                card?.model.dragCoordinator.endCardDrag()
+                card?.model.onDragOutside()
             }
         }
     }

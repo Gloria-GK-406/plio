@@ -3,7 +3,8 @@ use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
 const CARD_FIELDS: &str = "i.id, i.preview_text,
     CASE WHEN i.kind='files' THEN json_remove(i.meta_json,'$.paths') ELSE i.meta_json END,
-    i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at,i.custom_title";
+    i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at,i.custom_title,
+    i.history_removed_at IS NULL";
 
 fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
     let (
@@ -17,7 +18,8 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         created_at,
         updated_at,
         custom_title,
-    ): (_, _, String, Option<String>, _, _, i64, _, _, _) = row.try_into()?;
+        in_history,
+    ): (_, _, String, Option<String>, _, _, i64, _, _, _, _) = row.try_into()?;
     let metadata: CardMetadata = serde_json::from_str(&json)?;
     Ok(CardSummary {
         id,
@@ -31,6 +33,7 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         created_at,
         updated_at,
         custom_title,
+        in_history,
         pinboard_ids: Vec::new(),
     })
 }
@@ -65,7 +68,7 @@ fn search_clause(sql: &mut String, args: &mut Vec<Value>, term: String) {
         0 => {}
         1 | 2 => {
             sql.push_str(
-                " AND (instr(i.search_text,?)>0 OR (i.custom_title IS NOT NULL AND instr(lower(i.custom_title),?)>0))",
+                " AND (instr(i.search_text,?)>0 OR (i.custom_title IS NOT NULL AND instr(paste_normalize(i.custom_title),?)>0))",
             );
             args.extend([term.clone().into(), term.into()]);
         }
@@ -161,8 +164,8 @@ fn page_cursor(group: bool, row: &Row<'_>, item: &CardSummary) -> Result<CardCur
     let id = item.id.clone();
     Ok(if group {
         CardCursor::Pinboard {
-            position: row.get(10)?,
-            added_at: row.get(11)?,
+            position: row.get("position")?,
+            added_at: row.get("added_at")?,
             id,
         }
     } else {

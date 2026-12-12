@@ -49,19 +49,3 @@ CREATE TABLE pinboard_items (
 CREATE INDEX pinboards_order ON pinboards(position,created_at,id);
 CREATE INDEX pinboard_items_order ON pinboard_items(pinboard_id,position,added_at DESC,item_id DESC);
 CREATE INDEX pinboard_items_by_item ON pinboard_items(item_id);
-
-CREATE VIRTUAL TABLE items_fts USING fts5(search_text, custom_title, tokenize='trigram', content='', contentless_delete=1);
-CREATE TRIGGER items_insert AFTER INSERT ON items WHEN new.deleted_at IS NULL BEGIN
-    INSERT INTO items_fts(rowid,search_text,custom_title) VALUES(new.seq,new.search_text,new.custom_title);
-END;
-CREATE TRIGGER items_update AFTER UPDATE OF search_text,custom_title,deleted_at ON items BEGIN
-    DELETE FROM items_fts WHERE rowid=old.seq;
-    INSERT INTO items_fts(rowid,search_text,custom_title) SELECT new.seq,new.search_text,new.custom_title WHERE new.deleted_at IS NULL;
-END;
-CREATE TRIGGER items_delete AFTER DELETE ON items WHEN old.deleted_at IS NULL BEGIN
-    DELETE FROM items_fts WHERE rowid=old.seq;
-END;
-
-INSERT INTO items_fts(rowid,search_text,custom_title)
-    SELECT seq,search_text,custom_title FROM items WHERE deleted_at IS NULL;
-PRAGMA user_version=4;

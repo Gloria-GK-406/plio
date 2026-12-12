@@ -75,6 +75,7 @@ private enum TabEmphasis: Equatable {
 }
 
 struct PinboardTabBarView: View {
+    private static let tabHeight: CGFloat = 27
     private static let tabSpacing: CGFloat = 4
     private static let edgeFadeWidth: CGFloat = 18
 
@@ -140,8 +141,13 @@ struct PinboardTabBarView: View {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { rect in
                 dragCoordinator.updatePinboardViewport(rect, owner: geometryOwner)
             }
-            .onChange(of: model.activeDeck) { _, deck in
-                scrollToDeck(deck, using: proxy)
+            .onChange(of: model.activeDeck, initial: true) { previous, deck in
+                // 搜索会暂时移除整个标签栏。重新挂载时直接还原选中项的位置。
+                if previous == deck {
+                    if deck != .history { proxy.scrollTo(deck) }
+                } else {
+                    scrollToDeck(deck, using: proxy)
+                }
             }
         }
     }
@@ -307,7 +313,7 @@ struct PinboardTabBarView: View {
         .font(.system(size: 12.5, weight: .semibold))
         .foregroundStyle(.primary.opacity(isActive || emphasis.isDropFeedback ? 1.0 : 0.76))
         .padding(.horizontal, 10)
-        .frame(height: 27)
+        .frame(height: Self.tabHeight)
         .background { tabBackground(color: color, isActive: isActive, emphasis: emphasis) }
         .contentShape(Capsule())
     }
@@ -338,23 +344,14 @@ struct PinboardTabBarView: View {
         }
     }
 
-    @ViewBuilder
     private func activePill(color: PinboardColor?) -> some View {
-        if let color {
-            Capsule()
-                .fill(color.tint.opacity(colorScheme == .dark ? 0.22 : 0.15))
-                .overlay {
-                    Capsule()
-                        .strokeBorder(color.tint.opacity(colorScheme == .dark ? 0.56 : 0.44), lineWidth: 0.75)
-                }
-        } else {
-            Capsule()
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.11))
-                .overlay {
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.09), lineWidth: 0.75)
-                }
-        }
+        let dark = colorScheme == .dark
+        let tint = color?.tint ?? Color.primary
+        let fill = color == nil ? (dark ? 0.16 : 0.11) : (dark ? 0.22 : 0.15)
+        let border = color == nil ? (dark ? 0.16 : 0.09) : (dark ? 0.56 : 0.44)
+        let shape = RoundedRectangle(cornerRadius: Self.tabHeight / 2, style: .circular)
+        return shape.fill(tint.opacity(fill))
+            .overlay { shape.strokeBorder(tint.opacity(border), lineWidth: 0.75) }
     }
 
     private func tabShadowColor(color: PinboardColor?, emphasis: TabEmphasis) -> Color {

@@ -9,13 +9,12 @@ public protocol PanelDataSource: Sendable {
     func deletePinboard(id: String) async throws
     func reorderPinboards(ids: [String]) async throws
     func pinItem(pinboardId: String, itemId: String) async throws -> Bool
-    func unpinItem(pinboardId: String, itemId: String) async throws
+    func removeItemReference(itemId: String, pinboardId: String?, requireRetained: Bool) async throws
     func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws
     func renameItem(id: String, title: String?) async throws -> CardSummary
     func deleteItemPermanently(id: String) async throws
     func queryCards(filter: QueryFilter) async throws -> CardPage
     func listSourceApps() async throws -> [SourceAppSummary]
-    func deleteItem(id: String) async throws
     func loadItemDetail(id: String) async throws -> ItemDetail
     func isCapturePaused() async throws -> Bool
     func getSettings() async throws -> Settings
@@ -62,8 +61,8 @@ public struct PasteEngineBackend: PanelDataSource {
         try engine.pinItem(pinboardId: pinboardId, itemId: itemId)
     }
 
-    @concurrent public func unpinItem(pinboardId: String, itemId: String) async throws {
-        try engine.unpinItem(pinboardId: pinboardId, itemId: itemId)
+    @concurrent public func removeItemReference(itemId: String, pinboardId: String?, requireRetained: Bool) async throws {
+        try engine.removeItemReference(itemId: itemId, pinboardId: pinboardId, requireRetained: requireRetained)
     }
 
     @concurrent public func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws {
@@ -86,11 +85,6 @@ public struct PasteEngineBackend: PanelDataSource {
     @concurrent
     public func listSourceApps() async throws -> [SourceAppSummary] {
         try engine.listSourceApps()
-    }
-
-    @concurrent
-    public func deleteItem(id: String) async throws {
-        try engine.deleteItem(id: id)
     }
 
     public func loadItemDetail(id: String) async throws -> ItemDetail {

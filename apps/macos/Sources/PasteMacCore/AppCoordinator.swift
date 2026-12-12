@@ -4,11 +4,18 @@ import PasteCoreBridge
 
 @MainActor @Observable
 final class HistoryClearAction {
+    private struct PinFailure: LocalizedError {
+        var errorDescription: String? { "有卡片未能固定到分组，已取消清空历史记录。请检查分组后再试。" }
+    }
+
     private(set) var isRunning = false
+    private let panel: PanelViewModel?
     private let clear: @Sendable () async throws -> Void
     private let onError: @MainActor (any Error) -> Void
 
-    init(clear: @escaping @Sendable () async throws -> Void, onError: @escaping @MainActor (any Error) -> Void) {
+    init(panel: PanelViewModel? = nil, clear: @escaping @Sendable () async throws -> Void,
+         onError: @escaping @MainActor (any Error) -> Void) {
+        self.panel = panel
         self.clear = clear
         self.onError = onError
     }
@@ -16,10 +23,16 @@ final class HistoryClearAction {
     func run() {
         guard !isRunning else { return }
         isRunning = true
+        let pending = panel?.beginHistoryClear()
         Task {
-            defer { isRunning = false }
-            do { try await clear() }
-            catch { onError(error) }
+            defer {
+                panel?.endHistoryClear()
+                isRunning = false
+            }
+            do {
+                if let pending, await !pending.value { throw PinFailure() }
+                try await clear()
+            } catch { onError(error) }
         }
     }
 }
@@ -70,7 +83,7 @@ public final class AppCoordinator {
     public let executor: PasteExecutor
     public let panelViewModel: PanelViewModel
     public private(set) var panel: PastePanelController?
-    lazy var clearHistory = HistoryClearAction(clear: { [engine] in
+    lazy var clearHistory = HistoryClearAction(panel: panelViewModel, clear: { [engine] in
         try await engine.clearHistoryOffMain()
     }, onError: Self.presentError)
     private let monitor: ClipboardMonitor

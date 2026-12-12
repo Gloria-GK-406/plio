@@ -58,82 +58,6 @@ private func makeMockPasteboard(cardID: String?, extraText: String? = nil) -> NS
     return pb
 }
 
-private func makeTestCard(id: String, text: String = "sample", updatedAt: Int64 = 100) -> CardSummary {
-    CardSummary(
-        id: id,
-        kind: .text,
-        previewText: text,
-        metadata: .text(characters: UInt64(text.count), lines: 1, richFormat: nil),
-        thumbnailPath: nil,
-        sourceAppId: "app",
-        sourceAppName: "App",
-        byteSize: UInt64(text.utf8.count),
-        createdAt: updatedAt,
-        updatedAt: updatedAt
-    )
-}
-
-@MainActor
-private final class ControlledDataSource: PanelDataSource, @unchecked Sendable {
-    var boards: [Pinboard] = []
-    var queryHandler: (@MainActor (QueryFilter) async throws -> CardPage)?
-    var listPinboardsHandler: (@MainActor () async throws -> [Pinboard])?
-    var moveCalls: [(boardID: String, cardID: String, toIndex: UInt32)] = []
-    var reorderCalls: [[String]] = []
-
-    func listPinboards() async throws -> [Pinboard] {
-        if let listPinboardsHandler { return try await listPinboardsHandler() }
-        return boards
-    }
-    func createPinboard(name: String, color: PinboardColor, pinCardID: String?) async throws -> Pinboard {
-        Pinboard(id: UUID().uuidString, name: name, color: color, position: 0, itemCount: 0)
-    }
-    func updatePinboard(id: String, name: String?, color: PinboardColor?) async throws -> Pinboard {
-        boards.first { $0.id == id } ?? Pinboard(id: id, name: name ?? "", color: color ?? .blue, position: 0, itemCount: 0)
-    }
-    func deletePinboardIfEmpty(id: String) async throws -> DeletePinboardResult { .deleted }
-    func deletePinboard(id: String) async throws {}
-    func reorderPinboards(ids: [String]) async throws {
-        reorderCalls.append(ids)
-        boards = ids.compactMap { id in boards.first { $0.id == id } }
-    }
-    func pinItem(pinboardId: String, itemId: String) async throws -> Bool { true }
-    func unpinItem(pinboardId: String, itemId: String) async throws {}
-    func movePinboardItem(pinboardId: String, itemId: String, toIndex: UInt32) async throws {
-        moveCalls.append((pinboardId, itemId, toIndex))
-    }
-    func renameItem(id: String, title: String?) async throws -> CardSummary { makeTestCard(id: id) }
-    func deleteItemPermanently(id: String) async throws {}
-    func queryCards(filter: QueryFilter) async throws -> CardPage {
-        if let queryHandler { return try await queryHandler(filter) }
-        return CardPage(items: [], nextCursor: nil)
-    }
-    func listSourceApps() async throws -> [SourceAppSummary] { [] }
-    func deleteItem(id: String) async throws {}
-    func loadItemDetail(id: String) async throws -> ItemDetail { .text(text: "", rich: nil) }
-    func isCapturePaused() async throws -> Bool { false }
-    func getSettings() async throws -> PasteCoreBridge.Settings {
-        PasteCoreBridge.Settings(
-            retentionPolicy: .days30,
-            maxItemBytes: 10 * 1024 * 1024,
-            ignoredApps: [],
-            linkPreviews: false,
-            soundEnabled: false,
-            launchAtLogin: false,
-            shortcut: nil,
-            pasteMode: .pasteToActiveApp,
-            alwaysPastePlainText: false,
-            quickPasteModifier: .command,
-            plainTextKey: .shift,
-            ignoreConcealed: true,
-            ignoreTransient: true,
-            showDuringScreenSharing: false,
-            ignoredAppsInitialized: false
-        )
-    }
-    nonisolated func blobURL(for hash: String) -> URL? { nil }
-}
-
 // MARK: - 1. DeckDragCoordinator Geometry, Viewport Clipping (P1-02) & Owner Tokens (P1-07)
 
 @MainActor
@@ -745,6 +669,80 @@ private final class ControlledDataSource: PanelDataSource, @unchecked Sendable {
 // MARK: - 5. Drag-to-Pin & In-Board Reorder Commits + Paste Stability
 
 @MainActor
+@Test func onlyAnExternalImageDropKeepsItsExport() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    let engine = store.engine
+    let group = try engine.createPinboard(name: "图片", color: .purple)
+    guard case let .inserted(image) = try engine.ingest(
+        snapshot: .init(sourceAppId: "fixture", sourceAppName: "Test", image: pixel)
+    ), case let .image(original, _, _, _) = try engine.loadItemDetail(id: image.id) else {
+        Issue.record("图片样例创建失败")
+        return
+    }
+    let backend = PasteEngineBackend(engine: engine, dataDirectory: store.dir)
+    let model = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    model.openPanel()
+    defer { model.closePanel() }
+    try await waitUntil { model.isCurrentPageReady && model.pinboards.count == 1 }
+    let container = DeckDropContainerView(viewModel: model)
+    let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 800, height: 298), styleMask: .borderless,
+                        backing: .buffered, defer: false)
+    panel.contentView = container
+    let owner = UUID()
+    let tab = CGRect(x: 160, y: 12, width: 76, height: 27)
+    model.dragCoordinator.activatePinboardOwner(owner)
+    model.dragCoordinator.updatePinboardViewport(CGRect(x: 45, y: 8, width: 350, height: 36), owner: owner)
+    model.dragCoordinator.updatePinboardFrame(tab, for: group.id, owner: owner)
+    let version = try #require(model.displayedPage?.version)
+    let card = CardDragSource(card: image, model: model, pageVersion: version, menu: { NSMenu() })
+    let source = CardDragSource.SourceView()
+    source.card = card
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    func prepare() async throws -> URL {
+        let items = source.prepareDrag(try await backend.dragPayload(id: image.id), card: card, plain: false)
+        board.clearContents()
+        try #require(board.writeObjects(items))
+        let file = try #require(board.string(forType: .fileURL).flatMap(URL.init(string:)))
+        try #require(file.path != original)
+        try #require(try Data(contentsOf: file) == pixel)
+        return file
+    }
+
+    let cancelled = try await prepare()
+    source.finishDrag(operation: [])
+    try await waitUntil { !FileManager.default.fileExists(atPath: cancelled.path) }
+
+    let pinned = try await prepare()
+    let info = MockDraggingInfo(window: panel, location: CGPoint(x: tab.midX, y: container.bounds.height - tab.midY),
+                                pasteboard: board, source: source)
+    try #require(container.draggingEntered(info) == .copy)
+    try #require(container.performDragOperation(info))
+    source.finishDrag(operation: .copy)
+    try await waitUntil { !FileManager.default.fileExists(atPath: pinned.path) }
+    try await waitUntil { (try? engine.listPinboards().first?.itemCount) == 1 }
+    #expect(try Data(contentsOf: URL(fileURLWithPath: original)) == pixel)
+
+    let external = try await prepare()
+    defer { try? FileManager.default.removeItem(at: external) }
+    source.finishDrag(operation: .copy)
+    // A reference to an existing file, even one in the export directory, must
+    // never become a disposable export just because it has a file URL.
+    guard case let .inserted(reference) = try engine.ingest(snapshot: .init(
+        sourceAppId: "fixture", sourceAppName: "Test", files: [external.path]
+    )) else { Issue.record("文件样例创建失败"); return }
+    let fileCard = CardDragSource(card: reference, model: model, pageVersion: version, menu: { NSMenu() })
+    source.card = fileCard
+    let fileItems = source.prepareDrag(try await backend.dragPayload(id: reference.id), card: fileCard, plain: false)
+    #expect(fileItems.first?.string(forType: .fileURL) == external.absoluteString)
+    source.finishDrag(operation: [])
+    try await Task.sleep(for: .milliseconds(60))
+    #expect(try Data(contentsOf: external) == pixel)
+}
+
+@MainActor
 @Test func dragPinTriggersPulseOnNewAddAndShowsHUDOnDuplicateWithoutClosingPanel() async throws {
     let store = try TestStore()
     defer { try? store.remove() }
@@ -817,7 +815,8 @@ private final class ControlledDataSource: PanelDataSource, @unchecked Sendable {
     let boardFilter = QueryFilter(scope: .pinboard(id: board.id))
     try await waitUntil { (try? engine.queryCards(filter: boardFilter).items.map(\.id)) == expectedOrder }
 
-    _ = await model.executePaste(id: firstID)
+    let outcome = await model.executePaste(id: firstID)
+    #expect(outcome == .pasted)
     #expect(try engine.queryCards(filter: boardFilter).items.map(\.id) == expectedOrder)
 }
 

@@ -133,6 +133,15 @@ impl PasteEngine {
     pub fn unpin_item(&self, pinboard_id: String, item_id: String) -> Result<()> {
         self.0.unpin_item(&pinboard_id, &item_id)
     }
+    pub fn remove_item_reference(
+        &self,
+        item_id: String,
+        pinboard_id: Option<String>,
+        require_retained: bool,
+    ) -> Result<()> {
+        self.0
+            .remove_item_reference(&item_id, pinboard_id.as_deref(), require_retained)
+    }
     pub fn move_pinboard_item(
         &self,
         pinboard_id: String,

@@ -29,6 +29,7 @@ import Testing
         Issue.record("Desktop session is locked (CGSSessionScreenIsLocked=1); unlock macOS screen before running PASTE_NATIVE_DROP_TEST=1")
         return
     }
+    try #require(CGPreflightPostEventAccess(), "真实拖拽需要测试进程有投递指针事件的权限")
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
@@ -87,12 +88,84 @@ import Testing
             #expect(item.string(forType: .string) == text)
         } else if let image = snapshot.image {
             #expect(item.data(forType: .png) == image)
+            let url = try #require(item.string(forType: .fileURL).flatMap(URL.init(string:)))
+            try #require(url.deletingLastPathComponent().lastPathComponent == "com.paste.app.drag-exports")
+            try #require(url.pathExtension == "png" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil)
+            try #require(try Data(contentsOf: url) == image)
+            try FileManager.default.removeItem(at: url)
         } else {
             #expect(item.string(forType: .fileURL) == file.absoluteString)
         }
         #expect(!vm.focusState.isVisible)
         #expect(NSPasteboard.general.changeCount == boardVersion)
     }
+    // Share one WindowServer session so physical pointer tests can never run in parallel.
+    try await verifyPinboardDragging(store: f, deck: deck)
+    #expect(NSPasteboard.general.changeCount == boardVersion)
+}
+
+@MainActor private func verifyPinboardDragging(store: TestStore, deck: PastePanelController) async throws {
+    let model = deck.viewModel
+    let engine = store.engine
+    try engine.clearHistory()
+    let a = try engine.createPinboard(name: "工作", color: .blue)
+    let b = try engine.createPinboard(name: "稍后处理", color: .orange)
+    _ = try engine.ingest(snapshot: .init(sourceAppId: "test", sourceAppName: "NativeDrop", text: "第一张"))
+    _ = try engine.ingest(snapshot: .init(sourceAppId: "test", sourceAppName: "NativeDrop", image: pixel))
+    func exportNames() throws -> Set<String> {
+        let directory = DragImageExports.shared.directory
+        return Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    }
+    let before = try exportNames()
+    deck.show()
+    defer { deck.hide(animated: false) }
+    let container = try #require(deck.dropContainerForTesting)
+    let window = try #require(container.window)
+    let coordinator = model.dragCoordinator
+    func screenPoint(_ frame: CGRect?) throws -> CGPoint {
+        let frame = try #require(frame)
+        let point = NSPoint(x: frame.midX, y: container.isFlipped ? frame.midY : container.bounds.height - frame.midY)
+        let screen = window.convertPoint(toScreen: container.convert(point, to: nil))
+        try #require(NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0) == window.windowNumber)
+        return screen
+    }
+    func boardOrder() throws -> [String] {
+        try engine.queryCards(filter: .init(scope: .pinboard(id: a.id))).items.map(\.id)
+    }
+    try await waitUntil {
+        model.isCurrentPageReady && model.cards.count == 2 &&
+            coordinator.pinboardFrames.count == 2 && coordinator.cardSlots.count == 2
+    }
+    try await Task.sleep(for: .milliseconds(350))
+    let ids = model.cards.map(\.id)
+    try #require(model.cards.first?.kind == .image)
+    for id in [ids[0], ids[0], ids[1]] {
+        try await deliverDrag(from: screenPoint(coordinator.cardFrames[id]), to: screenPoint(coordinator.pinboardFrames[a.id]))
+        try await waitUntil { (try? boardOrder().first) == id && coordinator.draggingCardID == nil }
+        #expect(deck.isVisible && model.activeDeck == .history)
+    }
+    #expect(model.lastHUDNotice == .alreadyInPinboard)
+    try #require(try boardOrder() == [ids[1], ids[0]])
+    model.dispatch(.selectDeck(.pinboard(id: a.id)))
+    try await waitUntil { model.canReorderActivePinboard && coordinator.cardSlots[ids[1]]?.slotIndex == 0 }
+    try await Task.sleep(for: .milliseconds(350))
+    try await deliverDrag(from: screenPoint(coordinator.cardFrames[ids[1]]), to: screenPoint(coordinator.cardFrames[ids[0]]))
+    try await waitUntil { (try? boardOrder()) == ids && coordinator.draggingCardID == nil }
+    #expect(deck.isVisible && model.cards.map(\.id) == ids)
+    try await waitUntil { coordinator.cardSlots[ids[1]]?.slotIndex == 1 }
+    try await Task.sleep(for: .milliseconds(350))
+    // Start on the text near the top left, then drag the second card back over the first.
+    let from = try screenPoint(coordinator.cardFrames[ids[1]])
+    let to = try screenPoint(coordinator.cardFrames[ids[0]])
+    try await deliverDrag(from: CGPoint(x: from.x - 40, y: from.y + 48),
+                          to: CGPoint(x: to.x - 40, y: to.y + 48))
+    try await waitUntil { (try? boardOrder()) == [ids[1], ids[0]] && coordinator.draggingCardID == nil }
+    #expect(deck.isVisible && model.cards.map(\.id) == [ids[1], ids[0]])
+
+    try await deliverDrag(from: screenPoint(coordinator.pinboardFrames[a.id]), to: screenPoint(coordinator.pinboardFrames[b.id]))
+    try await waitUntil { (try? engine.listPinboards().map(\.id)) == [b.id, a.id] }
+    #expect(deck.isVisible && model.activeDeck == .pinboard(id: a.id))
+    try await waitUntil { (try? exportNames().subtracting(before).isEmpty) == true }
 }
 
 @MainActor private func deliverDrag(from start: CGPoint, to end: CGPoint) async throws {
@@ -104,6 +177,8 @@ import Testing
 private func postMouseDrag(from start: CGPoint, to end: CGPoint) async throws {
     func post(_ type: CGEventType, at point: CGPoint) throws {
         let event = try #require(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left))
+        event.flags = []
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.post(tap: .cghidEventTap)
     }
     let previous = CGEvent(source: nil)?.location

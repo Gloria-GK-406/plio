@@ -964,7 +964,7 @@ fn migrates_v1_history_and_preserves_fts_identity_across_vacuum() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     assert!(e.get_settings().unwrap().sound_enabled);
     assert_eq!(
@@ -1239,6 +1239,7 @@ fn pinned_content_survives_clear_and_paste_until_last_membership_is_removed() {
             .unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].pinboard_ids, std::slice::from_ref(&board.id));
+        assert!(!page.items[0].in_history);
         assert_eq!(page.items[0].custom_title.as_deref(), Some("客户资料"));
     }
     engine.unpin_item(&board.id, &card.id).unwrap();
@@ -1246,6 +1247,129 @@ fn pinned_content_survives_clear_and_paste_until_last_membership_is_removed() {
         engine.load_item_detail(&card.id),
         Err(PasteError::NotFound)
     ));
+}
+
+#[test]
+fn protected_removal_checks_the_last_reference_at_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let other = PasteEngine::open(dir.path(), "writer", None).unwrap();
+    let card = inserted(engine.ingest(snapshot("retained", "Editor")).unwrap());
+    let first = engine
+        .create_pinboard("原分组", PinboardColor::Teal)
+        .unwrap();
+    let second = engine
+        .create_pinboard("新分组", PinboardColor::Red)
+        .unwrap();
+    // The UI already showed a pin which could not be saved.
+    assert!(engine.remove_item_reference(&card.id, None, true).is_err());
+    assert_eq!(search(&engine, "retained").len(), 1);
+    engine.pin_item(&first.id, &card.id).unwrap();
+    engine.remove_item_reference(&card.id, None, true).unwrap();
+    engine.pin_item(&second.id, &card.id).unwrap();
+    other.unpin_item(&second.id, &card.id).unwrap();
+    assert!(
+        engine
+            .remove_item_reference(&card.id, Some(&first.id), true)
+            .is_err()
+    );
+    engine.run_maintenance_gc().unwrap();
+    let page = engine
+        .query_cards(QueryFilter {
+            scope: QueryScope::Pinboard {
+                id: first.id.clone(),
+            },
+            query: Some("retained".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].pinboard_ids, std::slice::from_ref(&first.id));
+    engine.pin_item(&second.id, &card.id).unwrap();
+    engine
+        .remove_item_reference(&card.id, Some(&first.id), true)
+        .unwrap();
+    engine
+        .remove_item_reference(&card.id, Some(&second.id), false)
+        .unwrap();
+    assert!(matches!(
+        engine.load_item_detail(&card.id),
+        Err(PasteError::NotFound)
+    ));
+}
+
+#[test]
+fn unicode_title_expansion_is_indexed_and_rebuilt_from_v4() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let card = inserted(e.ingest(snapshot("original", "Editor")).unwrap());
+    let group = e
+        .create_pinboard_with_item("资料", PinboardColor::Blue, Some(&card.id))
+        .unwrap();
+    for title in ["İstanbul", "İx"] {
+        e.rename_item(&card.id, Some(title.into())).unwrap();
+        assert_eq!(search(&e, title).len(), 1, "{title}");
+    }
+    drop(e);
+    // v4 indexed the original title. The two-scalar title had no trigram.
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute_batch(
+        "DELETE FROM items_fts;
+        INSERT INTO items_fts(rowid,search_text,custom_title)
+        SELECT seq,search_text,custom_title FROM items WHERE deleted_at IS NULL;
+        PRAGMA user_version=4;",
+    )
+    .unwrap();
+    drop(db);
+    let e = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    assert_eq!(e.list_pinboards().unwrap(), [group]);
+    let hits = search(&e, "İx");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].custom_title.as_deref(), Some("İx"));
+    e.rename_item(&card.id, None).unwrap();
+    assert!(search(&e, "İx").is_empty());
+}
+
+#[test]
+fn short_title_search_uses_the_same_unicode_case_as_the_body_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let card = inserted(engine.ingest(snapshot("original", "Editor")).unwrap());
+    let board = engine
+        .create_pinboard_with_item("收藏", PinboardColor::Purple, Some(&card.id))
+        .unwrap();
+    engine
+        .rename_item(&card.id, Some("ÉCOLE ДОМ".into()))
+        .unwrap();
+    engine.clear_history().unwrap();
+    drop(engine);
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    for term in ["é", "Éc", "éco", "до", "дом"] {
+        assert!(search(&engine, term).is_empty());
+        for scope in [
+            QueryScope::All,
+            QueryScope::Pinboard {
+                id: board.id.clone(),
+            },
+        ] {
+            let page = engine
+                .query_cards(QueryFilter {
+                    scope,
+                    query: Some(term.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.items.len(), 1, "{term}");
+            assert_eq!(page.items[0].custom_title.as_deref(), Some("ÉCOLE ДОМ"));
+        }
+    }
+    assert_eq!(
+        engine.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: "original".into(),
+            rich: None
+        }
+    );
 }
 
 #[test]
@@ -1328,6 +1452,7 @@ fn board_order_membership_pagination_and_reingest() {
         panic!("expected bump")
     };
     assert_eq!(back.pinboard_ids, [b.id.clone(), a.id.clone()]);
+    assert!(back.in_history);
     assert_eq!(back.custom_title, Some("名".repeat(120)));
     assert_eq!(
         e.query_cards(QueryFilter::default()).unwrap().items[0].id,
