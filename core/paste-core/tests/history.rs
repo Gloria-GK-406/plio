@@ -1602,6 +1602,7 @@ fn assert_tombstone_recapture_forgets_title(snap: RawClipboardSnapshot, remove_t
     }
     let recaptured = inserted(e.ingest(snap).unwrap());
     assert_eq!(recaptured.id, card.id);
+    assert!(recaptured.content_revision > card.content_revision);
     assert_eq!(recaptured.custom_title, None);
     assert!(search(&e, "收藏标").is_empty());
     if let Some(path) = recaptured.thumbnail_path {
@@ -1832,7 +1833,7 @@ fn edit_preserves_identity_and_membership_and_replaces_every_representation() {
         .unwrap();
     assert_eq!(saved.id, card.id);
     assert_eq!(saved.created_at, card.created_at);
-    assert!(saved.updated_at > card.updated_at);
+    assert_eq!(saved.updated_at, card.updated_at);
     assert_eq!(saved.custom_title.as_deref(), Some("saved title"));
     assert_eq!(saved.pinboard_ids, [pin.id]);
     assert_eq!(saved.source_app_name, "Notes");
@@ -1864,7 +1865,8 @@ fn edit_preserves_identity_and_membership_and_replaces_every_representation() {
         }
     );
     assert_eq!(engine.get_storage_stats().unwrap().item_count, 1);
-    engine.edit_item(&draft.version, &text, None).unwrap();
+    let plain = engine.edit_item(&draft.version, &text, None).unwrap();
+    assert_eq!(plain.updated_at, card.updated_at);
     assert_eq!(
         engine.load_item_detail(&card.id).unwrap(),
         ItemDetail::Text {
@@ -2010,6 +2012,7 @@ fn edit_link_is_strict_and_drops_stale_metadata_and_search_terms() {
         .edit_item(&draft.version, &format!(" {new} "), None)
         .unwrap();
     assert_eq!(edited.preview_text, new);
+    assert_eq!(edited.updated_at, card.updated_at);
     assert_eq!(
         engine.load_item_detail(&card.id).unwrap(),
         ItemDetail::Link {
@@ -2023,4 +2026,425 @@ fn edit_link_is_strict_and_drops_stale_metadata_and_search_terms() {
     assert!(search(&engine, "legacy").is_empty());
     assert!(search(&engine, "old.example").is_empty());
     assert_eq!(search(&engine, "new.example"), [edited]);
+}
+
+#[test]
+fn edit_loads_the_original_image_but_excludes_file_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let image = inserted(engine.ingest(tombstone_image()).unwrap());
+    let file = inserted(
+        engine
+            .ingest(RawClipboardSnapshot {
+                files: vec!["/tmp/image.png".into()],
+                ..tombstone_image()
+            })
+            .unwrap(),
+    );
+    assert!(engine.load_editable(&file.id).is_err());
+    let draft = engine.load_editable(&image.id).unwrap();
+    assert_eq!(draft.detail, engine.load_item_detail(&image.id).unwrap());
+    assert!(engine.edit_item(&draft.version, "text", None).is_err());
+}
+
+fn corner_image() -> RawClipboardSnapshot {
+    let mut image = image::RgbaImage::new(960, 640);
+    image.put_pixel(0, 0, image::Rgba([200, 10, 20, 128]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    RawClipboardSnapshot {
+        image: Some(png.into_inner()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn edit_image_rotates_full_pixels_in_place_and_renews_ocr() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    engine
+        .update_settings(SettingsPatch {
+            image_text_search: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    let card = inserted(engine.ingest(corner_image()).unwrap());
+    let job = engine.next_image_text_job().unwrap().unwrap();
+    assert!(engine.finish_image_text(&job, Some("oldcaption")).unwrap());
+    assert_eq!(search(&engine, "oldcaption").len(), 1);
+    let board = engine
+        .create_pinboard_with_item("Pinned", PinboardColor::Blue, Some(&card.id))
+        .unwrap();
+    let newer = inserted(engine.ingest(snapshot("newer", "Notes")).unwrap());
+    engine.pin_item(&board.id, &newer.id).unwrap();
+    let ids = |scope| {
+        engine
+            .query_cards(QueryFilter {
+                scope,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    let scope = QueryScope::Pinboard {
+        id: board.id.clone(),
+    };
+    let before = ids(scope.clone());
+    let version = engine.load_editable(&card.id).unwrap().version;
+    let indexed = engine.monitor_state().unwrap().image_text_revision;
+    let saved = engine.rotate_image(&version, 1).unwrap();
+    assert!(engine.monitor_state().unwrap().image_text_revision > indexed);
+    assert_eq!(saved.id, card.id);
+    assert_eq!(saved.updated_at, card.updated_at);
+    assert_eq!(saved.content_revision, 1);
+    assert_eq!(saved.pinboard_ids, [board.id]);
+    assert_eq!(ids(scope), before);
+    assert_eq!(ids(QueryScope::History), [newer.id, card.id.clone()]);
+    assert_eq!(saved.preview_text, "640 × 960");
+    assert_ne!(saved.thumbnail_path, card.thumbnail_path);
+    let thumb = std::fs::read(saved.thumbnail_path.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        image::load_from_memory(&thumb)
+            .unwrap()
+            .into_rgba8()
+            .dimensions(),
+        (320, 480)
+    );
+    assert!(search(&engine, "oldcaption").is_empty());
+    let fresh = engine.next_image_text_job().unwrap().unwrap();
+    assert!(fresh.item_generation > job.item_generation);
+    assert!(!engine.finish_image_text(&job, Some("stale")).unwrap());
+    assert!(
+        engine
+            .finish_image_text(&fresh, Some("newcaption"))
+            .unwrap()
+    );
+    assert_eq!(search(&engine, "newcaption"), [saved]);
+    engine.run_maintenance_gc().unwrap();
+    drop(engine);
+    let reopened = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let pixels = || {
+        let ItemDetail::Image { path, format, .. } = reopened.load_item_detail(&card.id).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(format, "png");
+        image::load_from_memory(&std::fs::read(path).unwrap())
+            .unwrap()
+            .into_rgba8()
+    };
+    for (turns, dimensions, corner) in [
+        (1, (640, 960), (639, 0)),
+        (2, (640, 960), (0, 959)),
+        (3, (960, 640), (959, 639)),
+    ] {
+        if turns != 1 {
+            let version = reopened.load_editable(&card.id).unwrap().version;
+            reopened.rotate_image(&version, turns).unwrap();
+        }
+        let image = pixels();
+        assert_eq!(image.dimensions(), dimensions);
+        assert_eq!(image.get_pixel(corner.0, corner.1).0, [200, 10, 20, 128]);
+        assert_eq!(image.get_pixel(1, 1).0, [0; 4]);
+    }
+    reopened.record_item_pasted(&card.id).unwrap();
+    assert_eq!(
+        reopened.query_cards(Default::default()).unwrap().items[0].id,
+        card.id
+    );
+}
+
+#[test]
+fn edit_image_rejects_invalid_stale_duplicate_and_oversize_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let text = inserted(engine.ingest(snapshot("text", "Notes")).unwrap());
+    let text = engine.load_editable(&text.id).unwrap();
+    assert!(matches!(
+        engine.rotate_image(&text.version, 1),
+        Err(PasteError::InvalidInput(_))
+    ));
+    let card = inserted(engine.ingest(corner_image()).unwrap());
+    let first = engine.load_editable(&card.id).unwrap().version;
+    for invalid in [0, 4, 255] {
+        assert!(matches!(
+            engine.rotate_image(&first, invalid),
+            Err(PasteError::InvalidInput(_))
+        ));
+    }
+    let revision = engine.monitor_state().unwrap().image_text_revision;
+    engine.rotate_image(&first, 1).unwrap();
+    assert_eq!(
+        engine.monitor_state().unwrap().image_text_revision,
+        revision
+    );
+    assert!(matches!(
+        engine.rotate_image(&first, 1),
+        Err(PasteError::EditConflict)
+    ));
+    let fresh = engine.load_editable(&card.id).unwrap();
+    let original = inserted(engine.ingest(corner_image()).unwrap());
+    assert!(matches!(
+        engine.rotate_image(&fresh.version, 3),
+        Err(PasteError::DuplicateContent)
+    ));
+    engine
+        .update_settings(SettingsPatch {
+            max_item_bytes: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.rotate_image(&fresh.version, 2),
+        Err(PasteError::ContentTooLarge)
+    ));
+    assert_eq!(engine.load_editable(&card.id).unwrap(), fresh);
+    engine.delete_item_permanently(&original.id).unwrap();
+    engine.clear_history().unwrap();
+    assert!(matches!(
+        engine.rotate_image(&fresh.version, 1),
+        Err(PasteError::EditConflict)
+    ));
+}
+
+#[test]
+fn edit_image_applies_exif_before_the_requested_turn() {
+    use image::ImageEncoder;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    // Little-endian TIFF, one orientation entry (6 = 90° clockwise).
+    encoder
+        .set_exif_metadata(vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+    let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
+    encoder
+        .write_image(&pixels, 2, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let card = inserted(
+        engine
+            .ingest(RawClipboardSnapshot {
+                image: Some(png),
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    assert_eq!(card.preview_text, "1 × 2");
+    let version = engine.load_editable(&card.id).unwrap().version;
+    let rotated = engine.rotate_image(&version, 3).unwrap();
+    assert_eq!(rotated.preview_text, "2 × 1");
+    let ItemDetail::Image { path, .. } = engine.load_item_detail(&card.id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        image::load_from_memory(&std::fs::read(path).unwrap())
+            .unwrap()
+            .as_bytes(),
+        pixels
+    );
+}
+
+fn rotation_images(data: Vec<u8>) -> [image::DynamicImage; 3] {
+    rotation_pngs(data).map(|data| image::load_from_memory(&data).unwrap())
+}
+
+fn rotation_pngs(data: Vec<u8>) -> [Vec<u8>; 3] {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let card = inserted(
+        engine
+            .ingest(RawClipboardSnapshot {
+                image: Some(data),
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    let version = engine.load_editable(&card.id).unwrap().version;
+    let saved = engine.rotate_image(&version, 1).unwrap();
+    let ItemDetail::Image { path, .. } = engine.load_item_detail(&card.id).unwrap() else {
+        panic!("missing image")
+    };
+    [
+        card.thumbnail_path.unwrap(),
+        path,
+        saved.thumbnail_path.unwrap(),
+    ]
+    .map(|p| std::fs::read(p).unwrap())
+}
+
+#[test]
+fn edit_image_tiff_distinguishes_associated_and_straight_alpha() {
+    use tiff::{
+        encoder::{TiffEncoder, colortype},
+        tags::{ExtraSamples, Tag},
+    };
+    for alpha in [
+        ExtraSamples::UnassociatedAlpha,
+        ExtraSamples::AssociatedAlpha,
+    ] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+        let mut page = encoder.new_image::<colortype::RGBA8>(3, 1).unwrap();
+        page.encoder()
+            .write_tag(Tag::ExtraSamples, alpha.to_u16())
+            .unwrap();
+        let sample = match alpha {
+            ExtraSamples::AssociatedAlpha => [43, 102, 34, 128],
+            _ => [86, 203, 68, 128],
+        };
+        page.write_data(&[sample, [0; 4], [1, 2, 3, 255]].concat())
+            .unwrap();
+        for img in rotation_images(bytes.into_inner()) {
+            assert_eq!(
+                img.to_rgba8().as_raw(),
+                &[86, 203, 68, 128, 0, 0, 0, 0, 1, 2, 3, 255]
+            );
+        }
+    }
+}
+
+#[test]
+fn edit_image_tiff_keeps_sixteen_bit_samples() {
+    use tiff::{
+        encoder::{TiffEncoder, colortype},
+        tags::{ExtraSamples, Tag},
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+    let mut page = encoder.new_image::<colortype::RGBA16>(2, 1).unwrap();
+    page.encoder()
+        .write_tag(Tag::ExtraSamples, ExtraSamples::AssociatedAlpha.to_u16())
+        .unwrap();
+    page.write_data(&[12345, 0, 32768, 32768, 0, 0, 0, 0])
+        .unwrap();
+    let [_, rotated, _] = rotation_images(bytes.into_inner());
+    assert_eq!(
+        rotated.as_rgba16().unwrap().as_raw(),
+        &[24690, 0, 65535, 32768, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn edit_image_apng_first_frame_can_share_idat_or_follow_a_cover() {
+    for separate in [false, true] {
+        let mut bytes = Vec::new();
+        let mut png = png::Encoder::new(&mut bytes, 4, 2);
+        png.set_color(png::ColorType::Rgba);
+        png.set_animated(2, 0).unwrap();
+        png.set_sep_def_img(separate).unwrap();
+        let mut writer = png.write_header().unwrap();
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 128];
+        writer.write_image_data(&red.repeat(8)).unwrap();
+        if separate {
+            writer.set_frame_dimension(2, 1).unwrap();
+            writer.set_frame_position(1, 1).unwrap();
+            writer.write_image_data(&blue.repeat(2)).unwrap();
+            writer.reset_frame_position().unwrap();
+            writer.reset_frame_dimension().unwrap();
+        }
+        writer.write_image_data(&[255; 32]).unwrap();
+        writer.finish().unwrap();
+        let [original, rotated, thumb] = rotation_images(bytes);
+        let first = original.into_rgba8();
+        assert_eq!(first.get_pixel(1, 1).0, if separate { blue } else { red });
+        for image in [rotated, thumb] {
+            let frame = image.into_rgba8();
+            assert_eq!(frame.dimensions(), (2, 4));
+            for (x, y, pixel) in frame.enumerate_pixels() {
+                let expected = if !separate {
+                    red
+                } else if x == 0 && (1..=2).contains(&y) {
+                    blue
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(pixel.0, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn edit_image_apng_keeps_sixteen_bit_first_frame() {
+    let mut bytes = Vec::new();
+    let mut png = png::Encoder::new(&mut bytes, 2, 1);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Sixteen);
+    png.set_animated(2, 0).unwrap();
+    png.set_sep_def_img(true).unwrap();
+    let mut writer = png.write_header().unwrap();
+    writer.write_image_data(&[0; 16]).unwrap();
+    let sample = [12345u16, 0, 34567, 32768];
+    let frame = sample
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect::<Vec<_>>();
+    writer.write_image_data(&frame.repeat(2)).unwrap();
+    writer.write_image_data(&[255; 16]).unwrap();
+    writer.finish().unwrap();
+    let [_, rotated, _] = rotation_images(bytes);
+    assert_eq!(rotated.as_rgba16().unwrap().as_raw(), &sample.repeat(2));
+}
+
+#[test]
+fn edit_image_transparent_edges_do_not_darken_a_reduced_thumbnail() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let pixels = image::RgbaImage::from_fn(960, 2, |x, _| {
+        image::Rgba(if x % 2 == 0 {
+            [240, 60, 96, 128]
+        } else {
+            [0; 4]
+        })
+    });
+    pixels
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let [original, rotated, thumb] = rotation_images(bytes.into_inner());
+    assert_eq!(rotated.into_rgba8(), image::imageops::rotate90(&pixels));
+    for image in [original, thumb] {
+        let p = image.into_rgba8().get_pixel(0, 0).0;
+        assert!(p[0].abs_diff(240) <= 1 && p[3].abs_diff(64) <= 1, "{p:?}");
+    }
+}
+
+#[test]
+fn edit_image_png_color_fallbacks_survive_first_frame_and_rotation() {
+    use png::{ScaledFloat, SrgbRenderingIntent};
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 600, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_source_srgb(SrgbRenderingIntent::Perceptual);
+    encoder.set_source_gamma(ScaledFloat::from_scaled(45455));
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_chunk(png::chunk::cICP, &[1, 13, 0, 1])
+        .unwrap();
+    writer
+        .write_image_data(&[87, 204, 69].repeat(1200))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let check = |data: &[u8]| {
+        let decoder = png::Decoder::new(std::io::Cursor::new(data))
+            .read_info()
+            .unwrap();
+        let info = decoder.info();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.gama_chunk, Some(ScaledFloat::from_scaled(45455)));
+        assert_eq!(info.srgb, Some(SrgbRenderingIntent::Perceptual));
+        let cicp = info.coding_independent_code_points.unwrap();
+        assert_eq!((cicp.color_primaries, cicp.transfer_function), (1, 13));
+        assert!(cicp.is_video_full_range_image);
+    };
+    check(&first_frame_png(&bytes).unwrap());
+    for png in rotation_pngs(bytes) {
+        check(&png);
+    }
 }

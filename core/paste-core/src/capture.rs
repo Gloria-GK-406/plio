@@ -1,6 +1,8 @@
 use crate::*;
-use image::{GenericImageView, ImageFormat};
-use std::{io::Cursor, path::Path};
+mod raster;
+use image::GenericImageView;
+pub(crate) use raster::Raster;
+use std::path::Path;
 use url::Url;
 
 pub(crate) fn ignore(
@@ -264,28 +266,18 @@ impl<'a> Prepared<'a> {
         item
     }
     fn image(bytes: &'a [u8]) -> image::ImageResult<Self> {
-        let format = image::guess_format(bytes)?;
-        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        reader.limits(limits);
-        #[cfg(test)]
-        tests::pause_image_decode();
-        let img = reader.decode()?;
-        let (width, height) = img.dimensions();
+        Self::from_image(bytes, Raster::decode(bytes)?)
+    }
+    pub(crate) fn from_image(bytes: &'a [u8], image: Raster) -> image::ImageResult<Self> {
+        let (width, height) = image.pixels.dimensions();
         let meta = CardMetadata::Image {
             width,
             height,
-            format: format.extensions_str()[0].into(),
+            format: image.format.extensions_str()[0].into(),
         };
         let mut item = Self::new(meta, &format!("{width} × {height}"), bytes.len());
-        let thumb = img.thumbnail(width.min(480), height.min(480)).into_rgba8();
-        let mut out = Cursor::new(Vec::new());
-        thumb.write_to(&mut out, ImageFormat::Png)?;
         item.payload = Some(bytes);
-        item.thumb = Some(out.into_inner());
+        item.thumb = Some(image.thumbnail()?);
         Ok(item)
     }
 }
@@ -294,7 +286,8 @@ impl<'a> Prepared<'a> {
 mod tests {
     use super::*;
 
-    use std::{cell::Cell, sync::mpsc, thread, time::Duration};
+    use image::ImageFormat;
+    use std::{cell::Cell, io::Cursor, sync::mpsc, thread, time::Duration};
 
     // Only the capturing test thread pauses. Other tests decode normally.
     thread_local! {
@@ -379,6 +372,67 @@ mod tests {
             clearer.query_cards(QueryFilter::default()).unwrap().items,
             [card]
         );
+    }
+
+    #[test]
+    fn edit_image_inflight_rotation_cannot_cross_delete_or_pinned_clear() {
+        for clear in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+            let mut png = Cursor::new(Vec::new());
+            image::RgbaImage::new(8, 4)
+                .write_to(&mut png, ImageFormat::Png)
+                .unwrap();
+            let IngestResult::Inserted(card) = engine
+                .ingest(RawClipboardSnapshot {
+                    image: Some(png.into_inner()),
+                    ..Default::default()
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
+            let draft = engine.load_editable(&card.id).unwrap();
+            engine
+                .create_pinboard_with_item("pin", PinboardColor::Blue, Some(&card.id))
+                .unwrap();
+            let engine = &engine;
+            let version = &draft.version;
+            thread::scope(|scope| {
+                let (started, decoding) = mpsc::channel();
+                let (resume, blocked) = mpsc::channel();
+                let task = scope.spawn(move || {
+                    DECODE_GATE.set(Some((started, blocked)));
+                    engine.rotate_image(version, 1)
+                });
+                decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+                if clear {
+                    engine.clear_history().unwrap();
+                } else {
+                    engine.delete_item_permanently(&card.id).unwrap();
+                }
+                resume.send(()).unwrap();
+                assert!(matches!(
+                    task.join().unwrap(),
+                    Err(PasteError::EditConflict)
+                ));
+            });
+            assert!(
+                engine
+                    .query_cards(Default::default())
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+            if clear {
+                assert_eq!(engine.load_item_detail(&card.id).unwrap(), draft.detail);
+            } else {
+                assert!(matches!(
+                    engine.load_item_detail(&card.id),
+                    Err(PasteError::NotFound)
+                ));
+            }
+        }
     }
 
     #[test]

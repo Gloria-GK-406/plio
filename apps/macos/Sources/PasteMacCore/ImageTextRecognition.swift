@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 import Vision
 
 enum ImageTextRecognition {
@@ -23,30 +22,10 @@ enum ImageTextRecognition {
         max(width, height) > 4096 ? (height + 2047) / 2048 : 1
     }
 
-    private static func decode(_ url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              min(width, height) > 0 else { throw CocoaError(.fileReadCorruptFile) }
-        // Keep the 4096² pixel budget, spending it along the long axis of scrolling screenshots.
-        let aspect = Double(max(width, height)) / Double(min(width, height))
-        let longestEdge = Int(min(16_384, 4096 * aspect.squareRoot()))
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: longestEdge,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        else { throw CocoaError(.fileReadCorruptFile) }
-        return image
-    }
-
     static func text(in url: URL) async throws -> String {
         try Task.checkCancellation()
         guard !request.recognitionLanguages.isEmpty else { throw CocoaError(.featureUnsupported) }
-        let image = try decode(url)
+        let image = try await ImageRaster.load(url).image
         let length = image.height
         let count = sliceCount(width: image.width, height: length)
         var lines: [String] = []

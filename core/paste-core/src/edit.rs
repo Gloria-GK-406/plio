@@ -47,7 +47,9 @@ impl PasteEngine {
         let stored = detail::load(&*self.db()?, id)?;
         match stored.decode(&self.blobs)? {
             detail::Snapshot::Ready(
-                detail @ (ItemDetail::Text { .. } | ItemDetail::Link { .. }),
+                detail @ (ItemDetail::Text { .. }
+                | ItemDetail::Link { .. }
+                | ItemDetail::Image { .. }),
             ) => Ok(EditableContent {
                 version: stored.version,
                 detail,
@@ -99,7 +101,53 @@ impl PasteEngine {
         let item = content
             .prepare()
             .map_err(|_| PasteError::InvalidInput("invalid content".into()))?;
-        let (card, epoch) = self.commit_edit(version, &hash, &item)?;
+        self.save_edit(version, &hash, &item)
+    }
+
+    fn image_bytes(&self, version: &ContentVersion) -> Result<Vec<u8>> {
+        let _access = self.blobs.access()?;
+        let stored = detail::load(&*self.db()?, &version.id).map_err(|e| match e {
+            PasteError::NotFound => PasteError::EditConflict,
+            _ => e,
+        })?;
+        if stored.version != *version {
+            return Err(PasteError::EditConflict);
+        }
+        let detail::Snapshot::Ready(ItemDetail::Image { path, .. }) = stored.decode(&self.blobs)?
+        else {
+            return Err(PasteError::InvalidInput("expected image".into()));
+        };
+        Ok(std::fs::read(path)?)
+    }
+
+    pub fn rotate_image(
+        &self,
+        version: &ContentVersion,
+        clockwise_quarters: u8,
+    ) -> Result<CardSummary> {
+        let rotate = match clockwise_quarters {
+            1 => image::DynamicImage::rotate90,
+            2 => image::DynamicImage::rotate180,
+            3 => image::DynamicImage::rotate270,
+            _ => return Err(PasteError::InvalidInput("invalid rotation".into())),
+        };
+        // Release the CAS reader before decoding so a concurrent clear can finish.
+        let mut image = capture::Raster::decode(&self.image_bytes(version)?)?;
+        image.pixels = rotate(&image.pixels);
+        image.format = image::ImageFormat::Png;
+        let bytes = image.png()?;
+        let hash = Content::Image(&bytes).fingerprint();
+        let item = capture::Prepared::from_image(&bytes, image)?;
+        self.save_edit(version, &hash, &item)
+    }
+
+    fn save_edit(
+        &self,
+        version: &ContentVersion,
+        hash: &blake3::Hash,
+        item: &capture::Prepared<'_>,
+    ) -> Result<CardSummary> {
+        let (card, epoch) = self.commit_edit(version, hash, item)?;
         self.notify_history();
         if let Some(epoch) = epoch {
             self.worker.submit_card(&card, epoch);
@@ -143,11 +191,13 @@ fn replace(
             PasteError::DuplicateContent
         });
     }
-    let stamp = storage::newest_time(tx, &version.id, now()?)?;
+    if item.kind == ItemKind::Image {
+        image_text::invalidate(tx, &version.id)?;
+    }
     tx.execute(
         "UPDATE items SET fingerprint=?,preview_text=?,search_text=?,
          meta_json=json_set(?,'$.content_revision',?),inline_text=?,payload_blob_hash=?,
-         rich_payload_blob_hash=?,thumb_blob_hash=?,byte_size=?,updated_at=? WHERE id=?",
+         rich_payload_blob_hash=?,thumb_blob_hash=?,byte_size=? WHERE id=?",
         params![
             hash.as_bytes(),
             item.preview,
@@ -159,7 +209,6 @@ fn replace(
             blobs.rich,
             blobs.thumb,
             item.byte_size as i64,
-            stamp,
             version.id
         ],
     )?;

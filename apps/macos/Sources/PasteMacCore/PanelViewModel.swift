@@ -100,10 +100,9 @@ public final class PanelViewModel: EngineEventReceiver {
         let targetID: String
         var cards: [CardSummary]
         var latestCaptureID: String?
-        var pendingPresentation = false
+        var pendingPresentation = true
     }
     private var preview: PreviewSession?
-    private var editedCardToReveal: String?
     var deckCards: [CardSummary] { preview?.cards ?? cards }
     let arrivals = LiveCardArrivals()
     public private(set) var sourceApps: [SourceAppSummary] = []
@@ -188,8 +187,13 @@ public final class PanelViewModel: EngineEventReceiver {
         self.pasteHandler = pasteHandler
     }
 
-    public var isCurrentPageReady: Bool {
+    private var pageMatchesFilter: Bool {
         displayedPage?.version == currentFilterVersion
+    }
+
+    public var isCurrentPageReady: Bool {
+        // A cancelled conflict leaves a visible page whose selection is unsafe until revalidated.
+        pageMatchesFilter && pendingUpdates.historyChange != .invalidatedDraft
     }
 
     public var canReorderActivePinboard: Bool {
@@ -452,7 +456,7 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func reloadWindow() -> (QueryFilter, Int) {
         var filter = currentQueryFilter
-        let loaded = isCurrentPageReady ? displayedPage?.loadedCount ?? 0 : 0
+        let loaded = pageMatchesFilter ? displayedPage?.loadedCount ?? 0 : 0
         // A failed reorder refresh can leave the tail without a usable cursor.
         let extra = lastQueryError != nil && !usesRecentOrder ? Int(filter.limit) : 0
         let windowLimit = max(Int(filter.limit), loaded + extra)
@@ -466,7 +470,7 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func finishReload(_ result: Result<PanelCardUpdates.Snapshot, Error>, windowLimit: Int) {
         queryTask = nil
-        let resumeTail = isCurrentPageReady && hasMountedTail
+        let resumeTail = pageMatchesFilter && hasMountedTail
         switch result {
         case let .success(snapshot):
             applyLoadedPage(snapshot, windowLimit: windowLimit)
@@ -479,7 +483,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func needsLargerWindow(_ page: CardPage, limit: UInt32) -> Bool {
-        guard isCurrentPageReady, page.items.count >= limit, let cursor = page.nextCursor else { return false }
+        guard pageMatchesFilter, page.items.count >= limit, let cursor = page.nextCursor else { return false }
         let retained = retainedSelectionIDs
         let received = Set(page.items.map(\.id))
         return cards.contains { card in
@@ -507,7 +511,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func applyLoadedPage(_ snapshot: PanelCardUpdates.Snapshot, windowLimit: Int) {
-        let captures = isCurrentPageReady && usesRecentOrder
+        let captures = pageMatchesFilter && usesRecentOrder
             ? pendingUpdates.captures(in: snapshot.page, previous: cards, limit: windowLimit) : []
         let page = retainingWindow(in: snapshot.page, windowLimit: windowLimit, captures: captures)
         let selectFirst = pendingResetToFirst || cards.isEmpty
@@ -520,7 +524,6 @@ public final class PanelViewModel: EngineEventReceiver {
             if historyChanged { reconcilePreview(verifiedID: snapshot.verifiedPreviewID) }
         } else {
             dispatch(.reconcileCards(resetToFirst: selectFirst, capturedID: captures.first?.id))
-            revealEditedCard()
         }
         pendingResetToFirst = false
     }
@@ -568,7 +571,6 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func resetLiveArrivals() {
-        editedCardToReveal = nil
         pendingUpdates = PanelCardUpdates()
         arrivals.clear()
     }
@@ -674,7 +676,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func executePaste(ids: [String], plainText: Bool, copyOnly: Bool, requireSelection: Bool) async -> PasteOutcome? {
-        guard !pasting, focusState.isVisible, let id = ids.first, canAct(on: id) else { return nil }
+        guard !pasting, let id = ids.first, canAct(on: id) else { return nil }
         pasting = true
         defer { pasting = false }
         var generation = interactionGeneration
@@ -713,22 +715,11 @@ public final class PanelViewModel: EngineEventReceiver {
 
     func finishEditing(saved: CardSummary?) {
         dispatch(.closeModal)
-        if let saved {
-            committed.page?.cards.applyEditedCard(saved)
-            preview?.cards.applyEditedCard(saved)
-            if usesRecentOrder { editedCardToReveal = saved.id }
-        }
-        if saved != nil {
-            pendingUpdates.historyChanged = true
-            reloadCards()
-        }
-        if let target = preview?.targetID { dispatch(.requestPreview(cardID: target)) }
-    }
-
-    private func revealEditedCard() {
-        guard let id = editedCardToReveal, queryTask == nil else { return }
-        editedCardToReveal = nil
-        if focusState.selectedCardID == id { scrollToSelection(id) }
+        if preview != nil { endPreview() }
+        guard let saved else { return }
+        committed.page?.cards.applyEditedCard(saved)
+        pendingUpdates.historyChange = .refresh
+        reloadCards()
     }
 
     public func openLink(cardID: String) {
@@ -805,7 +796,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private func applyMetadataIfPossible(_ card: CardSummary, at index: Int?) -> Bool {
         guard currentQueryFilter.query == nil,
               isCurrentPageReady, writeTask == nil, queryTask == nil, loadMoreTask == nil else { return false }
-        if let index, cards[index].updatedAt == card.updatedAt {
+        if let index, cards[index].freshness == card.freshness {
             committed.page?.cards[index].metadata = card.metadata
             committed.page?.cards[index].thumbnailPath = card.thumbnailPath
         }
@@ -815,7 +806,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause = .linkMetadata) {
         guard focusState.isVisible else { return }
         let index = cards.firstIndex { $0.id == card.id }
-        if let index, cards[index].updatedAt > card.updatedAt { return }
+        if let index, cards[index].freshness > card.freshness { return }
         if cause == .linkMetadata, applyMetadataIfPossible(card, at: index) { return }
 
         pendingUpdates.record(card, cause: cause, query: currentQueryFilter.query)
@@ -830,10 +821,15 @@ public final class PanelViewModel: EngineEventReceiver {
         reloadCards(reason: .preserveSelection)
     }
 
+    func editorDidInvalidateTarget() {
+        pendingUpdates.historyChange = .invalidatedDraft
+        engineDidChangeHistory()
+    }
+
     public func engineDidChangeHistory() {
         guard focusState.isVisible, !clearingHistory else { return }
-        // Block preview restoration now, even if the write queue must drain before we can verify the target.
-        pendingUpdates.historyChanged = true
+        // A history change can invalidate the target even while writes are draining.
+        if !pendingUpdates.historyChanged { pendingUpdates.historyChange = .refresh }
         guard writeTask == nil else { return }
         refreshPinboards()
         reloadCards(reason: .preserveSelection)
@@ -870,12 +866,9 @@ public final class PanelViewModel: EngineEventReceiver {
             onDismissPanel()
         } else if case let .openPreview(id) = effect {
             arrivals.clear()
-            if preview == nil {
-                preview = PreviewSession(targetID: id, cards: cards)
-                // A pending read was scoped to the previous session's target.
-                if pendingUpdates.historyChanged { reloadCards() }
-            }
-            preview?.pendingPresentation = true
+            preview = PreviewSession(targetID: id, cards: cards)
+            // A pending read was scoped to the previous session's target.
+            if pendingUpdates.historyChanged { reloadCards() }
             presentPreviewIfReady()
         } else {
             endPreview()
@@ -883,8 +876,7 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
-    // A clear or history query can still be validating the target when the
-    // user cancels. Do not even ask the window controller to open it yet.
+    // A new Space request can arrive before the previous refresh validates its target.
     private func presentPreviewIfReady() {
         guard let preview, preview.pendingPresentation, !clearingHistory, !pendingUpdates.historyChanged,
               case .previewing = focusState,
@@ -902,7 +894,6 @@ public final class PanelViewModel: EngineEventReceiver {
         let latest = preview?.latestCaptureID
         preview = nil
         dispatch(.reconcileCards(resetToFirst: false, capturedID: latest))
-        revealEditedCard()
     }
 
     private var decks: [DeckSelection] { [.history] + pinboards.map { .pinboard(id: $0.id) } }

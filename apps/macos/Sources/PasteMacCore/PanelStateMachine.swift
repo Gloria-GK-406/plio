@@ -220,7 +220,7 @@ public enum PanelFocusState: Equatable, Sendable {
 }
 
 public extension ItemKind {
-    var supportsEditing: Bool { self == .text || self == .link }
+    var supportsEditing: Bool { self == .text || self == .link || self == .image }
 
     static let allKinds: [ItemKind] = [.text, .image, .link, .files, .color]
 

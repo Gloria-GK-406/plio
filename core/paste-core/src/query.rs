@@ -4,7 +4,7 @@ use rusqlite::{Connection, Row, params_from_iter, types::Value};
 const CARD_FIELDS: &str = "i.id, i.preview_text,
     CASE WHEN i.kind='files' THEN json_remove(i.meta_json,'$.paths') ELSE i.meta_json END,
     i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at,i.custom_title,
-    i.history_removed_at IS NULL";
+    i.history_removed_at IS NULL,coalesce(json_extract(i.meta_json,'$.content_revision'),0)";
 
 fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
     let (
@@ -19,7 +19,8 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         updated_at,
         custom_title,
         in_history,
-    ): (_, _, String, Option<String>, _, _, i64, _, _, _, _) = row.try_into()?;
+        content_revision,
+    ): (_, _, String, Option<String>, _, _, i64, _, _, _, _, _) = row.try_into()?;
     let metadata: CardMetadata = serde_json::from_str(&json)?;
     Ok(CardSummary {
         id,
@@ -32,6 +33,7 @@ fn card(row: &Row<'_>, blobs: &Blobs) -> Result<CardSummary> {
         byte_size: bytes as u64,
         created_at,
         updated_at,
+        content_revision,
         custom_title,
         in_history,
         pinboard_ids: Vec::new(),

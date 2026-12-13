@@ -180,22 +180,16 @@ pub(crate) fn clear(tx: &Transaction<'_>) -> Result<usize> {
 struct Previous {
     id: String,
     deleted: bool,
-    image: bool,
     thumb: Option<String>,
 }
 
 fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
-    let sql = "SELECT id, deleted_at IS NOT NULL, kind='image', thumb_blob_hash
+    let sql = "SELECT id, deleted_at IS NOT NULL, thumb_blob_hash
                FROM items WHERE fingerprint = ?";
     Ok(db
         .query_row(sql, [hash.as_bytes()], |row| {
-            let (id, deleted, image, thumb) = row.try_into()?;
-            Ok(Previous {
-                id,
-                deleted,
-                image,
-                thumb,
-            })
+            let (id, deleted, thumb) = row.try_into()?;
+            Ok(Previous { id, deleted, thumb })
         })
         .optional()?)
 }
@@ -228,28 +222,24 @@ impl Previous {
         blobs: &Blobs,
         s: &RawClipboardSnapshot,
         now: i64,
+        repaired_thumb: Option<String>,
     ) -> Result<IngestResult> {
         let stamp = newest_time(tx, &self.id, now)?;
         tx.execute(
             "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
+             thumb_blob_hash=coalesce(?,thumb_blob_hash),
              custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
              meta_json=CASE WHEN deleted_at IS NULL THEN meta_json ELSE
                 json_set(meta_json,'$.content_revision',coalesce(json_extract(meta_json,'$.content_revision'),0)+1) END,
              history_removed_at=NULL, deleted_at=NULL WHERE id=?",
-            params![stamp, s.source_app_id, s.source_app_name, self.id],
+            params![stamp, s.source_app_id, s.source_app_name, repaired_thumb, self.id],
         )?;
-        Ok(Previous::result(
-            Some(self),
-            query::by_id(tx, blobs, &self.id)?,
-        ))
-    }
-
-    fn result(previous: Option<&Self>, card: CardSummary) -> IngestResult {
-        if previous.is_some_and(|item| !item.deleted) {
-            IngestResult::Bumped(card)
-        } else {
+        let card = query::by_id(tx, blobs, &self.id)?;
+        Ok(if self.deleted {
             IngestResult::Inserted(card)
-        }
+        } else {
+            IngestResult::Bumped(card)
+        })
     }
 }
 
@@ -304,22 +294,18 @@ pub(crate) fn save(
             let Some(prior) = old.filter(|prior| prior.thumb.as_ref() == Some(&hash)) else {
                 return Ok(None);
             };
-            return prior.bump(tx, blobs, s, now).map(Some);
+            return prior.bump(tx, blobs, s, now, None).map(Some);
         }
         CaptureData::Prepared(item, hashes) => (item, hashes),
     };
-    if let Some(prior) = &old
-        && !prior.image
-    {
-        return prior.bump(tx, blobs, s, now).map(Some);
+    if let Some(prior) = old {
+        return prior.bump(tx, blobs, s, now, hashes.thumb).map(Some);
     }
-    let id = old
-        .as_ref()
-        .map_or_else(|| uuid::Uuid::now_v7().to_string(), |p| p.id.clone());
+    let id = uuid::Uuid::now_v7().to_string();
     let stamp = newest_time(tx, &id, now)?;
     item.write(tx, hashes, device, s, hash, (stamp, &id))?;
     let card = query::by_id(tx, blobs, &id)?;
-    Ok(Some(Previous::result(old.as_ref(), card)))
+    Ok(Some(IngestResult::Inserted(card)))
 }
 
 impl Prepared<'_> {
@@ -340,12 +326,7 @@ impl Prepared<'_> {
     ) VALUES (
         :id, :kind, :hash, :preview, :search, :meta, :inline, :payload,
         :rich, :thumb, :app, :name, :bytes, :stamp, :stamp, :device
-    ) ON CONFLICT(fingerprint) DO UPDATE SET
-        updated_at = excluded.updated_at, source_app_id = excluded.source_app_id,
-        source_app_name = excluded.source_app_name,
-        thumb_blob_hash = excluded.thumb_blob_hash,
-        custom_title = CASE WHEN items.deleted_at IS NULL THEN items.custom_title END,
-        history_removed_at = NULL, deleted_at = NULL";
+    )";
         tx.execute(
             sql,
             named_params! {

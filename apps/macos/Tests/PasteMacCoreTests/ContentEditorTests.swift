@@ -42,10 +42,27 @@ struct ContentEditorTests {
         #expect(editor.textView.accessibilityLabel() == editor.window.title)
         #expect(editor.saveButton.window === editor.window)
         #expect(editor.message.window === editor.window)
-        #expect(editor.formatButtons.allSatisfy { $0.window === editor.window })
+        #expect(editor.toolButtons.allSatisfy { $0.window === editor.window })
         #expect(editor.window.sharingType == deck.panelSharingType)
         #expect(!editor.saveButton.isEnabled)
         return editor
+    }
+
+    private func checkPreviewFrame(_ editor: ContentEditor, preview: CGRect) throws {
+        let frame = editor.window.frame
+        #expect(frame.minX == preview.minX + PreviewPopoverGeometry.shadowInsetHorizontal)
+        #expect(frame.maxX == preview.maxX - PreviewPopoverGeometry.shadowInsetHorizontal)
+        #expect(frame.maxY == preview.maxY - PreviewPopoverGeometry.shadowInsetTop)
+        #expect(frame.minY == preview.minY + PreviewPopoverGeometry.shadowInsetBottom + PreviewPopoverGeometry.arrowHeight)
+        #expect(editor.saveButton.frame.maxX == frame.width - 8)
+        #expect(editor.saveButton.frame.maxY == frame.height - 6)
+        #expect(editor.message.frame.width >= frame.width - 32)
+        let body = try #require(editor.textView.enclosingScrollView)
+        #expect(body.frame.width == frame.width - 10)
+        #expect(body.frame.height == frame.height - 44)
+        if let first = editor.toolButtons.first, let last = editor.toolButtons.last {
+            #expect(abs(first.frame.minX + last.frame.maxX - frame.width) <= 1)
+        }
     }
 
     @Test func fullTextFormattingAndPasteSurvivePreviewAndReopen() async throws {
@@ -58,10 +75,11 @@ struct ContentEditorTests {
         let id = try #require(model.cards.first?.id)
         model.dispatch(.requestPreview(cardID: id))
         try await waitUntil { deck.preview.detail != nil }
+        let frame = deck.preview.windowFrame
         let editor = try await edit(deck)
         #expect(!deck.preview.isVisible)
         #expect(editor.textView.string == text)
-        #expect(editor.window.frame.size == CGSize(width: 390, height: 283))
+        try checkPreviewFrame(editor, preview: frame)
         #expect(editor.window.title == "编辑文本")
         #expect(editor.textView.selectedRange() == NSRange(location: 0, length: 0))
         #expect(editor.textView.isRichText)
@@ -80,11 +98,15 @@ struct ContentEditorTests {
             editor.window.sendEvent(try key(code, letter))
             #expect(editor.textView.selectedRange() == range)
         }
-        let strike = try #require(editor.formatButtons.last)
+        let strike = try #require(editor.toolButtons.last)
         #expect(strike.sendAction(strike.action, to: strike.target))
         #expect(editor.saveButton.isEnabled)
         editor.window.sendEvent(try key(kVK_ANSI_S, "s"))
-        try await waitUntil { deck.editor == nil && deck.preview.detail != nil }
+        try await waitUntil { deck.editor == nil && model.queryTask == nil }
+        #expect(!deck.preview.isVisible)
+        #expect(model.focusState == .browsing(selectedCardID: id))
+        #expect(deck.handlePanelKeyDownForTesting(try key(kVK_Space, " ", [])))
+        try await waitUntil { deck.preview.detail != nil }
         #expect(!editor.window.isVisible)
         #expect(editor.window.parent == nil)
         #expect(model.deckCards.first?.metadata == .text(characters: UInt64(text.unicodeScalars.count), lines: 2, richFormat: .rtf))
@@ -105,19 +127,56 @@ struct ContentEditorTests {
         let plain = try await PasteExecutor.representations(of: detail, plain: true)
         #expect(plain.items.first?.data(forType: .rtf) == nil)
         let next = try await edit(deck)
-        #expect(next.formatButtons.count == 4)
-        #expect(next.formatButtons.allSatisfy { $0.state == .on })
+        #expect(next.toolButtons.count == 4)
+        #expect(next.toolButtons.allSatisfy { $0.state == .on })
         next.textView.setSelectedRange(NSRange(location: 9, length: 1))
-        #expect(next.formatButtons.allSatisfy { $0.state == .off })
+        #expect(next.toolButtons.allSatisfy { $0.state == .off })
         next.textView.setSelectedRange(range)
-        #expect(next.formatButtons.allSatisfy { $0.state == .on })
+        #expect(next.toolButtons.allSatisfy { $0.state == .on })
         next.textView.insertText("discard", replacementRange: range)
         next.window.sendEvent(try key(kVK_Escape, "\u{1b}", []))
         #expect(deck.editor == nil)
-        #expect(deck.preview.isVisible)
+        #expect(!deck.preview.isVisible)
         #expect(try store.engine.loadItemDetail(id: id) == detail)
-        deck.preview.panelForTesting.sendEvent(try key(kVK_Space, " ", []))
         #expect(model.focusState == .browsing(selectedCardID: id))
+    }
+
+    @Test func previewCannotReplaceTheExactTextOfANewerRevision() async throws {
+        let store = try TestStore()
+        defer { try? store.remove() }
+        let deck = try await open(store, "café")
+        defer { deck.hide(animated: false) }
+        let id = try #require(deck.viewModel.cards.first?.id)
+        deck.viewModel.dispatch(.requestPreview(cardID: id))
+        try await waitUntil { deck.preview.detail != nil }
+        let latest = "cafe\u{301}"
+        let draft = try store.engine.loadEditable(id: id)
+        _ = try store.engine.editItem(version: draft.version, text: latest, rich: nil)
+        let editor = try await edit(deck)
+        #expect(editor.textView.string.utf16.elementsEqual(latest.utf16))
+        editor.window.sendEvent(try key(kVK_Escape, "\u{1b}", []))
+    }
+
+    @Test func cancellingInPlaceLinkEditReturnsToThePreviousSelection() async throws {
+        let store = try TestStore()
+        defer { try? store.remove() }
+        let deck = try await open(store, "https://example.org", "selected")
+        defer { deck.hide(animated: false) }
+        let model = deck.viewModel
+        let previous = model.focusState
+        model.dispatch(.requestPreview(cardID: model.cards.last?.id))
+        try await waitUntil { deck.preview.detail != nil }
+        let frame = deck.preview.windowFrame
+        let editor = try await edit(deck)
+        try checkPreviewFrame(editor, preview: frame)
+        #expect(editor.window.title == "编辑链接")
+        let cancel = try #require(editor.saveButton.superview?.subviews.compactMap { $0 as? NSButton }.first { $0.title == "取消" })
+        cancel.performClick(nil)
+        #expect(!deck.preview.isVisible)
+        #expect(model.focusState == previous)
+        #expect(deck.editor == nil)
+        let direct = try await edit(deck)
+        #expect(direct.window.frame.size == CGSize(width: 390, height: 283))
     }
 
     @Test func linkValidationAndSaveUseOnlyTheRawURL() async throws {
@@ -133,7 +192,7 @@ struct ContentEditorTests {
         #expect(field.selectedRange().location == original.utf16.count)
         #expect(field.string == original)
         #expect(!field.isRichText)
-        #expect(editor.formatButtons.isEmpty)
+        #expect(editor.toolButtons.isEmpty)
         for url in ["  ", "ftp://foo", "https:///abc", "https://host/a b", "https://", " \(original) "] {
             field.selectAll(nil)
             field.insertText(url, replacementRange: field.selectedRange())
@@ -187,8 +246,8 @@ struct ContentEditorTests {
         field.selectAll(nil)
         field.insertText("corrected\n第二行", replacementRange: field.selectedRange())
         #expect(editor.saveButton.sendAction(editor.saveButton.action, to: editor.saveButton.target))
-        try await waitUntil { deck.editor == nil && model.cards.first?.previewText == "corrected\n第二行" }
-        #expect(model.cards.first?.id == id)
+        try await waitUntil { deck.editor == nil && model.cards.last?.previewText == "corrected\n第二行" }
+        #expect(model.cards.last?.id == id)
         #expect(model.cards.count == 3)
         #expect(try store.engine.loadItemDetail(id: id) == .text(text: "corrected\n第二行", rich: nil))
     }
@@ -202,14 +261,10 @@ struct ContentEditorTests {
         let id = try #require(model.cards.last?.id)
         let panel = try #require(deck.searchField.window)
         let root = try #require(panel.contentView)
-        func source(_ view: NSView) -> CardDragSource.SourceView? {
-            if let source = view as? CardDragSource.SourceView, source.card?.card.id == id { return source }
-            return view.subviews.lazy.compactMap(source).first
-        }
-        try await waitUntil { root.layoutSubtreeIfNeeded(); return source(root) != nil }
+        try await waitUntil { root.layoutSubtreeIfNeeded(); return findCardSource(id, in: root) != nil }
         let click = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-        let menu = try #require(source(root)?.menu(for: click))
+        let menu = try #require(findCardSource(id, in: root)?.menu(for: click))
         let item = try #require(menu.item(withTitle: "编辑"))
         #expect(item.keyEquivalent == "e")
         #expect(item.keyEquivalentModifierMask == .command)
@@ -219,7 +274,7 @@ struct ContentEditorTests {
         let editor = try #require(deck.editor)
         editor.window.sendEvent(try key(kVK_Escape, "\u{1b}", []))
         #expect(model.focusState == .browsing(selectedCardID: id))
-        let secondMenu = try #require(source(root)?.menu(for: click))
+        let secondMenu = try #require(findCardSource(id, in: root)?.menu(for: click))
         let rename = try #require(secondMenu.item(withTitle: "重命名…"))
         secondMenu.performActionForItem(at: secondMenu.index(of: rename))
         try await waitUntil { (panel.firstResponder as? NSTextView)?.isFieldEditor == true }
@@ -231,6 +286,7 @@ struct ContentEditorTests {
         model.dispatch(.requestPreview(cardID: id))
         try await waitUntil { deck.preview.detail != nil }
         let preview = deck.preview.panelForTesting
+        let frame = preview.frame
         preview.contentView?.layoutSubtreeIfNeeded()
         // Text has one action, centred inside the rightmost header pill.
         let point = CGPoint(x: preview.frame.width - PreviewPopoverGeometry.shadowInsetHorizontal - 36,
@@ -243,10 +299,12 @@ struct ContentEditorTests {
         }
         try await waitUntil { deck.editor?.textView.string == "content" }
         let previewEditor = try #require(deck.editor)
+        try checkPreviewFrame(previewEditor, preview: frame)
         #expect(previewEditor.window.firstResponder === previewEditor.textView)
         #expect(!deck.preview.isVisible)
         previewEditor.window.sendEvent(try key(kVK_Escape, "\u{1b}", []))
-        #expect(deck.preview.isVisible)
+        #expect(!deck.preview.isVisible)
+        #expect(model.focusState == .browsing(selectedCardID: id))
     }
 
     @Test func insertingFromAPasteboardAlwaysUsesThePlainRepresentation() async throws {
@@ -263,7 +321,7 @@ struct ContentEditorTests {
         editor.textView.selectAll(nil)
         #expect(editor.textView.readSelection(from: board))
         #expect(editor.textView.string == "pasted")
-        #expect(editor.formatButtons.allSatisfy { $0.state == .off })
+        #expect(editor.toolButtons.allSatisfy { $0.state == .off })
     }
 
     @Test func editedTextPastesIntoANativeReceiverWithAndWithoutFormatting() async throws {
@@ -366,9 +424,9 @@ struct ContentEditorTests {
         #expect(deck.handlePanelKeyDownForTesting(try key(kVK_Escape, "\u{1b}", [])))
         #expect(deck.editor === editor)
         editor.window.sendEvent(try key(kVK_ANSI_B, "b"))
-        #expect(editor.formatButtons.first?.state == .on)
-        #expect(editor.formatButtons.first?.contentTintColor == .controlAccentColor)
-        #expect(editor.formatButtons.last?.contentTintColor == .labelColor)
+        #expect(editor.toolButtons.first?.state == .on)
+        #expect(editor.toolButtons.first?.contentTintColor == .controlAccentColor)
+        #expect(editor.toolButtons.last?.contentTintColor == .labelColor)
         #expect(!editor.saveButton.isEnabled)
         field.insertText("before ", replacementRange: field.selectedRange())
         #expect(field.string == "before alpha")
@@ -405,7 +463,7 @@ struct ContentEditorTests {
         #expect(model.lastHUDNotice == .readFailed)
         #expect(deck.editor == nil)
         #expect(!ItemKind.files.supportsEditing)
-        #expect(!ItemKind.image.supportsEditing)
+        #expect(ItemKind.image.supportsEditing)
         #expect(!ItemKind.color.supportsEditing)
     }
 
@@ -440,7 +498,7 @@ extension ContentEditorTests {
         let pixels = try #require(field.bitmapImageRepForCachingDisplay(in: glyphs))
         field.cacheDisplay(in: glyphs, to: pixels)
         let dark = appearance == .darkAqua
-        if field.isRichText {
+        if field.isRichText && !field.hasMarkedText() {
             #expect(field.attributedString().attribute(.foregroundColor, at: range.location, effectiveRange: nil) == nil,
                     sourceLocation: sourceLocation)
         }
@@ -513,6 +571,49 @@ extension ContentEditorTests {
             try checkInk(reopened.textView, "Updated", under: mode)
             if !link { try checkInk(reopened.textView, "Extra", under: mode) }
             #expect(!reopened.saveButton.isEnabled)
+        }
+    }
+}
+
+extension ContentEditorTests {
+    @Test(arguments: [false, true])
+    func markedPinyinUsesAdaptiveInkUntilTheCandidateIsCommitted(link: Bool) async throws {
+        let store = try TestStore()
+        defer { try? store.remove() }
+        let prefix = link ? "https://example.org/" : "输入"
+        let deck = try await open(store, prefix)
+        defer { deck.hide(animated: false) }
+        let editor = try await edit(deck)
+        let field = editor.textView
+        let caret = NSRange(location: prefix.utf16.count, length: 0)
+        field.setSelectedRange(caret)
+        let replacement = NSRange(location: NSNotFound, length: 0)
+        for (mode, pinyin) in [(NSAppearance.Name.darkAqua, "zhong"), (.aqua, "zhongguo"), (.darkAqua, "zhongwen")] {
+            editor.window.appearance = NSAppearance(named: mode)
+            let count = pinyin.utf16.count
+            let composition = NSAttributedString(string: pinyin, attributes: [
+                .foregroundColor: NSColor.black, .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .markedClauseSegment: 0
+            ])
+            field.setMarkedText(composition, selectedRange: NSRange(location: count, length: 0), replacementRange: replacement)
+            #expect(field.hasMarkedText())
+            #expect(field.markedRange() == NSRange(location: caret.location, length: count))
+            #expect(field.selectedRange().location == caret.location + count)
+            try checkInk(field, pinyin, under: mode)
+        }
+        field.insertText("中文", replacementRange: field.markedRange())
+        #expect(!field.hasMarkedText())
+        #expect(field.string == prefix + "中文")
+        try checkInk(field, "中文", under: .darkAqua)
+        editor.window.sendEvent(try key(kVK_ANSI_S, "s"))
+        try await waitUntil { deck.editor == nil }
+        let id = try #require(deck.viewModel.cards.first?.id)
+        let detail = try store.engine.loadItemDetail(id: id)
+        if link {
+            guard case let .link(value, _, _, _, _) = detail else { Issue.record("链接类型改变"); return }
+            #expect(value == prefix + "中文")
+        } else {
+            #expect(detail == .text(text: prefix + "中文", rich: nil))
         }
     }
 }

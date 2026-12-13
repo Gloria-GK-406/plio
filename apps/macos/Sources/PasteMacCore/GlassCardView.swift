@@ -230,7 +230,7 @@ struct GlassCardView: View {
     }
 
     private struct RichPreviewKey: Equatable {
-        let updatedAt: Int64
+        let revision: Int64
         let bodySize: CGFloat
     }
 
@@ -243,7 +243,7 @@ struct GlassCardView: View {
                 .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
         }
-        .task(id: RichPreviewKey(updatedAt: card.updatedAt, bodySize: layout.bodySize)) {
+        .task(id: RichPreviewKey(revision: card.contentRevision, bodySize: layout.bodySize)) {
             richPreview = nil
             guard case .text(_, _, .rtf) = card.metadata,
                   case let .text(text, rich) = try? await model.dataSource.loadItemDetail(id: card.id),

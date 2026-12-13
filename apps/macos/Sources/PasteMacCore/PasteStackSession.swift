@@ -95,8 +95,8 @@ final class PasteStackSession {
         case edit, linkMetadata
 
         func merging(_ card: CardSummary, into current: CardSummary?) -> CardSummary {
-            guard var current, current.updatedAt >= card.updatedAt else { return card }
-            if current.updatedAt > card.updatedAt { return current }
+            guard var current, current.freshness >= card.freshness else { return card }
+            if current.freshness > card.freshness { return current }
             // A link fetch for this very edit can finish before the editor receives its receipt.
             if case .edit = self { return card.kind == .link ? current : card }
             current.metadata = card.metadata
@@ -243,7 +243,7 @@ final class PasteStackSession {
               case .preparing = entries[index].content else { return }
         switch result {
         case .inserted(var card), .bumped(var card):
-            if let update = earlyUpdates[card.id], update.updatedAt >= card.updatedAt { card = update }
+            if let update = earlyUpdates[card.id], update.freshness >= card.freshness { card = update }
             entries[index].content = .ready(card)
             notice = nil
         case .ignored, nil:

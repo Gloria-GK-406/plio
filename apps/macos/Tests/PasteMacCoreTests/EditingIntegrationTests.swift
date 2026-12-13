@@ -126,7 +126,8 @@ struct EditingIntegrationTests {
         try save(editor)
         try await waitUntil { app.panel?.editor == nil }
         #expect(document.rows.first === row)
-        #expect(row.card?.updatedAt != card.updatedAt)
+        #expect(row.card?.updatedAt == card.updatedAt)
+        #expect(row.card?.contentRevision == 1)
         try await waitUntil { row.measuredHeight > previewHeight + 300 }
     }
 
@@ -170,7 +171,7 @@ struct EditingIntegrationTests {
 extension EditingIntegrationTests {
     private func toggle(_ editor: ContentEditor, _ index: Int, range: NSRange) throws {
         editor.textView.setSelectedRange(range)
-        let button = editor.formatButtons[index]
+        let button = editor.toolButtons[index]
         try #require(button.sendAction(button.action, to: button.target))
     }
 
@@ -229,7 +230,7 @@ extension EditingIntegrationTests {
         #expect(try app.engine.loadItemDetail(id: card.id) == .text(text: "original", rich: nil))
     }
 
-    @Test func previewSurvivesAnEditLeavingSearchWithRealEvents() async throws {
+    @Test func savingFromPreviewRestoresSearchWhenTheHitDisappears() async throws {
         defer { stop() }
         let card = try await open("oldsearch other", "oldsearch")
         model.dispatch(.activateSearch(initialText: "oldsearch"))
@@ -239,11 +240,8 @@ extension EditingIntegrationTests {
         let editor = try await edit(card.id, replacingWith: "newsearch")
         try save(editor)
         try await waitUntil { app.panel?.editor == nil && model.cards.count == 1 && model.queryTask == nil }
-        #expect(model.focusState.selectedCardID == card.id)
-        #expect(app.panel?.preview.isVisible == true)
-        #expect(model.deckCards.first?.previewText == "newsearch")
-        try await waitUntil { app.panel?.preview.detail == .text(text: "newsearch", rich: nil) }
-        model.dispatch(.closePreview)
+        #expect(app.panel?.preview.isVisible == false)
+        #expect(app.panel?.searchField.currentEditor() != nil)
         #expect(model.focusState.searchState?.query == "oldsearch")
         #expect(model.focusState.selectedCardID == nil)
         #expect(model.deckCards.map(\.previewText) == ["oldsearch other"])
@@ -296,8 +294,8 @@ extension EditingIntegrationTests {
         try cancel(editor)
         await model.queryTask?.value
         #expect(app.panel?.editor == nil)
-        #expect(opens == [target.id] + expected)
-        #expect(app.panel?.preview.isVisible == retained)
+        #expect(opens == [target.id])
+        #expect(app.panel?.preview.isVisible == false)
         #expect(model.deckCards.map(\.id) == expected)
     }
 
@@ -320,7 +318,8 @@ extension EditingIntegrationTests {
         #expect(app.panel?.editor === editor)
         #expect(editor.textView.string == "draft")
         try cancel(editor)
-        try await waitUntil { app.panel?.preview.detail == .text(text: "retained", rich: nil) }
+        #expect(app.panel?.preview.isVisible == false)
+        #expect(model.focusState == .browsing(selectedCardID: target.id))
         #expect(model.deckCards.map(\.id) == [target.id])
     }
 }
@@ -390,8 +389,66 @@ extension EditingIntegrationTests {
         #expect(try app.engine.liveItemIds(ids: [target.id, neighbour.id]) == [neighbour.id])
     }
 
+    enum ConflictAction: CaseIterable { case delete, deleteAll, permanent, stack }
+
+    @Test(arguments: ConflictAction.allCases)
+    func cancellingConflictBlocksStaleActionsUntilReload(_ action: ConflictAction) async throws {
+        defer { stop() }
+        for text in ["neighbour", "original"] {
+            _ = try app.engine.ingest(snapshot: .init(sourceAppId: "A", sourceAppName: "A", text: text))
+        }
+        let gate = GateableBackendDataSource(underlying: .init(engine: app.engine, dataDirectory: store.dir))
+        let panel = PanelViewModel(dataSource: gate, appIcons: .init(dataDirectory: store.dir)) { _, _, _ in .pasted }
+        defer { gate.releaseHeldFirstPage(); panel.closePanel() }
+        let queue = PasteStackSession()
+        panel.onAddToStack = { queue.add($0); return true }
+        panel.openPanel()
+        await panel.queryTask?.value
+        let original = try #require(panel.cards.first)
+        let neighbour = try #require(panel.cards.last)
+        panel.dispatch(.requestPreview(cardID: original.id))
+        panel.requestEdit()
+        let draft = try app.engine.loadEditable(id: original.id)
+        let changed = try store.engine.editItem(version: draft.version, text: "new version", rich: nil)
+        gate.holdNextFirstPage()
+        do {
+            _ = try app.engine.editItem(version: draft.version, text: "my draft", rich: nil)
+            Issue.record("过期草稿意外覆盖了新版本")
+        } catch PasteError.EditConflict {
+            panel.editorDidInvalidateTarget()
+        }
+        try await waitUntil { gate.isHoldingFirstPage }
+        panel.finishEditing(saved: nil)
+
+        func act() {
+            switch action {
+            case .delete: panel.dispatch(.deleteCard(cardID: nil))
+            case .permanent: panel.dispatch(.deletePermanently(id: original.id))
+            case .deleteAll:
+                panel.selectAllCards()
+                panel.dispatch(.deleteCard(cardID: nil))
+            case .stack: panel.addToStack()
+            }
+        }
+        act()
+        #expect(panel.focusState == .browsing(selectedCardID: original.id))
+        #expect(panel.cards == [original, neighbour])
+        #expect(queue.entries.isEmpty)
+        gate.releaseHeldFirstPage()
+        await panel.queryTask?.value
+        try #require(panel.cards == [changed, neighbour])
+        #expect(try app.engine.loadEditable(id: original.id).detail == .text(text: "new version", rich: nil))
+        act()
+        if action == .stack {
+            #expect(queue.entries.compactMap(\.card) == [changed])
+        } else {
+            let expected = action == .deleteAll ? [] : [neighbour.id]
+            try await waitUntil { (try? self.app.engine.liveItemIds(ids: [original.id, neighbour.id])) == expected }
+        }
+    }
+
     @Test(arguments: [true, false])
-    func liveConflictRestoresCurrentDetailAcrossSearch(filtered: Bool) async throws {
+    func liveConflictReturnsToCurrentSearchResults(filtered: Bool) async throws {
         defer { stop() }
         let target = try await open("match B", "match A")
         let neighbour = try #require(model.cards.last)
@@ -412,10 +469,162 @@ extension EditingIntegrationTests {
         #expect(model.cards == (filtered ? [neighbour] : [updated, neighbour]))
         #expect(model.deckCards.map(\.id) == [target.id, neighbour.id])
         try cancel(editor)
-        try await waitUntil { app.panel?.preview.detail == .text(text: "updated elsewhere", rich: nil) }
-        #expect(model.focusState.selectedCardID == target.id)
-        model.dispatch(.closePreview)
+        #expect(app.panel?.preview.isVisible == false)
         #expect(model.focusState.selectedCardID == (filtered ? nil : target.id))
         #expect(model.deckCards == (filtered ? [neighbour] : [updated, neighbour]))
+    }
+}
+
+extension EditingIntegrationTests {
+    private func openImage() async throws -> CardSummary {
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 720, pixelsHigh: 360,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        var red = [255, 0, 0, 255]
+        for x in 0..<120 {
+            for y in 0..<120 { bitmap.setPixel(&red, atX: x, y: y) }
+        }
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        _ = try app.engine.ingest(snapshot: .init(sourceAppId: "A", sourceAppName: "A", image: png))
+        _ = try app.engine.ingest(snapshot: .init(sourceAppId: "B", sourceAppName: "B", text: "newer"))
+        app.togglePanel()
+        try await waitUntil { model.isCurrentPageReady && model.cards.count == 2 }
+        let card = try #require(model.cards.last)
+        model.selectCard(card.id)
+        return card
+    }
+
+    private func rotate(_ editor: ContentEditor, right: Bool) async throws {
+        let title = right ? "向右旋转 90°" : "向左旋转 90°"
+        let button = try #require(editor.toolButtons.first { $0.toolTip == title })
+        try await waitUntil { button.isEnabled }
+        #expect(button.frame.midY == editor.saveButton.frame.midY)
+        #expect(button.frame.maxX < editor.saveButton.frame.minX)
+        try #require(button.sendAction(button.action, to: button.target))
+    }
+
+    @Test func imageMenuShortcutPreviewAndCancelLeaveTheOriginalIntact() async throws {
+        defer { stop() }
+        let card = try await openImage()
+        let original = try app.engine.loadEditable(id: card.id)
+        let deck = try #require(app.panel)
+        let window = try #require(deck.searchField.window)
+        let root = try #require(window.contentView)
+        try await waitUntil { root.layoutSubtreeIfNeeded(); return findCardSource(card.id, in: root) != nil }
+        let click = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let menu = try #require(findCardSource(card.id, in: root)?.menu(for: click))
+        let item = try #require(menu.item(withTitle: "编辑"))
+        menu.performActionForItem(at: menu.index(of: item))
+        try await waitUntil { deck.editor != nil }
+        let direct = try #require(deck.editor)
+        #expect(direct.window.title == "编辑图片")
+        #expect(!direct.saveButton.isEnabled)
+        try await rotate(direct, right: false)
+        #expect(direct.saveButton.isEnabled)
+        try await rotate(direct, right: true)
+        #expect(!direct.saveButton.isEnabled)
+        for _ in 0..<4 { try await rotate(direct, right: true) }
+        #expect(!direct.saveButton.isEnabled)
+        try await rotate(direct, right: true)
+        try cancel(direct)
+        #expect(try app.engine.loadEditable(id: card.id) == original)
+
+        model.dispatch(.requestPreview(cardID: card.id))
+        try await waitUntil { deck.preview.detail != nil }
+        let frame = deck.preview.windowFrame
+        let shortcut = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "e",
+            charactersIgnoringModifiers: "e", isARepeat: false, keyCode: UInt16(kVK_ANSI_E)))
+        #expect(deck.handlePanelKeyDownForTesting(shortcut))
+        let editor = try #require(deck.editor)
+        #expect(!deck.preview.isVisible)
+        #expect(editor.window.frame.minX == frame.minX + PreviewPopoverGeometry.shadowInsetHorizontal)
+        #expect(editor.window.frame.maxY == frame.maxY - PreviewPopoverGeometry.shadowInsetTop)
+        try await rotate(editor, right: false)
+        try cancel(editor)
+        #expect(model.focusState == .browsing(selectedCardID: card.id))
+        #expect(!deck.preview.isVisible)
+        #expect(try app.engine.loadEditable(id: card.id) == original)
+    }
+
+    @Test(arguments: [true, false])
+    func rotatedImageReachesStackClipboardAndIndependentDragExport(right: Bool) async throws {
+        defer { stop() }
+        let card = try await openImage()
+        let order = model.cards.map(\.id)
+        let session = app.stack.session
+        app.stack.present = { false }
+        session.add([card, card])
+        session.remove(session.entries[1].id)
+        let changeCount = board.changeCount
+        model.requestEdit()
+        let editor = try #require(app.panel?.editor)
+        try await rotate(editor, right: right)
+        try await rotate(editor, right: !right)
+        try await rotate(editor, right: right)
+        // The red top-left patch should already be in the corresponding corner of the draft.
+        let canvas = try #require(editor.saveButton.superview?.subviews.first { $0 is NSHostingView<ImageDraftView> })
+        try await waitUntil {
+            canvas.layoutSubtreeIfNeeded()
+            guard let pixels = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else { return false }
+            canvas.cacheDisplay(in: canvas.bounds, to: pixels)
+            let x = Int(Double(pixels.pixelsWide) * (right ? 0.59 : 0.41))
+            let y = Int(Double(pixels.pixelsHigh) * (right ? 0.10 : 0.90))
+            guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+            return color.redComponent - max(color.greenComponent, color.blueComponent) > 0.4
+        }
+        try save(editor)
+        try await waitUntil { app.panel?.editor == nil && model.queryTask == nil }
+        #expect(model.cards.map(\.id) == order)
+        let saved = try #require(model.cards.last)
+        #expect(saved.metadata == .image(width: 360, height: 720, format: "png"))
+        #expect(saved.thumbnailPath != card.thumbnailPath)
+        #expect(saved.updatedAt == card.updatedAt)
+        #expect(board.changeCount == changeCount)
+        session.restore()
+        #expect(session.entries.compactMap(\.card) == [saved, saved])
+        let detail = try app.engine.loadItemDetail(id: card.id)
+        guard case let .image(path, _, _, _) = detail else { Issue.record("缺少图片"); return }
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+        let rotated = try #require(NSBitmapImageRep(data: bytes))
+        #expect(rotated.pixelsWide == 360 && rotated.pixelsHigh == 720)
+        let red = rotated.colorAt(x: right ? 359 : 0, y: right ? 0 : 719)?.usingColorSpace(.sRGB)
+        #expect((red?.redComponent ?? 0) > 0.95)
+        #expect(rotated.colorAt(x: 1, y: 1)?.alphaComponent == 0)
+        let drag = try await PasteExecutor.representations(of: detail, plain: false, forDrag: true)
+        let item = try #require(drag.items.first)
+        let export = try #require(item.string(forType: .fileURL).flatMap(URL.init(string:)))
+        #expect(export.pathExtension == "png")
+        #expect(!export.path.hasPrefix(store.dir.path))
+        #expect(try Data(contentsOf: export) == bytes)
+        #expect(item.data(forType: .png) == bytes)
+        withExtendedLifetime(drag) {}
+        app.stack.copyHead()
+        try await waitUntil { session.copied != nil }
+        #expect(board.data(forType: .png) == bytes)
+        #expect(board.string(forType: .fileURL) == nil)
+    }
+
+    @Test func imageDraftRemainsRotatedAfterSizeFailureAndConflict() async throws {
+        defer { stop() }
+        let card = try await openImage()
+        model.requestEdit()
+        let editor = try #require(app.panel?.editor)
+        try await rotate(editor, right: false)
+        _ = try app.engine.updateSettings(patch: .init(maxItemBytes: 1))
+        try save(editor)
+        try await waitUntil { editor.message.stringValue.contains("大小限制") }
+        #expect(editor.saveButton.isEnabled)
+        try await rotate(editor, right: true)
+        #expect(!editor.saveButton.isEnabled)
+        try await rotate(editor, right: true)
+        try store.engine.deleteItemPermanently(id: card.id)
+        try save(editor)
+        try await waitUntil { editor.message.stringValue.contains("更改或删除") }
+        #expect(app.panel?.editor === editor)
+        #expect(editor.saveButton.isEnabled)
+        try cancel(editor)
+        try await waitUntil { !model.cards.contains { $0.id == card.id } }
     }
 }

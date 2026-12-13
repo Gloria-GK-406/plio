@@ -139,6 +139,8 @@ struct CardSummary {
     byte_size: u64,
     created_at: i64,
     updated_at: i64,
+    #[uniffi(default = 0)]
+    content_revision: i64,
 }
 
 #[uniffi::remote(Record)]

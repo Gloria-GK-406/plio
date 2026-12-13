@@ -77,6 +77,11 @@ pub struct SettingsPatch {
     pub ignored_apps_initialized: Option<bool>,
 }
 
+#[uniffi::export]
+pub fn first_frame_png(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    core::first_frame_png(&bytes)
+}
+
 #[derive(uniffi::Object)]
 pub struct PasteEngine(core::PasteEngine);
 
@@ -195,6 +200,13 @@ impl PasteEngine {
     }
     pub fn load_editable(&self, id: String) -> Result<EditableContent> {
         self.0.load_editable(&id)
+    }
+    pub fn rotate_image(
+        &self,
+        version: ContentVersion,
+        clockwise_quarters: u8,
+    ) -> Result<CardSummary> {
+        self.0.rotate_image(&version, clockwise_quarters)
     }
     pub fn edit_item(
         &self,

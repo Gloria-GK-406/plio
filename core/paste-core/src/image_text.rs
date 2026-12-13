@@ -121,6 +121,22 @@ pub(crate) fn reset_index(tx: &Transaction<'_>) -> Result<()> {
     index_changed(tx)
 }
 
+pub(crate) fn invalidate(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let removed = tx.execute(
+        "DELETE FROM image_text_fts WHERE rowid=(SELECT seq FROM items WHERE id=? AND image_text_state='indexed')",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE items SET image_generation=image_generation+1, image_text_state=NULL,
+         image_text_retry_at=0 WHERE id=?",
+        [id],
+    )?;
+    if removed > 0 {
+        index_changed(tx)?;
+    }
+    Ok(())
+}
+
 fn index_changed(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
         "UPDATE config SET image_text_revision=image_text_revision+1 WHERE id=1",

@@ -151,12 +151,23 @@ final class PreviewPanelController {
     private var handledExplicitAction = false
     private var isDismissing = false
     private(set) var detail: ItemDetail?
+    private(set) var raster: ImageRaster?
     private(set) var bubbleScale: CGFloat = 1
     private(set) var arrowX: CGFloat = 0
     private(set) var linkActionTitle = PreviewPanelController.openTitle(for: nil)
 
     var isVisible: Bool { window.isVisible && !isDismissing }
     var windowFrame: CGRect { window.frame }
+
+    // Follow the actual window after scrolling and edge clamping, excluding the shadow and arrow.
+    var bubbleFrame: CGRect {
+        let frame = window.frame
+        let x = PreviewPopoverGeometry.shadowInsetHorizontal
+        let bottom = PreviewPopoverGeometry.shadowInsetBottom + PreviewPopoverGeometry.arrowHeight
+        return CGRect(x: frame.minX + x, y: frame.minY + bottom, width: frame.width - 2 * x,
+                      height: frame.height - bottom - PreviewPopoverGeometry.shadowInsetTop)
+    }
+
     var panelForTesting: PasteNonActivatingPanel { window }
 
     func applySharingType(_ sharingType: NSWindow.SharingType) {
@@ -226,6 +237,11 @@ final class PreviewPanelController {
                         value = try await model.dataSource.loadItemDetail(id: card.id)
                     }
                     try Task.checkCancellation()
+                    if case let .image(path, _, _, _) = value {
+                        let image = try await ImageRaster.load(URL(fileURLWithPath: path))
+                        try Task.checkCancellation()
+                        self?.raster = image
+                    }
                     if case let .link(raw, _, _, _, _) = value {
                         let app = LinkWebPreviewView.previewableURL(from: raw).flatMap {
                             NSWorkspace.shared.urlForApplication(toOpen: $0)
@@ -372,6 +388,7 @@ final class PreviewPanelController {
         window.alphaValue = 1
         window.contentView = nil
         detail = nil
+        raster = nil
         linkActionTitle = Self.openTitle(for: nil)
         bubbleScale = 1.0
     }
@@ -653,14 +670,17 @@ private struct PreviewModalView: View {
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .modifier(PreviewContentFrame())
-        case .image(let path, _, _, _):
+        case .image:
             CheckerboardBackground(isDark: colorScheme == .dark, translucent: true)
                 .overlay {
-                    PreviewImage(
-                        url: URL(fileURLWithPath: path),
-                        maxDisplaySize: placement.imageDisplaySize
-                    )
-                    .padding(PreviewPopoverGeometry.imagePadding)
+                    if let raster = controller.raster {
+                        Image(decorative: raster.image, scale: 1)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(maxWidth: placement.imageDisplaySize?.width, maxHeight: placement.imageDisplaySize?.height)
+                            .padding(PreviewPopoverGeometry.imagePadding)
+                    }
                 }
                 .modifier(PreviewContentFrame())
         case .files(let files):
@@ -851,7 +871,7 @@ struct LinkWebPreviewView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 if let faviconURL {
-                    PreviewImage(url: faviconURL, maxDisplaySize: CGSize(width: 24, height: 24))
+                    PreviewFavicon(url: faviconURL)
                         .frame(width: 24, height: 24)
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
@@ -991,33 +1011,18 @@ private struct PreviewWebView: NSViewRepresentable {
     }
 }
 
-private struct PreviewImage: View {
+private struct PreviewFavicon: View {
     let url: URL
-    let maxDisplaySize: CGSize?
     @State private var image: NSImage?
 
     var body: some View {
         Group {
             if let image {
-                if let maxDisplaySize {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(maxWidth: maxDisplaySize.width, maxHeight: maxDisplaySize.height)
-                } else {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                }
+                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
             } else {
-                Image(systemName: "photo")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.secondary)
+                Image(systemName: "globe").foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: url) { image = await ImageMemoryCache.decodeImage(at: url) }
     }
 }
