@@ -727,7 +727,7 @@ struct MountedStrip {
     init(_ model: PanelViewModel) throws {
         _ = NSApplication.shared
         let host = NSHostingView(rootView: GlassDeckView(viewModel: model))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 330),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: PanelLayoutGeometry.panelHeight),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         window.orderBack(nil)

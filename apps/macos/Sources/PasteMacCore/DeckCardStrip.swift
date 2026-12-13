@@ -9,12 +9,12 @@ private struct StripPosition: Equatable {
 
     let rows: [Row]
     let target: ScrollTarget?
+    let stride: CGFloat
 
     // Preserve a stable card's screen position, even when multiple copies
     // reorder a block between renders. A copied card keeps its ID but changes date.
     func restoringOffset(from previous: Self, x: CGFloat) -> CGFloat? {
         guard x > DeckCardStrip.inset, !rows.isEmpty else { return nil }
-        let stride = GlassCardView.size + DeckCardStrip.spacing
         let first = Int(((x - DeckCardStrip.inset) / stride).rounded(.up))
         let indices = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($1, $0) })
         let candidates = previous.rows.indices
@@ -32,6 +32,7 @@ struct DeckCardStrip: View {
 
     let viewModel: PanelViewModel
     let page: DeckPage
+    let layout: DeckCardLayout
     @State private var geometryOwner = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollPosition = ScrollPosition()
@@ -44,7 +45,8 @@ struct DeckCardStrip: View {
         let cards = reordering ? viewModel.dragCoordinator.displayedCards(snapshot, id: \.id) : snapshot
         let position = StripPosition(
             rows: cards.map { .init(id: $0.id, updatedAt: $0.updatedAt) },
-            target: viewModel.scrollTarget
+            target: viewModel.scrollTarget,
+            stride: layout.side + Self.spacing
         )
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -60,6 +62,7 @@ struct DeckCardStrip: View {
                     reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.10),
                     value: viewModel.dragCoordinator.reorderTargetIndex
                 )
+                .scrollTargetLayout()
                 .padding(.horizontal, Self.inset)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
@@ -99,6 +102,27 @@ struct DeckCardStrip: View {
                     proxy.scrollTo(target.cardID, anchor: .center)
                 }
             }
+        } else {
+            preservePosition(from: previous, to: next, reordering: reordering)
+        }
+    }
+
+    // Wheel scrolling can leave the selection well outside the visible cards.
+    // Anchor by ID because lazy stacks estimate the widths of unmounted rows.
+    private func restoreViewport() {
+        let drag = viewModel.dragCoordinator
+        guard let viewport = drag.cardStripViewport else { return }
+        let visible = drag.cardFrames.filter { viewport.intersects($0.value) }
+        if let selected = viewModel.focusState.selectedCardID, visible[selected] != nil {
+            scrollPosition.scrollTo(id: selected, anchor: .center)
+        } else if let nearest = visible.min(by: { abs($0.value.midX - viewport.midX) < abs($1.value.midX - viewport.midX) }) {
+            scrollPosition.scrollTo(id: nearest.key, anchor: .center)
+        }
+    }
+
+    private func preservePosition(from previous: StripPosition, to next: StripPosition, reordering: Bool) {
+        if previous.stride != next.stride {
+            restoreViewport()
         } else if !reordering, let x = next.restoringOffset(from: previous, x: contentX) {
             scrollPosition.scrollTo(x: x)
         }
@@ -113,6 +137,7 @@ struct DeckCardStrip: View {
     private func cardRow(card: CardSummary, index: Int) -> some View {
         let staggerDelay = Double(min(index, 10)) * 0.018
         return GlassCardView(
+            layout: layout,
             card: card,
             pageVersion: page.version,
             model: viewModel,

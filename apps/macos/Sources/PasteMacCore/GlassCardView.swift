@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct GlassCardView: View {
-    nonisolated static let size: CGFloat = 222
+    let layout: DeckCardLayout
     static let selectedLift: CGFloat = 4
     let card: CardSummary
     let pageVersion: UInt64
@@ -74,44 +74,55 @@ struct GlassCardView: View {
             }
     }
 
+    private var header: DeckCardLayout.Header { layout.header(for: card.kind) }
+
+    private var cardContents: some View {
+        VStack(spacing: 0) {
+            if !header.overlaysImage { headerBand }
+            cardBody
+                .padding(layout.bodyInsets(for: card.kind))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if !layout.compact {
+                footerBar.padding(.top, 4).padding(.bottom, 8)
+            }
+        }
+        .overlay(alignment: .top) {
+            if header.overlaysImage { headerBand }
+        }
+        .overlay(alignment: .bottom) {
+            if layout.compact { footerBar.padding(.bottom, 1) }
+        }
+    }
+
     private var cardSurface: some View {
-        ZStack(alignment: .top) {
-            VStack(spacing: 0) {
-                headerBand
-                cardBody
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                footerBar
+        cardContents
+            .frame(width: layout.side, height: layout.side)
+            .background(cardSurfaceColor)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                if !reduceMotion, let arrival {
+                    CardArrivalSheenOverlay(arrival: arrival)
+                        .transition(.identity)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
-            .frame(width: Self.size, height: Self.size)
-            HStack {
-                Spacer()
-                appIconBadge
-            }
-            .padding(.top, 4)
-            .padding(.trailing, 8)
-            .allowsHitTesting(false)
+            .overlay(selectionOverlay)
+            .shadow(color: cardShadowColor, radius: cardShadowRadius, y: cardShadowOffset)
+            .offset(y: cardVerticalOffset)
+            .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
+            .offset(y: isCardRevealed ? 0 : 24)
+            .scaleEffect(isDragging && !reduceMotion ? 0.94 : 1.0)
+            .opacity(cardOpacity)
+            .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.10), value: isDragging)
+            .animation(revealAnimation, value: isRevealed)
         }
-        .frame(width: Self.size, height: Self.size)
-        .background(cardSurfaceColor)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            if !reduceMotion, let arrival {
-                CardArrivalSheenOverlay(arrival: arrival)
-                    .transition(.identity)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .overlay(selectionOverlay)
-        .shadow(color: cardShadowColor, radius: cardShadowRadius, y: cardShadowOffset)
-        .offset(y: cardVerticalOffset)
-        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.12), value: isSelected)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.14), value: isHovered)
-        .offset(y: isCardRevealed ? 0 : 24)
-        .scaleEffect(isDragging && !reduceMotion ? 0.94 : 1.0)
-        .opacity(isCardRevealed ? (isDragging ? 0.34 : 1) : 0)
-        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.10), value: isDragging)
-        .animation(revealAnimation, value: isRevealed)
+
+    private var cardOpacity: Double {
+        guard isCardRevealed else { return 0 }
+        if isDragging { return 0.34 }
+        return 1
     }
 
     private var revealAnimation: Animation? {
@@ -157,28 +168,43 @@ struct GlassCardView: View {
     }
 
     private var headerBand: some View {
-        let palette = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
-        return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(card.customTitle ?? card.kind.localizedLabel)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .lineLimit(1)
+        HStack(spacing: 4) {
+            if layout.compact {
+                HStack(spacing: 6) { labels }
+            } else {
+                VStack(alignment: .leading, spacing: 2) { labels }
             }
-            .padding(.trailing, 54)
             Spacer(minLength: 0)
+            appIconBadge
+                .frame(width: layout.iconSide, height: layout.iconSide)
+                .offset(y: layout.iconOffset)
         }
-        .padding(.horizontal, 13)
-        .frame(maxWidth: .infinity)
-        .frame(height: 48)
-        .background(
-            Rectangle()
-                .fill(LinearGradient(colors: palette, startPoint: .top, endPoint: .bottom))
-        )
+        .padding(.leading, 13)
+        .padding(.trailing, 8)
+        .frame(height: layout.headerHeight)
+        .foregroundStyle(header.foreground)
+        .background {
+            switch header {
+            case .overImage:
+                LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
+            case .band:
+                let colors = CardAccentPalette.gradient(sourceAppID: card.sourceAppId, kind: card.kind)
+                LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+            case .inline:
+                Color.clear
+            }
+        }
+    }
+
+    @ViewBuilder private var labels: some View {
+        Text(card.customTitle ?? card.kind.localizedLabel)
+            .font(.system(size: layout.bodySize + 1, weight: .semibold))
+            .lineLimit(1)
+            .layoutPriority(1)
+        Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
+            .font(.system(size: 11))
+            .opacity(header.timeOpacity)
+            .lineLimit(1)
     }
 
     @ViewBuilder
@@ -188,15 +214,12 @@ struct GlassCardView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 48, height: 48)
                 .shadow(color: .black.opacity(0.16), radius: 4, y: 2)
         } else {
             Image(systemName: card.kind.symbolName)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 40, height: 40)
+                .font(.system(size: layout.symbolSize, weight: .semibold))
+                .frame(width: layout.iconSide - 6, height: layout.iconSide - 6)
                 .background(.white.opacity(0.20), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .padding(.top, 2)
         }
     }
 
@@ -219,28 +242,23 @@ struct GlassCardView: View {
     private var textBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(card.previewText)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: layout.bodySize))
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .lineSpacing(3)
-                .lineLimit(7)
                 .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
     }
 
     private var imageBody: some View {
         CheckerboardBackground(isDark: colorScheme == .dark)
-            .frame(maxWidth: .infinity)
-            .frame(height: 118)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if let thumbnailImage {
                     Image(nsImage: thumbnailImage)
                         .resizable()
                         .interpolation(.high)
-                        .scaledToFit()
+                        .aspectRatio(contentMode: layout.imageMode)
                         .transition(.opacity)
                 } else {
                     Image(systemName: "photo")
@@ -254,9 +272,6 @@ struct GlassCardView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.5)
             )
-            .padding(.horizontal, 11)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
     }
 
     private func linkBody(domain: String, path: String, title: String?) -> some View {
@@ -271,10 +286,10 @@ struct GlassCardView: View {
                     .lineLimit(1)
             }
             Text(headline)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: layout.bodySize, weight: .semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(3)
-            if !cleanPath.isEmpty {
+                .lineLimit(layout.linkLines)
+            if !layout.compact, !cleanPath.isEmpty {
                 Text(cleanPath)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -283,9 +298,6 @@ struct GlassCardView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
     }
 
     private var linkFaviconBadge: some View {
@@ -313,13 +325,13 @@ struct GlassCardView: View {
                 fileTypeIcon(for: displayName, count: count)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(displayName)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: layout.fileNameSize, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .truncationMode(.middle)
                     if count > 1 {
                         Text("+\(count - 1) 个文件")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: layout.detailSize, weight: .semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
@@ -331,9 +343,6 @@ struct GlassCardView: View {
             .opacity(missing ? 0.55 : 1)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .padding(.top, 13)
-        .padding(.bottom, 4)
     }
 
     @ViewBuilder
@@ -357,17 +366,19 @@ struct GlassCardView: View {
         let swatch = ColorSwatchFormatter(color: color)
         return VStack(alignment: .leading, spacing: 4) {
             Text(swatch.hexLabel)
-                .font(.system(size: 16, weight: .bold, design: .monospaced))
-            Spacer(minLength: 2)
-            Text(swatch.rgbLabel)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .opacity(0.9)
-            Text(swatch.hslLabel)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .opacity(0.84)
+                .font(.system(size: layout.colorValueSize, weight: .bold, design: .monospaced))
+            if !layout.compact {
+                Spacer(minLength: 2)
+                Text(swatch.rgbLabel)
+                    .font(.system(size: layout.detailSize, weight: .medium, design: .monospaced))
+                    .opacity(0.9)
+                Text(swatch.hslLabel)
+                    .font(.system(size: layout.detailSize, weight: .medium, design: .monospaced))
+                    .opacity(0.84)
+            }
         }
         .foregroundStyle(swatch.foregroundColor)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: layout.colorAlignment)
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
         .background(swatch.swiftUIColor)
@@ -376,20 +387,20 @@ struct GlassCardView: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
         )
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
     }
 
     private var footerSummaryText: String {
         switch card.metadata {
+        case let .files(count, _):
+            return fileSummary(count: count)
+        case _ where layout.compact:
+            return ""
         case let .text(characters, _, _):
             return "\(characters) 个字符"
         case let .image(width, height, format):
             return "\(width) × \(height) · \(format.uppercased())"
         case let .link(domain, _, _, _):
             return domain
-        case let .files(count, _):
-            return fileSummary(count: count)
         case .color:
             return card.sourceAppName.isEmpty ? "颜色" : card.sourceAppName
         }
@@ -398,6 +409,7 @@ struct GlassCardView: View {
     private func fileSummary(count: UInt64) -> String {
         if fileStatus?.hasMissingFiles == true { return "文件已失效" }
         if isPlainTextMode { return "纯文本路径" }
+        if layout.compact { return "" }
         return count > 1 ? "共 \(count) 个项目" : "本地文件"
     }
 
@@ -427,8 +439,6 @@ struct GlassCardView: View {
         .animation(animation, value: showsShortcut)
         .animation(animation, value: showsPlainTextIcon)
         .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
     }
 
     private func footerBadge(plain: Bool, number: Int?) -> some View {
