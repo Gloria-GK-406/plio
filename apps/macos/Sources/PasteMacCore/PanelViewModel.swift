@@ -762,6 +762,7 @@ public final class PanelViewModel: EngineEventReceiver {
               isCurrentPageReady, writeTask == nil, queryTask == nil, loadMoreTask == nil else { return false }
         if let index, cards[index].updatedAt == card.updatedAt {
             committed.page?.cards[index].metadata = card.metadata
+            committed.page?.cards[index].thumbnailPath = card.thumbnailPath
         }
         return true
     }

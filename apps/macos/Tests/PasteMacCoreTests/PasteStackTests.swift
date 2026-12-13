@@ -8,6 +8,29 @@ struct PasteStackTests {
     let a = makeTestCard(id: "A")
     let b = makeTestCard(id: "B")
 
+    @Test func linkUpdatesReachPendingDuplicatesAndUndoWithoutInterruptingDelivery() throws {
+        let stack = PasteStackSession()
+        let link = makeCard(id: "link", kind: .link)
+        var enriched = link
+        enriched.metadata = .link(domain: "example.com", path: "/docs", title: "Docs", faviconBlobHash: "icon")
+        stack.add([link, b, link])
+        let ids = stack.entries.map(\.id)
+        stack.remove(ids[2])
+        let pending = try #require(stack.reserve())
+        let delivery = try #require(stack.beginDelivery())
+        stack.updateLink(enriched)
+        stack.resolve(pending, result: .bumped(link))
+        #expect(stack.delivery == delivery)
+        #expect(stack.entries.compactMap(\.card) == [enriched, b, enriched])
+        stack.finish(delivery, message: "重试")
+        stack.restore()
+        #expect(stack.entries.map(\.id) == ids + [pending])
+        #expect(stack.entries.compactMap(\.card) == [enriched, b, enriched, enriched])
+        stack.reconcile(stack.references, live: [b.id])
+        stack.updateLink(enriched)
+        #expect(stack.readyCount == 1)
+    }
+
     @Test func onlyReadyEntriesCountAndRevocationEndsTheLastRestoreWindow() throws {
         let stack = PasteStackSession()
         stack.add([a, b])

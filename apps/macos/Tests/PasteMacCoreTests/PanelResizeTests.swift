@@ -124,7 +124,9 @@ private func resizePanel(_ window: NSWindow, by delta: CGFloat, clicks: Int = 1,
     #expect(small.symbolSize == 13 && normal.symbolSize == 17)
     #expect(small.imageMode == .fill && normal.imageMode == .fit)
     #expect(small.colorAlignment == .center && normal.colorAlignment == .topLeading)
-    #expect(small.linkLines == 2 && normal.linkLines == 3)
+    #expect(small.linkIconSide == 29 && normal.linkIconSide == 40)
+    #expect(normal.bodyInsets(for: .link) == EdgeInsets())
+    #expect(small.bodyInsets(for: .link).leading == 0 && small.bodyInsets(for: .link).trailing == 0)
     #expect(small.bodyInsets(for: .image) == EdgeInsets())
     for kind: ItemKind in [.text, .color, .files, .link] {
         #expect(small.bodyInsets(for: kind).bottom >= 22)

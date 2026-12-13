@@ -7,6 +7,7 @@ import PasteCoreBridge
 final class PasteStackController {
     let session = PasteStackSession()
     let engine: PasteEngine
+    let blobURL: (String) -> URL?
     private let monitor: ClipboardMonitor
     private let executor: PasteExecutor
     private let tap = StackKeyTap()
@@ -26,9 +27,11 @@ final class PasteStackController {
     @ObservationIgnored private var panelVisible = false
 
     init(engine: PasteEngine, monitor: ClipboardMonitor, executor: PasteExecutor,
+         blobURL: @escaping (String) -> URL? = { _ in nil },
          source: @escaping @MainActor () -> SourceApplication = SourceApplication.frontmost,
          canPost: @escaping () -> Bool = { AXIsProcessTrusted() && CGPreflightPostEventAccess() }) {
         self.engine = engine
+        self.blobURL = blobURL
         self.monitor = monitor
         self.executor = executor
         self.source = source

@@ -22,7 +22,6 @@ struct GlassCardView: View {
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
-    @State private var faviconImage: NSImage?
     private var isHovered: Bool { model.membershipHover == .card(card.id) }
     private var isDimmed: Bool {
         guard case let .board(id) = model.membershipFocus else { return false }
@@ -69,9 +68,6 @@ struct GlassCardView: View {
             .task(id: card.thumbnailPath) {
                 await loadThumbnail()
             }
-            .task(id: linkFaviconHash) {
-                await loadFavicon()
-            }
     }
 
     private var header: DeckCardLayout.Header { layout.header(for: card.kind) }
@@ -83,7 +79,7 @@ struct GlassCardView: View {
                 .padding(layout.bodyInsets(for: card.kind))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             if !layout.compact {
-                footerBar.padding(.top, 4).padding(.bottom, 8)
+                footerBar.padding(.top, card.kind == .link ? 0 : 4).padding(.bottom, card.kind == .link ? 6 : 8)
             }
         }
         .overlay(alignment: .top) {
@@ -156,15 +152,8 @@ struct GlassCardView: View {
             thumbnailImage = nil
             return
         }
-        thumbnailImage = await model.imageCache.loadImage(at: URL(fileURLWithPath: path))
-    }
-
-    private func loadFavicon() async {
-        guard let hash = linkFaviconHash, let url = model.dataSource.blobURL(for: hash) else {
-            faviconImage = nil
-            return
-        }
-        faviconImage = await model.imageCache.loadImage(at: url)
+        let image = await model.imageCache.loadImage(at: URL(fileURLWithPath: path))
+        if !Task.isCancelled { thumbnailImage = image }
     }
 
     private var headerBand: some View {
@@ -230,8 +219,8 @@ struct GlassCardView: View {
             textBody
         case .image:
             imageBody
-        case let .link(domain, path, title, _):
-            linkBody(domain: domain, path: path, title: title)
+        case let .link(domain, _, title, hash):
+            linkBody(domain: domain, title: title, hash: hash)
         case let .files(count, firstName):
             filesBody(count: count, firstName: firstName)
         case let .color(color):
@@ -274,47 +263,29 @@ struct GlassCardView: View {
             )
     }
 
-    private func linkBody(domain: String, path: String, title: String?) -> some View {
-        let headline = (title?.isEmpty == false ? title! : domain)
-        let cleanPath = path == "/" ? "" : path
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                linkFaviconBadge
-                Text(domain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Text(headline)
-                .font(.system(size: layout.bodySize, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(layout.linkLines)
-            if !layout.compact, !cleanPath.isEmpty {
-                Text(cleanPath)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
+    private func linkBody(domain: String, title: String?, hash: String?) -> some View {
+        VStack(alignment: .leading, spacing: layout.compact ? 5 : 10) {
+            LinearGradient(colors: [cardSurfaceColor, Color.primary.opacity(0.055)],
+                           startPoint: .top, endPoint: .bottom)
+                .overlay {
+                    if let thumbnailImage {
+                        Image(nsImage: thumbnailImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .accessibilityHidden(true)
+                    } else {
+                        LinkFavicon(url: hash.flatMap(model.dataSource.blobURL), images: model.imageCache,
+                                    side: layout.linkIconSide)
+                    }
+                }
+                .clipped()
+            Text(verbatim: LinkLabel.headline(title, domain: domain, fallback: card.previewText))
+                .font(.system(size: layout.bodySize + 0.5, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .layoutPriority(1)
         }
-    }
-
-    private var linkFaviconBadge: some View {
-        Group {
-            if let faviconImage {
-                Image(nsImage: faviconImage)
-                    .resizable()
-                    .scaledToFit()
-            } else {
-                Image(systemName: "globe")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-            }
-        }
-        .frame(width: 18, height: 18)
-        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
     }
 
     private func filesBody(count: UInt64, firstName: String) -> some View {
@@ -393,14 +364,14 @@ struct GlassCardView: View {
         switch card.metadata {
         case let .files(count, _):
             return fileSummary(count: count)
+        case let .link(domain, _, _, _):
+            return LinkLabel.domain(domain)
         case _ where layout.compact:
             return ""
         case let .text(characters, _, _):
             return "\(characters) 个字符"
         case let .image(width, height, format):
             return "\(width) × \(height) · \(format.uppercased())"
-        case let .link(domain, _, _, _):
-            return domain
         case .color:
             return card.sourceAppName.isEmpty ? "颜色" : card.sourceAppName
         }
@@ -426,7 +397,8 @@ struct GlassCardView: View {
                 expanded: model.membershipFocus == .card(card.id),
                 summary: footerSummaryText,
                 badgeWidth: isMergedBadge ? 44 : (showsCornerBadge ? 26 : 0),
-                surface: cardSurfaceColor
+                surface: cardSurfaceColor,
+                leadingSummary: card.kind == .link
             )
             if showsCornerBadge {
                 HStack {
@@ -526,11 +498,6 @@ struct GlassCardView: View {
         menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
         if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
         if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }
-    }
-
-    private var linkFaviconHash: String? {
-        guard case let .link(_, _, _, hash) = card.metadata else { return nil }
-        return hash
     }
 }
 

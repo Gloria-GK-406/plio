@@ -5,6 +5,31 @@ import Testing
 
 @MainActor
 struct PasteStackWindowTests {
+    @Test func openStackLoadsPersistedFaviconWhenHistoryIsHidden() async throws {
+        _ = NSApplication.shared
+        let store = try TestStore()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); try? store.remove() }
+        _ = try store.engine.updateSettings(patch: .init(linkPreviews: false, pasteMode: .copyToClipboard))
+        let app = try AppCoordinator(dataDirectory: store.dir, board: board)
+        defer { app.stop() }
+        let snapshot = RawClipboardSnapshot(sourceAppId: "browser", sourceAppName: "Browser", text: "https://www.bilibili.com/")
+        guard case let .inserted(card) = try app.engine.ingest(snapshot: snapshot) else {
+            Issue.record("缺少测试链接")
+            return
+        }
+        app.stack.add([card])
+        let hash = String(repeating: "a", count: 64)
+        let url = try #require(app.panelViewModel.dataSource.blobURL(for: hash))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try pixel.write(to: url)
+        try app.engine.updateLinkMetadata(id: card.id, title: "哔哩哔哩", faviconBlobHash: hash)
+        try await waitUntil { app.panelViewModel.imageCache.cachedImage(forKey: url.path) != nil }
+        #expect(app.stack.session.entries.first?.card?.metadata ==
+                .link(domain: "www.bilibili.com", path: "/", title: "哔哩哔哩", faviconBlobHash: hash))
+        #expect(app.stack.session.entries.first?.card?.previewText == snapshot.text)
+    }
+
     @Test func insertionUsesActualRowMidpointsAndExcludesTheSource() {
         let frames = [CGRect(x: 0, y: 0, width: 296, height: 42),
                       CGRect(x: 0, y: 42, width: 296, height: 150),

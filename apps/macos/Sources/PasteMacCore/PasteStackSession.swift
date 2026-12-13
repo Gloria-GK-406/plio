@@ -30,14 +30,17 @@ final class PasteStackSession {
     }
 
     private struct Removal {
-        let entries: [Entry]
+        var entries: [Entry]
         let index: Int
         let successor: Entry.ID?
     }
 
     private(set) var phase: Phase = .closed {
         didSet {
-            if phase != .running { outstandingCaptures.removeAll() }
+            if phase != .running {
+                outstandingCaptures.removeAll()
+                earlyLinks.removeAll()
+            }
         }
     }
     private(set) var entries: [Entry] = []
@@ -84,6 +87,29 @@ final class PasteStackSession {
     @ObservationIgnored var onChange: () -> Void = {}
     @ObservationIgnored private var serial: UInt64 = 0
     @ObservationIgnored private var outstandingCaptures = Set<Entry.ID>()
+
+    // A fast worker can notify the main actor before ingest returns its card ID.
+    @ObservationIgnored private var earlyLinks: [String: CardMetadata] = [:]
+
+    func updateLink(_ update: CardSummary) {
+        guard case .link = update.metadata, phase != .closed else { return }
+        if !outstandingCaptures.isEmpty { earlyLinks[update.id] = update.metadata }
+        var changed = false
+        for index in entries.indices where entries[index].card?.id == update.id {
+            guard var card = entries[index].card, card.metadata != update.metadata else { continue }
+            card.metadata = update.metadata
+            entries[index].content = .ready(card)
+            changed = true
+        }
+        if let removed = undo?.entries {
+            for (index, entry) in removed.enumerated() where entry.card?.id == update.id {
+                guard var card = entry.card else { continue }
+                card.metadata = update.metadata
+                undo?.entries[index].content = .ready(card)
+            }
+        }
+        if changed { onChange() }
+    }
 
     var emptyMessage: String? {
         guard entries.isEmpty else { return nil }
@@ -179,6 +205,7 @@ final class PasteStackSession {
         }
         // Removing a placeholder must not suppress a privacy refusal in this run.
         guard outstandingCaptures.remove(id) != nil else { return }
+        defer { if outstandingCaptures.isEmpty { earlyLinks.removeAll() } }
         switch result {
         case .ignored(.sensitive), .ignored(.ignoredApp), .ignored(.paused):
             pause("已暂停收集，请确认后继续")
@@ -191,7 +218,8 @@ final class PasteStackSession {
         guard let index = entries.firstIndex(where: { $0.id == id }),
               case .preparing = entries[index].content else { return }
         switch result {
-        case .inserted(let card), .bumped(let card):
+        case .inserted(var card), .bumped(var card):
+            if let metadata = earlyLinks[card.id] { card.metadata = metadata }
             entries[index].content = .ready(card)
             notice = nil
         case .ignored, nil:

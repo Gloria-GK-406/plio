@@ -18,6 +18,7 @@ pub(super) use worker::{CaptureEpoch, LinkMetadataWorker};
 
 const HTML_LIMIT: usize = 512 * 1024;
 const ICON_LIMIT: usize = 128 * 1024;
+const COVER_LIMIT: usize = 2 * 1024 * 1024;
 
 pub(super) trait Network: Send + Sync + 'static {
     fn resolve(&self, host: &str) -> impl Future<Output = Option<Vec<IpAddr>>> + Send;
@@ -183,6 +184,7 @@ async fn checked_get(net: &impl Network, url: &Url, until: Instant) -> Option<Re
 enum Resource {
     Page,
     Icon,
+    Cover,
 }
 
 fn is_html(response: &Response) -> bool {
@@ -205,6 +207,7 @@ impl Resource {
         match self {
             Self::Page => is_html(response).then_some(HTML_LIMIT),
             Self::Icon => Some(ICON_LIMIT),
+            Self::Cover => Some(COVER_LIMIT),
         }
     }
 }
@@ -234,9 +237,17 @@ async fn download(
 struct Metadata {
     title: Option<String>,
     icon: Option<Vec<u8>>,
+    cover: Option<Vec<u8>>,
+    no_cover_declared: bool,
 }
 
-fn page(html: &[u8], base: &Url) -> (Option<String>, Vec<Url>) {
+struct Page {
+    title: Option<String>,
+    icons: Vec<Url>,
+    cover: Option<Url>,
+}
+
+fn page(html: &[u8], base: &Url) -> Page {
     let doc = Html::parse_document(&String::from_utf8_lossy(html));
     let select = |s| Selector::parse(s).expect("static HTML selector");
     let title = doc
@@ -248,6 +259,17 @@ fn page(html: &[u8], base: &Url) -> (Option<String>, Vec<Url>) {
         )
         .map(|s| crate::capture::preview(&s.split_whitespace().collect::<Vec<_>>().join(" ")))
         .find(|s| !s.is_empty());
+    let cover = [
+        "meta[property='og:image'], meta[property='og:image:url']",
+        "meta[name='twitter:image'], meta[property='twitter:image'], meta[name='twitter:image:src']",
+    ].into_iter().find_map(|selector| {
+        doc.select(&select(selector))
+            .filter_map(|el| el.attr("content"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| base.join(s).ok())
+            .find(|u| matches!(u.scheme(), "http" | "https"))
+    });
     let fallback = base.join("/favicon.ico").expect("HTTP base URL");
     let mut icons = Vec::new();
     for el in doc.select(&select("link[rel][href]")) {
@@ -279,7 +301,11 @@ fn page(html: &[u8], base: &Url) -> (Option<String>, Vec<Url>) {
         }
     }
     icons.push(fallback);
-    (title, icons)
+    Page {
+        title,
+        icons,
+        cover,
+    }
 }
 
 fn valid_icon(bytes: &[u8]) -> bool {
@@ -296,30 +322,81 @@ fn valid_icon(bytes: &[u8]) -> bool {
         .is_some()
 }
 
+// Runs on the blocking pool, before acquiring a blob lease or a database lock.
+fn cover_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+    ) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    if image.width() < 160 || image.height() < 80 {
+        return None;
+    }
+    let thumb = image
+        .thumbnail(640.min(image.width()), 640.min(image.height()))
+        .into_rgba8();
+    let mut output = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut output, image::ImageFormat::Png).ok()?;
+    Some(output.into_inner())
+}
+
 async fn fetch(net: &impl Network, url: Url) -> Option<Metadata> {
     let until = Instant::now() + Duration::from_secs(3);
-    let result = tokio::time::timeout_at(until, fetch_until(net, url, until))
+    let (final_url, html) =
+        tokio::time::timeout_at(until, download(net, url, Resource::Page, until))
+            .await
+            .ok()??;
+    let Page {
+        title,
+        icons,
+        cover,
+    } = page(&html, &final_url);
+    let icon = tokio::time::timeout_at(until, fetch_icon(net, icons, until))
         .await
         .ok()?;
     if Instant::now() >= until {
         return None;
     }
-    result
+    // A slow optional cover must never discard an already fetched title or favicon.
+    let no_cover_declared = cover.is_none();
+    let cover = if let Some(url) = cover {
+        tokio::time::timeout_at(until, download(net, url, Resource::Cover, until))
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, bytes)| bytes)
+    } else {
+        None
+    };
+    (title.is_some() || icon.is_some() || cover.is_some()).then_some(Metadata {
+        title,
+        icon,
+        cover,
+        no_cover_declared,
+    })
 }
 
-async fn fetch_until(net: &impl Network, url: Url, until: Instant) -> Option<Metadata> {
-    let (final_url, html) = download(net, url, Resource::Page, until).await?;
-    let (title, candidates) = page(&html, &final_url);
-    let mut icon = None;
+async fn fetch_icon(net: &impl Network, candidates: Vec<Url>, until: Instant) -> Option<Vec<u8>> {
     for candidate in candidates {
         if let Some((_, bytes)) = download(net, candidate, Resource::Icon, until).await
             && valid_icon(&bytes)
         {
-            icon = Some(bytes);
-            break;
+            return Some(bytes);
         }
     }
-    (title.is_some() || icon.is_some()).then_some(Metadata { title, icon })
+    None
 }
 
 #[cfg(test)]

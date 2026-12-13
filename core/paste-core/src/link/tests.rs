@@ -41,6 +41,14 @@ fn fixture() -> Fixture {
 fn response(body: Vec<u8>) -> http::Response<Vec<u8>> {
     http::Response::new(body)
 }
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(width, height)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
 fn url() -> Url {
     Url::parse("https://site.example/article").unwrap()
 }
@@ -148,11 +156,7 @@ fn disabled_then_bumped_persists_icon_before_update_event() {
     let mut net = fixture();
     let gate = Arc::new(tokio::sync::Notify::new());
     net.icon_gate = Some(gate.clone());
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let bytes = png.into_inner();
+    let bytes = png(1, 1);
     net.responses.lock().unwrap().extend([
         response(br#"<meta property="og:title" content="A &amp; B">"#.to_vec()),
         response(bytes.clone()),
@@ -348,7 +352,9 @@ async fn enforces_limit_across_chunks_without_content_length() {
 fn disabling_cancels_the_three_active_jobs_and_discards_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let mut net = fixture();
-    net.delay = Duration::from_millis(500);
+    // Hold the first three requests until revocation even on slow CI machines.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.page_gate = Some(gate.clone());
     let requests = net.requests.clone();
     let engine = PasteEngine::open_with_network(dir.path(), "test".into(), None, net).unwrap();
     for n in 0..65 {
@@ -376,6 +382,7 @@ fn disabling_cancels_the_three_active_jobs_and_discards_the_queue() {
             ..Default::default()
         })
         .unwrap();
+    gate.notify_waiters();
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(requests.lock().unwrap().len(), 3);
 }
@@ -515,21 +522,18 @@ async fn skips_svg_and_undecodable_icons_before_png() {
     let net = fixture();
     let html = br#"<head><meta property="og:title" content="fallback"><title>  A
     B  </title><link rel="icon" href="/typed" type="image/svg+xml"><link rel="icon" href="/icon.SVG?v=1"><link rel="icon" href="/broken"><link rel="icon" href="/good.png"></head>"#;
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
+    let icon = png(1, 1);
     net.responses.lock().unwrap().extend([
         http::Response::builder()
             .header("content-type", "Application/XHTML+XML; charset=utf-8")
             .body(html.to_vec())
             .unwrap(),
         response(b"not an icon".to_vec()),
-        response(png.get_ref().clone()),
+        response(icon.clone()),
     ]);
     let result = fetch(&net, url()).await.unwrap();
     assert_eq!(result.title.as_deref(), Some("A B"));
-    assert_eq!(result.icon, Some(png.into_inner()));
+    assert_eq!(result.icon, Some(icon));
     assert_eq!(
         net.requests
             .lock()
@@ -650,4 +654,114 @@ async fn system_resolver_initializes_and_resolves_localhost_without_http() {
     let ips = network.resolve("localhost").await.unwrap();
     assert!(!ips.is_empty());
     assert!(ips.iter().all(IpAddr::is_loopback));
+}
+
+#[test]
+fn twitter_cover_is_cached_separately_from_the_icon_and_original_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = fixture();
+    let requests = net.requests.clone();
+    let icon = png(32, 32);
+    let html = br#"<title>Awesome Wallpapers - wallhaven.cc</title>
+            <meta name="twitter:image" content="/images/layout/twitter-card.jpg">"#;
+    net.responses.lock().unwrap().extend([
+        response(html.to_vec()),
+        response(icon.clone()),
+        http::Response::builder().status(503).body(vec![]).unwrap(),
+        response(html.to_vec()),
+        response(icon.clone()),
+        response(png(800, 400)),
+    ]);
+    let (sender, events) = mpsc::channel();
+    let engine = PasteEngine::open_with_network(
+        dir.path(),
+        "test".into(),
+        Some(Arc::new(Events(sender))),
+        net,
+    )
+    .unwrap();
+    let snapshot = RawClipboardSnapshot {
+        text: Some(url().to_string()),
+        ..Default::default()
+    };
+    // A transient cover failure must not mark the page as having no cover.
+    engine.ingest(snapshot.clone()).unwrap();
+    assert_eq!(events.try_recv().unwrap().1, ItemUpdateCause::Capture);
+    let (partial, _) = events.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(partial.thumbnail_path.is_none());
+    assert!(matches!(
+        partial.metadata,
+        CardMetadata::Link {
+            title: Some(_),
+            favicon_blob_hash: Some(_),
+            ..
+        }
+    ));
+    engine.ingest(snapshot.clone()).unwrap();
+    let (initial, _) = events.try_recv().unwrap();
+    let (card, cause) = events.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::LinkMetadata);
+    assert_eq!(card.updated_at, initial.updated_at);
+    assert_eq!(card.id, initial.id);
+    assert_eq!(
+        requests.lock().unwrap()[2].0.path(),
+        "/images/layout/twitter-card.jpg"
+    );
+    let crate::ItemDetail::Link {
+        url: stored,
+        favicon_blob_hash,
+        ..
+    } = engine.load_item_detail(&card.id).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(stored, url().as_str());
+    assert_eq!(
+        favicon_blob_hash.unwrap(),
+        blake3::hash(&icon).to_hex().to_string()
+    );
+    let thumb = card.thumbnail_path.unwrap();
+    engine.run_maintenance_gc().unwrap();
+    let decoded = image::load_from_memory(&std::fs::read(&thumb).unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (640, 320));
+    let IngestResult::Bumped(bumped) = engine.ingest(snapshot).unwrap() else {
+        panic!()
+    };
+    assert_eq!(bumped.thumbnail_path.as_ref(), Some(&thumb));
+    engine.clear_history().unwrap();
+    assert!(!thumb.exists());
+}
+
+#[tokio::test]
+async fn open_graph_takes_priority_and_invalid_covers_keep_the_title_and_icon() {
+    for cover in [
+        response(vec![0; COVER_LIMIT + 1]),
+        http::Response::builder()
+            .status(302)
+            .header("location", "http://127.0.0.1/private")
+            .body(vec![])
+            .unwrap(),
+    ] {
+        let net = fixture();
+        let icon = png(16, 16);
+        net.responses.lock().unwrap().extend([
+            response(
+                br#"<title>Title</title><meta name="twitter:image" content="other.png">
+                <meta property="og:image" content="//cdn.example/cover.png">"#
+                    .to_vec(),
+            ),
+            response(icon.clone()),
+            cover,
+        ]);
+        let result = fetch(&net, url()).await.unwrap();
+        assert_eq!(result.title.as_deref(), Some("Title"));
+        assert_eq!(result.icon, Some(icon));
+        assert!(result.cover.is_none());
+        let requests = net.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].0.as_str(), "https://cdn.example/cover.png");
+    }
+    assert!(cover_thumbnail(b"invalid").is_none());
+    assert!(cover_thumbnail(&png(1, 1)).is_none());
+    assert!(cover_thumbnail(&png(4097, 80)).is_none());
 }
