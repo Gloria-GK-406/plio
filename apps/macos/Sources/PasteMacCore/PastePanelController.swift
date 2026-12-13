@@ -143,7 +143,7 @@ public final class PastePanelController {
             guard let self else { return }
             previewController?.hide(animated: !self.reduceMotion())
             panel.makeKey()
-            if case .searching = self.viewModel.focusState { searchFieldBridge.focus(in: panel) }
+            if self.viewModel.focusState.isSearchFieldFocused { searchFieldBridge.focus(in: panel) }
         }
         viewModel.onDragOutside = { [weak self] in self?.hide() }
         viewModel.onDismissPanel = { [weak self] in
@@ -163,7 +163,8 @@ public final class PastePanelController {
     var panelFrame: CGRect { panel.frame }
     var hudFrame: CGRect { hudController.frame }
     var searchField: FocusableSearchTextField { searchFieldBridge.field }
-    var dropContainerForTesting: DeckDropContainerView? {
+    var dropContainerForTesting: DeckDropContainerView? { dropContainer }
+    private var dropContainer: DeckDropContainerView? {
         (panel.contentView as? NSGlassEffectView)?.contentView as? DeckDropContainerView
     }
 
@@ -237,6 +238,10 @@ public final class PastePanelController {
     }
 
     private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
+        target.onBeforeMouseEvent = { [weak self] event in
+            if event.type != .leftMouseUp { self?.updateSearchFocus(for: event) }
+            return false
+        }
         target.interceptKey = { [weak self] event in
             guard let self else { return false }
             return self.handleShortcut(event) || self.handlePlainTextSearchReturn(event)
@@ -250,6 +255,25 @@ public final class PastePanelController {
         target.onFlagsChanged = { [weak self] flags in
             self?.syncModifierFlags(flags)
         }
+    }
+
+    private func updateSearchFocus(for event: NSEvent) {
+        guard case let .searching(search) = viewModel.focusState,
+              let point = dropContainer?.deckPoint(fromWindowPoint: event.locationInWindow) else { return }
+        // Keep suggestion buttons mounted until their mouse-up action runs.
+        guard !searchFieldBridge.suggestionsFrame.contains(point) else { return }
+        if searchFieldBridge.capsuleFrame.contains(point) {
+            focusSearch()
+        } else if search.isEditing {
+            viewModel.dispatch(.resignSearchFocus)
+            searchFieldBridge.resignFocus(in: panel)
+        }
+    }
+
+    private func focusSearch() {
+        guard viewModel.focusState.acceptsDeckSwitch, !viewModel.focusState.isSearchFieldFocused else { return }
+        viewModel.dispatch(.activateSearch(initialText: nil))
+        searchFieldBridge.focus(in: panel)
     }
 
     private func showEditor(_ card: CardSummary) {
@@ -272,7 +296,7 @@ public final class PastePanelController {
                 self.editor = nil
                 panel.makeKey()
                 viewModel.finishEditing(saved: saved)
-                if case .searching = viewModel.focusState { searchFieldBridge.focus(in: panel) }
+                if viewModel.focusState.isSearchFieldFocused { searchFieldBridge.focus(in: panel) }
             }
         }
         // Order the replacement above the bubble before removing it, without a dismiss animation.
@@ -549,7 +573,7 @@ public final class PastePanelController {
 
     func shouldCopyCards(in editor: NSTextView?) -> Bool {
         guard viewModel.focusState.acceptsDeckSwitch, editor?.hasMarkedText() != true else { return false }
-        if case .browsing = viewModel.focusState { return true }
+        if !viewModel.focusState.isSearchFieldFocused { return true }
         return viewModel.multipleSelection != nil && (editor?.selectedRange().length ?? 0) == 0
     }
 
@@ -602,7 +626,7 @@ public final class PastePanelController {
         let flags = event.modifierFlags.shortcutFlags
         switch (Int(event.keyCode), flags) {
         case (kVK_ANSI_A, .command):
-            guard case .browsing = viewModel.focusState else { return false }
+            guard !viewModel.focusState.isSearchFieldFocused else { return false }
             viewModel.selectAllCards()
         case (kVK_ANSI_LeftBracket, .command): viewModel.stepDeck(-1, wraps: false)
         case (kVK_ANSI_RightBracket, .command): viewModel.stepDeck(1, wraps: false)
@@ -653,10 +677,7 @@ public final class PastePanelController {
     private func handleCommandKey(_ event: NSEvent) -> Bool {
         if handleShortcut(event) { return true }
         guard event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_F) else { return false }
-        if case .browsing = viewModel.focusState {
-            viewModel.dispatch(.activateSearch(initialText: nil))
-            searchFieldBridge.focus(in: panel)
-        }
+        focusSearch()
         return true
     }
 
@@ -672,12 +693,13 @@ public final class PastePanelController {
             return false
         case .browsing:
             return handleBrowsingKey(event, flags: flags)
-        case .searching:
+        case let .searching(search):
             if event.keyCode == UInt16(kVK_Escape) {
                 viewModel.dispatch(.escape(hasMarkedText: false))
                 return true
             }
-            return false
+            guard !search.isEditing else { return false }
+            return handleBrowsingKey(event, flags: flags)
         case .hidden, .modal:
             return false
         }
@@ -707,7 +729,8 @@ public final class PastePanelController {
         default:
             if Self.printableSearchCharacter(from: event, flags: flags) != nil {
                 viewModel.dispatch(.activateSearch(initialText: nil))
-                return searchFieldBridge.focusAndForward(event: event, in: panel)
+                let query = viewModel.focusState.searchState?.query ?? ""
+                return searchFieldBridge.focusAndForward(event: event, in: panel, query: query)
             }
             return false
         }
@@ -751,7 +774,8 @@ final class PasteNonActivatingPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, interceptKey?(event) == true { return }
         if event.type == .scrollWheel, handleHorizontalWheelScroll(event) { return }
-        let isMouseClickEvent = event.type == .leftMouseDown || event.type == .leftMouseUp
+        let isMouseClickEvent = event.type == .leftMouseDown || event.type == .leftMouseUp ||
+            event.type == .rightMouseDown || event.type == .otherMouseDown
         if isMouseClickEvent, onBeforeMouseEvent?(event) == true { return }
         super.sendEvent(event)
         if isMouseClickEvent { onAfterMouseEvent?(event) }

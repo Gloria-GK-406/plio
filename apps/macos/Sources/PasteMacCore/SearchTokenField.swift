@@ -7,6 +7,8 @@ import SwiftUI
 @MainActor
 @Observable final class SearchFieldBridge {
     var caretOffset: CGFloat = 0
+    var capsuleFrame: CGRect = .zero
+    var suggestionsFrame: CGRect = .zero
     let field: FocusableSearchTextField
 
     init() {
@@ -38,8 +40,8 @@ import SwiftUI
     }
 
     @discardableResult
-    func focusAndForward(event: NSEvent, in window: NSWindow) -> Bool {
-        field.stringValue = ""
+    func focusAndForward(event: NSEvent, in window: NSWindow, query: String) -> Bool {
+        synchronizeText(query)
         guard let editor = focus(in: window) else { return false }
         if let context = editor.inputContext, context.handleEvent(event) {
             return true

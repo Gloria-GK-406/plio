@@ -111,6 +111,8 @@ public struct SearchSuggestion: Hashable, Identifiable, Sendable {
 }
 
 public struct SearchState: Equatable, Sendable {
+    // Browsing filtered results keeps the query and selection, including across previews.
+    var isEditing = true
     public var tokens: [SearchToken]
     public var query: String
     public var highlightedSuggestionID: String?
@@ -179,6 +181,11 @@ public enum PanelFocusState: Equatable, Sendable {
     case previewing(itemID: String, returnState: PanelReturnState)
 
     public var isVisible: Bool { self != .hidden }
+
+    var isSearchFieldFocused: Bool {
+        guard case let .searching(search) = self else { return false }
+        return search.isEditing
+    }
 
     var pinboardDraft: PinboardDraft? {
         guard case let .modal(.createPinboard(_, draft), _) = self else { return nil }
@@ -387,6 +394,7 @@ public enum PanelInput: Equatable, Sendable {
     case moveSelection(delta: Int)
     case selectCard(id: String)
     case activateSearch(initialText: String?)
+    case resignSearchFocus
     case updateSearchQuery(String)
     case moveSuggestion(delta: Int)
     case commitHighlightedSuggestion(hasMarkedText: Bool)
@@ -542,6 +550,12 @@ public enum PanelFocusMachine {
         switch input {
         case let .activateSearch(initialText):
             return activateSearch(state: &state, initialText: initialText)
+        case .resignSearchFocus:
+            guard case var .searching(search) = state else { return [] }
+            search.isEditing = false
+            search.highlightedSuggestionID = nil
+            state = .searching(search)
+            return []
         case let .updateSearchQuery(query):
             return updateSearchQuery(state: &state, query: query)
         case let .addToken(token):
@@ -634,6 +648,11 @@ public enum PanelFocusMachine {
         state: inout PanelFocusState,
         initialText: String?
     ) -> [PanelEffect] {
+        if case var .searching(search) = state {
+            search.isEditing = true
+            state = .searching(search)
+            return []
+        }
         guard case let .browsing(selected) = state else { return [] }
         let query = initialText ?? ""
         let search = SearchState(
