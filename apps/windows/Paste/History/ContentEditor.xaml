@@ -1,0 +1,79 @@
+<Window x:Class="Paste.ContentEditor" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="390" Height="283" WindowStyle="None" ResizeMode="NoResize"
+    ShowInTaskbar="False" Topmost="True" FontFamily="{StaticResource UI}"
+    Foreground="{DynamicResource Ink}" Background="{DynamicResource Base}"
+    TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
+    PreviewKeyDown="EditorKeyDown">
+    <Window.Resources>
+        <Style x:Key="DraftField" TargetType="{x:Type TextBoxBase}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource Ink}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="Padding" Value="8,10"/>
+            <Setter Property="AcceptsReturn" Value="True"/>
+            <Setter Property="AcceptsTab" Value="True"/>
+            <Setter Property="AllowDrop" Value="False"/>
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="IsUndoEnabled" Value="False"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type TextBoxBase}">
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
+                            Background="Transparent" Margin="0" BorderThickness="0"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DraftButton" TargetType="Button" BasedOn="{StaticResource ToolButton}">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Width" Value="60"/>
+            <Setter Property="Height" Value="27"/>
+            <Setter Property="Background" Value="{DynamicResource Hover}"/>
+        </Style>
+    </Window.Resources>
+    <Border BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="17">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="38"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Grid Background="Transparent" MouseLeftButtonDown="MoveWindow" Margin="7,0,7,0">
+                <Button x:Name="CancelButton" Content="取消" Style="{StaticResource DraftButton}"
+                    HorizontalAlignment="Left" Click="CancelClicked"/>
+                <StackPanel x:Name="Tools" HorizontalAlignment="Center" Orientation="Horizontal"/>
+                <Button x:Name="SaveButton" Content="保存" Style="{StaticResource DraftButton}"
+                    HorizontalAlignment="Right" Background="#0879EE" Foreground="{DynamicResource OnAccent}"
+                    Click="SaveClicked" IsEnabled="False" ToolTip="保存  Ctrl+S"/>
+            </Grid>
+            <Border x:Name="Body" Grid.Row="1" Background="{DynamicResource Surface}"
+                CornerRadius="9" Margin="4,0,4,4" SizeChanged="ClipBody">
+                <Grid>
+                    <RichTextBox x:Name="TextField" Style="{StaticResource DraftField}" AutomationProperties.Name="编辑文本"
+                        TextChanged="TextChanged" SelectionChanged="SelectionChanged"/>
+                    <TextBox x:Name="LinkField" Style="{StaticResource DraftField}" AutomationProperties.Name="编辑链接"
+                        TextWrapping="Wrap" TextChanged="TextChanged"/>
+                    <Grid x:Name="Picture" Visibility="Collapsed" Background="Transparent" MouseLeftButtonDown="MoveWindow">
+                        <Grid Margin="10">
+                            <Image x:Name="Raster" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        </Grid>
+                        <Border x:Name="FrameNotice" Visibility="Collapsed" HorizontalAlignment="Center"
+                            VerticalAlignment="Bottom" Background="{DynamicResource Popover}"
+                            CornerRadius="14" Padding="10,5" Margin="0,0,0,6">
+                            <TextBlock FontSize="12" Text="保存后仅保留当前帧，格式为 PNG"/>
+                        </Border>
+                    </Grid>
+                    <TextBlock x:Name="Message" Margin="9,0,9,5" TextWrapping="Wrap" FontSize="12"
+                        VerticalAlignment="Bottom" Background="{DynamicResource Surface}" Foreground="{DynamicResource Danger}"
+                        IsHitTestVisible="False" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

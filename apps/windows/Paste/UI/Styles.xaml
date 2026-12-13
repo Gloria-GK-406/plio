@@ -1,0 +1,208 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Paste">
+    <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="Menus.xaml"/>
+    </ResourceDictionary.MergedDictionaries>
+    <FontFamily x:Key="UI">Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI</FontFamily>
+    <FontFamily x:Key="Symbols">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <Geometry x:Key="Glyph.history">M1 8l3 3 3-3M4 11a9 9 0 1 1 1.6 6M13 6v6l3.5 3.5</Geometry>
+    <Geometry x:Key="Glyph.stack">M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5</Geometry>
+    <Geometry x:Key="Glyph.pause">M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 8.5v7M15 8.5v7</Geometry>
+    <Geometry x:Key="Glyph.resume">M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 8l6 4-6 4Z</Geometry>
+    <Geometry x:Key="Glyph.trash">M3 6h18M9 6V3h6v3M5 6l1 14q0 1 2 1h8q2 0 2-1l1-14M10 10v7M14 10v7</Geometry>
+    <Geometry x:Key="Glyph.settings">M3 7h3M12 7h9M3 17h9M18 17h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0</Geometry>
+    <Geometry x:Key="Glyph.exit">M12 2v9M6.2 5.7a9 9 0 1 0 11.6 0</Geometry>
+    <Geometry x:Key="Glyph.doc">M5 4Q5 2 7 2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4ZM13 2v6h6M9 13h6M9 17h6</Geometry>
+    <Geometry x:Key="Glyph.palette">M22 10c0-5-5-8-10-8A10 10 0 1 0 12 22c4 0 7-1 7-3 0-1.8-2.8-2.4-2.8-4.7S22 14 22 10Z M6.7 10.2a.95 .95 0 1 0 1.9 0 .95 .95 0 1 0-1.9 0 M10.7 6.7a.95 .95 0 1 0 1.9 0 .95 .95 0 1 0-1.9 0 M15.6 7.9a.95 .95 0 1 0 1.9 0 .95 .95 0 1 0-1.9 0 M9.3 15.7a2 2 0 1 0 4 0 2 2 0 1 0-4 0</Geometry>
+    <Geometry x:Key="Glyph.link">M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.08-7.08l-1.72 1.72M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.08 7.08l1.72-1.72</Geometry>
+    <Geometry x:Key="Glyph.globe">M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M16 12a4 10 0 1 1-8 0 4 10 0 0 1 8 0M2 12h20M4 6.5q8 3 16 0M4 17.5q8-3 16 0M12 2v20</Geometry>
+    <Geometry x:Key="Glyph.pic">M6 3h12q3 0 3 3v12q0 3-3 3H6q-3 0-3-3V6q0-3 3-3ZM4 17l6-6 10 9M15 8a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0</Geometry>
+    <Geometry x:Key="Glyph.file">M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2ZM2 10h20</Geometry>
+    <Geometry x:Key="Glyph.more">M3 12h.1m8.9 0h.1m8.9 0h.1</Geometry>
+    <Geometry x:Key="Glyph.rotateLeft">M4 4v6h6 M4 10a8.5 8.5 0 1 1 2 8</Geometry>
+    <Geometry x:Key="Glyph.rotateRight">M20 4v6h-6 M20 10a8.5 8.5 0 1 0-2 8</Geometry>
+    <Geometry x:Key="Glyph.search">M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6</Geometry>
+    <Geometry x:Key="Glyph.check">M3 12L9 18 21 5</Geometry>
+    <Geometry x:Key="Glyph.plus">M4 12h16 M12 4v16</Geometry>
+    <Geometry x:Key="Glyph.filter">M2 6h20M5.5 12h13M9 18h6</Geometry>
+    <Geometry x:Key="Glyph.close">M6 6l12 12M18 6L6 18</Geometry>
+    <Geometry x:Key="Glyph.app">M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM3 8h18M7 5.5h.1</Geometry>
+    <Geometry x:Key="Glyph.expand">M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 10l4 4 4-4</Geometry>
+    <Style x:Key="ToolButton" TargetType="Button">
+        <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="FontFamily" Value="{StaticResource UI}"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="FontWeight" Value="Medium"/>
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="MinWidth" Value="34"/>
+        <Setter Property="Padding" Value="10,0"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Face" Padding="{TemplateBinding Padding}" CornerRadius="17"
+                            Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}" RenderTransformOrigin=".5,.5">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Face" Property="Background" Value="{DynamicResource Hover}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Face" Property="Opacity" Value=".74"/>
+                            <Setter TargetName="Face" Property="RenderTransform">
+                                <Setter.Value><ScaleTransform ScaleX=".97" ScaleY=".97"/></Setter.Value>
+                            </Setter>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Face" Property="Opacity" Value=".42"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="IconButton" BasedOn="{StaticResource ToolButton}" TargetType="Button">
+        <!-- Keep the symbol font on the drawing so detached menus, tooltips
+             and their keyboard shortcut text inherit the normal UI font. -->
+        <Setter Property="ContentTemplate">
+            <Setter.Value>
+                <DataTemplate>
+                    <ContentPresenter Content="{Binding}" TextElement.FontFamily="{StaticResource Symbols}"/>
+                </DataTemplate>
+            </Setter.Value>
+        </Setter>
+        <Setter Property="FontSize" Value="17"/>
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="Width" Value="34"/>
+    </Style>
+    <Style x:Key="SearchTool" TargetType="Button" BasedOn="{StaticResource ToolButton}">
+        <Setter Property="MinWidth" Value="28"/>
+        <Setter Property="Width" Value="28"/>
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="BorderThickness" Value="0"/>
+    </Style>
+    <Style x:Key="SearchOption" TargetType="ToggleButton">
+        <Setter Property="FontFamily" Value="{StaticResource UI}"/>
+        <Setter Property="FontWeight" Value="Normal"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+        <Setter Property="Background" Value="{DynamicResource CheckTile}"/>
+        <Setter Property="Padding" Value="11,0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="Face" CornerRadius="14" Padding="{TemplateBinding Padding}"
+                            Background="{TemplateBinding Background}">
+                        <ContentPresenter VerticalAlignment="Center" IsHitTestVisible="False"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Height" Value="32">
+                            <Setter TargetName="Face" Property="CornerRadius" Value="9"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Face" Property="Background" Value="{DynamicResource Hover}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Face" Property="Background" Value="{DynamicResource Ring}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource OnAccent}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Face" Property="Opacity" Value=".75"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="BoardButton" TargetType="Button" BasedOn="{StaticResource ToolButton}">
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Background="Transparent" CornerRadius="14">
+                        <ContentPresenter IsHitTestVisible="False"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <DrawingBrush x:Key="Checkerboard" TileMode="Tile" Viewport="0,0,16,16" ViewportUnits="Absolute">
+        <DrawingBrush.Drawing>
+            <DrawingGroup>
+                <GeometryDrawing Brush="{DynamicResource CheckBase}" Geometry="M0 0H16V16H0Z"/>
+                <GeometryDrawing Brush="{DynamicResource CheckTile}" Geometry="M0 0H8V8H0Z M8 8H16V16H8Z"/>
+            </DrawingGroup>
+        </DrawingBrush.Drawing>
+    </DrawingBrush>
+    <Style x:Key="PreviewText" TargetType="ItemsControl">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="FontFamily" Value="{StaticResource UI}"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+        <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+        <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+        <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
+        <Setter Property="VirtualizingPanel.CacheLength" Value=".5"/>
+        <Setter Property="ItemsPanel">
+            <Setter.Value>
+                <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+            </Setter.Value>
+        </Setter>
+        <Setter Property="ItemTemplate">
+            <Setter.Value>
+                <DataTemplate>
+                    <local:PreviewTextBlock LineHeight="22" MinHeight="22" TextWrapping="Wrap"/>
+                </DataTemplate>
+            </Setter.Value>
+        </Setter>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ItemsControl">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                  Focusable="False" CanContentScroll="True" PanningMode="VerticalOnly">
+                        <ItemsPresenter/>
+                    </ScrollViewer>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="PreviewFiles" TargetType="ItemsControl" BasedOn="{StaticResource PreviewText}">
+        <Setter Property="ItemTemplate">
+            <Setter.Value>
+                <DataTemplate>
+                    <DockPanel Margin="0,6">
+                        <TextBlock FontFamily="{StaticResource Symbols}" FontSize="22" Width="24" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource Primary}" Text="&#xE8A5;"/>
+                        <TextBlock DockPanel.Dock="Right" FontWeight="Medium" FontSize="11" Name="FileStatus"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Text="存在"/>
+                        <TextBlock Text="{Binding Path}" TextWrapping="Wrap" Margin="10,0" VerticalAlignment="Center"
+                                   FontSize="12.5"/>
+                    </DockPanel>
+                    <DataTemplate.Triggers>
+                        <DataTrigger Binding="{Binding Exists}" Value="False">
+                            <Setter TargetName="FileStatus" Property="Text" Value="已失效"/>
+                            <Setter TargetName="FileStatus" Property="Foreground" Value="{DynamicResource Warning}"/>
+                        </DataTrigger>
+                    </DataTemplate.Triggers>
+                </DataTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="Island" TargetType="Border">
+        <Setter Property="CornerRadius" Value="16"/>
+        <Setter Property="Background" Value="{DynamicResource Surface}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="14,10"/>
+    </Style>
+</ResourceDictionary>

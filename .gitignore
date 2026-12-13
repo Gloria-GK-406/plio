@@ -5,3 +5,7 @@
 /apps/macos/Generated/
 /apps/macos/Libraries/
 /dist/
+/apps/windows/**/bin/
+/apps/windows/**/obj/
+/apps/windows/.vs/
+*.csproj.user
