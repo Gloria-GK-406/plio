@@ -23,6 +23,11 @@ use std::{
 
 type CaptureOutcome = (IngestResult, Option<link::CaptureEpoch>);
 
+/// Flatten an animation for clients whose native decoder selects a different frame.
+pub fn first_frame_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    Ok(capture::Raster::decode(bytes)?.png()?)
+}
+
 pub struct PasteEngine {
     worker: link::LinkMetadataWorker,
     data_dir: PathBuf,

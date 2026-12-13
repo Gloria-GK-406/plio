@@ -254,18 +254,19 @@ public final class PastePanelController {
 
     private func showEditor(_ card: CardSummary) {
         guard let source = viewModel.dataSource as? any ContentEditing else {
+            previewController?.hide()
             viewModel.finishEditing(saved: nil)
             viewModel.presentHUD(.readFailed)
             return
         }
         searchFieldBridge.resignFocus(in: panel)
-        previewController?.hide(animated: false)
-        editor = ContentEditor(card: card, source: source, parent: panel) { [weak self] sender, event in
+        let currentPreview = previewController?.isVisible == true ? previewController : nil
+        editor = ContentEditor(card: card, source: source, parent: panel, preview: currentPreview) { [weak self] sender, event in
             guard let self, self.editor === sender else { return }
             switch event {
-            case .historyChanged:
+            case .invalidatedTarget:
                 // A second engine can change the same store without notifying our listener.
-                viewModel.engineDidChangeHistory()
+                viewModel.editorDidInvalidateTarget()
             case let .finished(saved):
                 sender.dismiss()
                 self.editor = nil
@@ -274,6 +275,8 @@ public final class PastePanelController {
                 if case .searching = viewModel.focusState { searchFieldBridge.focus(in: panel) }
             }
         }
+        // Order the replacement above the bubble before removing it, without a dismiss animation.
+        previewController?.hide()
     }
 
     public func toggle() {

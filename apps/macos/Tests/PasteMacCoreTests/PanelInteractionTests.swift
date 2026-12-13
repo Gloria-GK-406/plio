@@ -1248,8 +1248,8 @@ final class GateableBackendDataSource: PanelDataSource, ContentEditing, @uncheck
     func loadEditable(id: String) async throws -> EditableContent {
         try await underlying.loadEditable(id: id)
     }
-    func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary {
-        try await underlying.editItem(version: version, text: text, rich: rich)
+    func editItem(version: ContentVersion, change: ContentEdit) async throws -> CardSummary {
+        try await underlying.editItem(version: version, change: change)
     }
     func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool {
         try await underlying.applyCardBatch(ids: ids, action: action)
@@ -1319,7 +1319,7 @@ final class GateableBackendDataSource: PanelDataSource, ContentEditing, @uncheck
 }
 
 @MainActor
-private func findCardSource(_ id: String, in view: NSView) -> CardDragSource.SourceView? {
+func findCardSource(_ id: String, in view: NSView) -> CardDragSource.SourceView? {
     if let source = view as? CardDragSource.SourceView, source.card?.card.id == id { return source }
     return view.subviews.lazy.compactMap { findCardSource(id, in: $0) }.first
 }
@@ -1367,17 +1367,6 @@ func previewFollowsScrolledCardWithoutRecreatingContent(afterEditing: Bool) asyn
     let previousFocus = vm.focusState
     vm.dispatch(.requestPreview(cardID: id))
     try await waitUntil { deck.preview.detail != nil && deck.preview.bubbleScale == 1 }
-    if afterEditing {
-        vm.requestEdit()
-        let editor = try #require(deck.editor)
-        try await waitUntil { editor.textView.isEditable }
-        #expect(!deck.preview.isVisible)
-        editor.window.sendEvent(try #require(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: editor.window.windowNumber,
-            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
-            keyCode: UInt16(kVK_Escape))))
-        try await waitUntil { deck.preview.detail != nil && deck.preview.bubbleScale == 1 }
-    }
     let host = try #require(deck.preview.panelForTesting.contentView)
     let original = deck.preview.windowFrame
     let start = clip.bounds.origin
@@ -1399,6 +1388,24 @@ func previewFollowsScrolledCardWithoutRecreatingContent(afterEditing: Bool) asyn
     #expect(deck.preview.windowFrame == pinned)
     #expect(deck.preview.arrowX < arrow)
     #expect(deck.preview.isVisible)
+    if afterEditing {
+        vm.requestEdit()
+        let editor = try #require(deck.editor)
+        #expect(!deck.preview.isVisible)
+        #expect(editor.window.frame.minX == pinned.minX + PreviewPopoverGeometry.shadowInsetHorizontal)
+        #expect(editor.window.frame.minY == pinned.minY + PreviewPopoverGeometry.shadowInsetBottom + PreviewPopoverGeometry.arrowHeight)
+        #expect(editor.window.frame.maxY == pinned.maxY - PreviewPopoverGeometry.shadowInsetTop)
+        // Compare at handoff, before the parent panel can advance its entrance animation.
+        try await waitUntil { editor.textView.isEditable }
+        editor.window.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: editor.window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
+            keyCode: UInt16(kVK_Escape))))
+        #expect(!deck.preview.isVisible)
+        #expect(vm.focusState == previousFocus)
+        #expect(clip.bounds.origin.x == start.x + rightEdge - 12)
+        return
+    }
     scrollBy(rightEdge)
     try await waitUntil { !deck.preview.isVisible }
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

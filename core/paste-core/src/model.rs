@@ -124,6 +124,8 @@ pub struct CardSummary {
     pub byte_size: u64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Changes to the payload are independent of the history sort key.
+    pub content_revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

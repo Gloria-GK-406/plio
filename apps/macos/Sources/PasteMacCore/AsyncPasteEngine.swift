@@ -22,9 +22,14 @@ public protocol PanelDataSource: Sendable {
     func blobURL(for hash: String) -> URL?
 }
 
+enum ContentEdit: Sendable {
+    case text(String, RichPayload?)
+    case rotateImage(clockwiseQuarters: UInt8)
+}
+
 protocol ContentEditing: Sendable {
     func loadEditable(id: String) async throws -> EditableContent
-    func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary
+    func editItem(version: ContentVersion, change: ContentEdit) async throws -> CardSummary
 }
 
 /// Offloads every synchronous Rust FFI call off `@MainActor` via `@concurrent` so
@@ -104,8 +109,11 @@ public struct PasteEngineBackend: PanelDataSource, ContentEditing {
         try engine.loadEditable(id: id)
     }
 
-    @concurrent func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary {
-        let saved = try engine.editItem(version: version, text: text, rich: rich)
+    @concurrent func editItem(version: ContentVersion, change: ContentEdit) async throws -> CardSummary {
+        let saved = switch change {
+        case let .text(text, rich): try engine.editItem(version: version, text: text, rich: rich)
+        case let .rotateImage(turns): try engine.rotateImage(version: version, clockwiseQuarters: turns)
+        }
         await onEdited(saved)
         return saved
     }

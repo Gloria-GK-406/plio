@@ -1,9 +1,14 @@
 import PasteCoreBridge
 
+extension CardSummary {
+    // Capture/paste order and payload changes advance independently.
+    var freshness: (Int64, Int64) { (updatedAt, contentRevision) }
+}
+
 extension Array where Element == CardSummary {
     mutating func applyEditedCard(_ saved: CardSummary) {
         guard let index = firstIndex(where: { $0.id == saved.id }),
-              self[index].updatedAt < saved.updatedAt else { return }
+              self[index].freshness < saved.freshness else { return }
         self[index] = saved
     }
 }
@@ -16,7 +21,9 @@ struct PanelCardUpdates {
         case silent
     }
 
-    var historyChanged = false
+    enum HistoryChange { case refresh, invalidatedDraft }
+    var historyChange: HistoryChange?
+    var historyChanged: Bool { historyChange != nil }
     private var changes: [String: Change] = [:]
 
     mutating func record(_ card: CardSummary, cause: ItemUpdateCause, query: String?) {

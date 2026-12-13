@@ -53,7 +53,26 @@ struct EditingPageTests {
         #expect(session.entries.compactMap(\.card) == [card, other])
     }
 
-    @Test func closingPreviewBeforeReloadWaitsToRevealEditedCard() async {
+    @Test func successfulSaveAllowsImmediatePasteBeforeRefresh() async throws {
+        let model = PanelViewModel(dataSource: source, appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) { id, _, _ in
+            #expect(id == self.card.id)
+            return .pasted
+        }
+        source.queryHandler = { _ in .init(items: [self.card], nextCursor: nil) }
+        model.openPanel()
+        await model.queryTask?.value
+        model.dispatch(.requestPreview(cardID: card.id))
+        model.requestEdit()
+        var saved = makeTestCard(id: card.id, text: "changed")
+        saved.contentRevision = 1
+        source.queryHandler = { _ in .init(items: [saved], nextCursor: nil) }
+        model.engineDidChangeHistory()
+        model.finishEditing(saved: saved)
+        #expect(await model.executePaste(id: saved.id) == .pasted)
+        await model.queryTask?.value
+    }
+
+    @Test func savingFromPreviewRestoresSelectionWithoutScrolling() async {
         let model = await open([other, card])
         model.selectCard(card.id)
         model.dispatch(.requestPreview(cardID: card.id))
@@ -61,15 +80,15 @@ struct EditingPageTests {
         model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: nil)))
         #expect(model.focusState == preview)
         model.requestEdit()
-        let saved = makeTestCard(id: card.id, text: "updated", updatedAt: 110)
-        source.queryHandler = { _ in .init(items: [saved, other], nextCursor: nil) }
-        model.finishEditing(saved: saved)
+        var saved = makeTestCard(id: card.id, text: "updated")
+        saved.contentRevision = 1
+        source.queryHandler = { _ in .init(items: [self.other, saved], nextCursor: nil) }
         let previous = model.scrollTarget
-        model.dispatch(.closePreview)
-        #expect(model.scrollTarget == previous)
+        model.finishEditing(saved: saved)
+        #expect(model.focusState == .browsing(selectedCardID: card.id))
+        #expect(model.deckCards == [other, saved])
         await model.queryTask?.value
-        #expect(model.scrollTarget != previous)
-        #expect(model.scrollTarget?.cardID == card.id)
+        #expect(model.scrollTarget == previous)
 
         var dismissed = false
         model.onDismissPanel = { dismissed = true }
@@ -81,7 +100,7 @@ struct EditingPageTests {
     }
 
     @Test(arguments: [true, false])
-    func filteredPreviewRestoresRegardlessOfQueryOrder(queryFinished: Bool) async throws {
+    func editedSearchMissLeavesTheDeckRegardlessOfQueryOrder(queryFinished: Bool) async throws {
         let model = await open([card, other])
         model.dispatch(.activateSearch(initialText: "oldsearch"))
         await model.queryTask?.value
@@ -89,18 +108,18 @@ struct EditingPageTests {
         model.onRequestPreview = { opened.append($0) }
         model.dispatch(.requestPreview(cardID: card.id))
         model.requestEdit()
-        let saved = makeTestCard(id: card.id, text: "changed", updatedAt: 101)
+        var saved = makeTestCard(id: card.id, text: "changed")
+        saved.contentRevision = 1
         source.queryHandler = { _ in .init(items: [other], nextCursor: nil) }
         source.onDetail = { _ in .text(text: "changed", rich: nil) }
         model.engineDidChangeHistory()
         if queryFinished { await model.queryTask?.value }
         model.finishEditing(saved: saved)
         await model.queryTask?.value
-        #expect(opened == [card, saved])
-        #expect(model.deckCards.first == saved)
-        #expect(model.focusState.selectedCardID == saved.id)
+        #expect(opened == [card])
+        #expect(!model.focusState.hasModalFocus)
+        #expect(model.focusState.searchState?.query == "oldsearch")
         #expect(model.cards == [other])
-        model.dispatch(.closePreview)
         #expect(model.focusState.searchState?.selectedCardID == nil)
         #expect(model.deckCards == [other])
         model.dispatch(.confirmPrimary(plainText: false, hasMarkedText: false))
@@ -129,45 +148,38 @@ struct EditingPageTests {
         #expect(model.deckCards == (deleted ? [] : [card]))
         model.finishEditing(saved: nil)
         await model.queryTask?.value
-        #expect(opens == (deleted ? [card.id] : [card.id, card.id]))
-        if deleted {
-            #expect(model.deckCards.isEmpty)
-            #expect(!model.focusState.hasModalFocus)
-        } else {
-            #expect(model.focusState.selectedCardID == card.id)
-            #expect(model.deckCards == [card])
-            model.dispatch(.closePreview)
-        }
+        #expect(opens == [card.id])
+        #expect(model.deckCards.isEmpty)
+        #expect(!model.focusState.hasModalFocus)
         #expect(model.focusState.selectedCardID == nil)
         #expect(model.currentQueryFilter.sourceAppIds == ["app"])
     }
 
     @Test(arguments: [true, false])
-    func oldEditReturnsMountedStripToHead(preview: Bool) async throws {
+    func editingPreservesTheMountedStripOffset(preview: Bool) async throws {
         var page = (0..<26).map { makeTestCard(id: "row-\($0)", updatedAt: Int64(50 - $0)) }
         let model = await open(page)
         let strip = try MountedStrip(model)
         defer { strip.window.orderOut(nil) }
         strip.scroll(to: 2740)
         try #require(strip.offset > 2000)
-        let saved = makeTestCard(id: page[13].id, text: "updated", updatedAt: 60)
+        let offset = strip.offset
+        var saved = page[13]
+        saved.previewText = "updated"
+        saved.contentRevision = 1
         model.selectCard(saved.id)
         let previous = model.scrollTarget
         if preview { model.dispatch(.requestPreview(cardID: saved.id)) }
         model.requestEdit()
-        page.remove(at: 13)
-        page.insert(saved, at: 0)
+        page[13] = saved
         source.queryHandler = { _ in .init(items: page, nextCursor: nil) }
         model.finishEditing(saved: saved)
         await model.queryTask?.value
-        if preview {
-            #expect(model.scrollTarget == previous)
-            model.dispatch(.closePreview)
-        }
-        #expect(model.focusState.selectedCardID == saved.id)
-        #expect(model.scrollTarget != previous)
-        #expect(model.scrollTarget?.cardID == saved.id)
-        try await waitUntil { abs(strip.offset) < 1 }
+        #expect(model.focusState == .browsing(selectedCardID: saved.id))
+        #expect(model.deckCards == page)
+        #expect(model.scrollTarget == previous)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(abs(strip.offset - offset) < 1)
     }
 }
 
@@ -222,6 +234,16 @@ extension EditingPageTests {
         #expect(initial == adjacent)
         #expect(large > initial + 5)
         #expect(restored == initial)
+        // A formatting-only edit can change neither the body nor its sort key.
+        let previousReads = reads
+        rich.contentRevision += 1
+        source.onDetail = { _ in
+            reads += 1
+            return .text(text: sample, rich: nil)
+        }
+        let plain = try await inkWidth(222)
+        #expect(reads > previousReads)
+        #expect(plain < initial)
     }
 
     @Test(arguments: [true, false])
@@ -234,11 +256,12 @@ extension EditingPageTests {
         source.queryHandler = { _ in .init(items: [newest, other, card], nextCursor: nil) }
         model.engineDidUpdateItem(newest, cause: .capture)
         await model.queryTask?.value
-        let saved = makeTestCard(id: card.id, text: "changed", updatedAt: 111)
-        source.queryHandler = { _ in .init(items: [saved, newest, other], nextCursor: nil) }
+        var saved = makeTestCard(id: card.id, text: "changed")
+        saved.contentRevision = 1
+        source.queryHandler = { _ in .init(items: [newest, other, saved], nextCursor: nil) }
         model.finishEditing(saved: saved)
         await model.queryTask?.value
-        if preview { model.dispatch(.closePreview) }
+        #expect(!model.focusState.hasModalFocus)
         #expect(model.focusState.selectedCardID == newest.id)
         #expect(model.scrollTarget?.cardID == newest.id)
     }
@@ -262,7 +285,7 @@ extension EditingPageTests {
         #expect(model.cards.last?.id == (preview ? page[39].id : page[38].id))
         model.finishEditing(saved: nil)
         await model.queryTask?.value
-        if preview { model.dispatch(.closePreview) }
+        #expect(!model.focusState.hasModalFocus)
         #expect(model.focusState.selectedCardID == arrival.id)
     }
 
@@ -274,7 +297,8 @@ extension EditingPageTests {
         model.selectCard(card.id)
         let previous = model.scrollTarget
         model.requestEdit()
-        let saved = makeTestCard(id: card.id, text: "changed", updatedAt: 111)
+        var saved = makeTestCard(id: card.id, text: "changed")
+        saved.contentRevision = 1
         source.queryHandler = { _ in .init(items: [other, saved], nextCursor: nil) }
         model.finishEditing(saved: saved)
         await model.queryTask?.value
@@ -285,7 +309,7 @@ extension EditingPageTests {
 }
 
 extension EditingPageTests {
-    @Test func conflictWhileAnotherWriteDrainsDefersPreviewUntilReload() async throws {
+    @Test func conflictWhileAnotherWriteDrainsNeverReopensPreview() async throws {
         let model = await open([other, card])
         var opens: [String] = []
         model.onRequestPreview = { opens.append($0.id) }
@@ -339,7 +363,7 @@ extension EditingPageTests {
     }
 
     @Test(arguments: [true, false], [true, false])
-    func filteredBoardRequiresMembershipToResume(member: Bool, editing: Bool) async {
+    func filteredBoardKeepsOnlyAnActivePreviewOfAMember(member: Bool, editing: Bool) async {
         let model = await open([card, other])
         source.boards = [.init(id: "board", name: "Board", color: .green, position: 0, itemCount: 2)]
         model.dispatch(.addToken(.pinboard(id: "board", name: "Board")))
@@ -364,9 +388,9 @@ extension EditingPageTests {
         #expect(model.deckCards == (member ? [card] : []))
         if editing { model.finishEditing(saved: nil) }
         await model.queryTask?.value
-        #expect(opens == (editing && member ? [card.id, card.id] : [card.id]))
-        #expect(model.focusState.hasModalFocus == member)
-        #expect(model.deckCards == (member ? [card] : []))
+        #expect(opens == [card.id])
+        #expect(model.focusState.hasModalFocus == (!editing && member))
+        #expect(model.deckCards == (!editing && member ? [card] : []))
     }
 }
 
@@ -458,9 +482,7 @@ extension EditingPageTests {
         #expect(model.cards.count == (targetAtTail ? 41 : 40))
         #expect(model.deckCards.contains(target))
         model.finishEditing(saved: nil)
-        #expect(model.focusState.selectedCardID == target.id)
-        model.dispatch(.closePreview)
-        #expect(model.focusState.selectedCardID == page.first?.id)
+        #expect(model.focusState == .browsing(selectedCardID: page.first?.id))
     }
 }
 
@@ -471,7 +493,8 @@ extension EditingPageTests {
         var old = makeCard(id: "link", kind: .link, preview: "https://example.com/old", updatedAt: 1)
         old.metadata = .link(domain: "example.com", path: "/old", title: "Old", faviconBlobHash: "old")
         old.thumbnailPath = "/old.png"
-        var edited = makeCard(id: old.id, kind: .link, preview: "https://example.com/new", updatedAt: 2)
+        var edited = makeCard(id: old.id, kind: .link, preview: "https://example.com/new", updatedAt: old.updatedAt)
+        edited.contentRevision = 1
         edited.metadata = .link(domain: "example.com", path: "/new", title: nil, faviconBlobHash: nil)
         var enriched = edited
         enriched.metadata = .link(domain: "example.com", path: "/new", title: "New", faviconBlobHash: "new")
