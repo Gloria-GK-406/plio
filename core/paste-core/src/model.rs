@@ -108,7 +108,7 @@ impl CardMetadata {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CardSummary {
     pub custom_title: Option<String>,
     pub pinboard_ids: Vec<String>,
@@ -128,13 +128,13 @@ pub struct CardSummary {
     pub content_revision: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileReference {
     pub path: String,
     pub exists: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentVersion {
     pub id: String,
     pub revision: i64,
@@ -175,7 +175,8 @@ pub enum ItemDetail {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IgnoreReason {
     Paused,
     Sensitive,
@@ -192,7 +193,7 @@ pub enum IngestResult {
     Ignored(IgnoreReason),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CardCursor {
     Recent {
         updated_at: i64,
@@ -205,7 +206,8 @@ pub enum CardCursor {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryScope {
     #[default]
     History,
@@ -229,7 +231,8 @@ pub enum PinboardColor {
     Gray,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum CardBatchAction {
     SetPinboards {
         add_to: Vec<String>,
@@ -246,7 +249,7 @@ pub enum CardBatchAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Pinboard {
     pub id: String,
     pub name: String,
@@ -261,7 +264,8 @@ pub enum DeletePinboardResult {
     NotEmpty { board: Pinboard },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct QueryFilter {
     pub scope: QueryScope,
     pub query: Option<String>,
@@ -283,7 +287,7 @@ impl Default for QueryFilter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct CardPage {
     pub items: Vec<CardSummary>,
     pub next_cursor: Option<CardCursor>,
@@ -291,14 +295,14 @@ pub struct CardPage {
     pub title_only_hit_ids: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct SourceAppSummary {
     pub id: String,
     pub name: String,
     pub count: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct StorageStats {
     pub item_count: u64,
     pub total_bytes: u64,
@@ -389,6 +393,7 @@ pub enum PlainTextModifier {
 }
 
 /// A single database snapshot for the resident clipboard monitor.
+#[derive(Serialize)]
 pub struct MonitorState {
     pub settings: Settings,
     pub paused: bool,
@@ -442,7 +447,15 @@ impl Default for Settings {
     }
 }
 
-#[derive(Debug, Default)]
+// A missing shortcut leaves it unchanged, while an explicit null restores the default.
+fn shortcut_override<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(value).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SettingsPatch {
     pub retention_policy: Option<RetentionPolicy>,
     pub max_item_bytes: Option<u64>,
@@ -451,7 +464,9 @@ pub struct SettingsPatch {
     pub image_text_search: Option<bool>,
     pub sound_enabled: Option<bool>,
     pub launch_at_login: Option<bool>,
+    #[serde(deserialize_with = "shortcut_override")]
     pub shortcut: Option<Option<String>>,
+    #[serde(deserialize_with = "shortcut_override")]
     pub stack_shortcut: Option<Option<String>>,
     pub paste_mode: Option<PasteMode>,
     pub always_paste_plain_text: Option<bool>,

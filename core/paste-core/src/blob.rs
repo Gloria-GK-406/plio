@@ -129,6 +129,15 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         .tempfile_in(shard)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
+    // Concurrent publishers of a hash have identical data. On Windows replacing
+    // the winner while its file handle is open can fail with ACCESS_DENIED.
+    #[cfg(windows)]
+    match tmp.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {}
+        Err(e) => return Err(e.error.into()),
+    }
+    #[cfg(not(windows))]
     tmp.persist(path).map_err(|e| e.error)?;
     #[cfg(unix)]
     fs::File::open(shard)?.sync_all()?;
@@ -140,6 +149,27 @@ fn valid_hash(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn concurrent_publication_keeps_the_first_open_blob() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("same-hash");
+    write_atomic(&path, b"same bytes").unwrap();
+    // Simulate the winning writer still holding the destination without
+    // FILE_SHARE_DELETE as the second writer tries to publish its temp file.
+    let first = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    write_atomic(&path, b"same bytes").unwrap();
+    drop(first);
+    assert_eq!(fs::read(&path).unwrap(), b"same bytes");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 fn visit_entries(
