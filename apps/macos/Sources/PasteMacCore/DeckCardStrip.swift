@@ -129,9 +129,11 @@ struct DeckCardStrip: View {
     }
 
     private func transition(for cardID: String) -> AnyTransition {
-        guard !reduceMotion, viewModel.arrivals.active[cardID] != nil else { return .identity }
-        return .asymmetric(insertion: .scale(scale: 0.90).combined(with: .opacity).combined(with: .offset(y: 10)),
-                           removal: .identity)
+        guard !reduceMotion else { return .identity }
+        let insertion: AnyTransition = viewModel.arrivals.active[cardID] == nil
+            ? .identity
+            : .scale(scale: 0.90).combined(with: .opacity).combined(with: .offset(y: 10))
+        return .asymmetric(insertion: insertion, removal: .scale(scale: 0.94).combined(with: .opacity))
     }
 
     private func cardRow(card: CardSummary, index: Int) -> some View {

@@ -141,7 +141,7 @@ struct PinboardTabBarView: View {
             ModalTextField(
                 text: Binding(get: { draft.name }, set: { model.dispatch(.updatePinboardDraft($0)) }),
                 placeholder: "", submit: model.submitPinboardDraft,
-                cancel: { model.dispatch(.closeModal) }, inline: true
+                cancel: { model.dispatch(.closeModal) }, inline: .pinboard
             )
             .frame(width: min(144, max(44, ceil(width) + 5)), height: 18)
         }

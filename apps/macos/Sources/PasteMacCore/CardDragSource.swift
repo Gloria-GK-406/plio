@@ -71,6 +71,7 @@ struct CardDragSource: NSViewRepresentable {
     let model: PanelViewModel
     let pageVersion: UInt64
     let menu: () -> NSMenu
+    var titleFrame: CGRect = .zero
 
     private func interactionCheck() -> @MainActor () -> Bool {
         model.cardInteractionCheck(id: card.id, version: pageVersion)
@@ -99,6 +100,7 @@ struct CardDragSource: NSViewRepresentable {
     final class SourceView: NSView, NSDraggingSource {
         private struct Press {
             let event: NSEvent
+            let editsTitle: Bool
             let id: String
             let ids: [String]
             let isCurrent: @MainActor () -> Bool
@@ -132,12 +134,17 @@ struct CardDragSource: NSViewRepresentable {
             guard isCurrent() else { return }
             let model = card.model
             let id = card.card.id
+            // Only a title press on an already selected card can start editing.
+            let point = convert(event.locationInWindow, from: nil)
+            let editsTitle = model.multipleSelection == nil && model.isSelected(id)
+                && event.modifierFlags.shortcutFlags.isEmpty
+                && card.titleFrame.contains(CGPoint(x: point.x, y: bounds.height - point.y))
             // Defer modified clicks until release. Both Shift and Command
             // can also be configured as the plain-text drag/double-click key.
             if event.modifierFlags.isDisjoint(with: [.command, .shift]), !model.isSelected(id) {
                 model.selectCard(id)
             }
-            down = Press(event: event, id: id, ids: model.selectedCardIDs, isCurrent: isCurrent)
+            down = Press(event: event, editsTitle: editsTitle, id: id, ids: model.selectedCardIDs, isCurrent: isCurrent)
             leftDeck = false
         }
         override func mouseUp(with event: NSEvent) {
@@ -152,6 +159,9 @@ struct CardDragSource: NSViewRepresentable {
                 card.model.pasteCard(id: press.id, plainText: plain)
             } else {
                 card.model.selectCard(press.id, extending: flags.contains(.shift), toggling: flags.contains(.command))
+                if press.editsTitle, event.clickCount == 1 {
+                    card.model.beginCardRename(id: press.id)
+                }
             }
         }
         private func currentCard(for press: Press) -> CardDragSource? {
@@ -169,7 +179,7 @@ struct CardDragSource: NSViewRepresentable {
             if !press.ids.contains(press.id) {
                 card.model.selectCard(press.id, toggling: !plain && press.event.modifierFlags.contains(.command))
             }
-            let drag = Press(event: press.event, id: press.id, ids: card.model.selectedCardIDs,
+            let drag = Press(event: press.event, editsTitle: false, id: press.id, ids: card.model.selectedCardIDs,
                              isCurrent: press.isCurrent)
             preparing = Task { [weak self] in
                 do {

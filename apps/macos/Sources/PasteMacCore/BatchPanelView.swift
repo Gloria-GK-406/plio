@@ -51,7 +51,7 @@ extension PanelViewModel {
     var removalOptions: [(title: String, permanent: Bool)] {
         let permanent = ("彻底删除…", true)
         switch currentQueryFilter.scope {
-        case .history: return [("从历史移除", false)]
+        case .history: return [("删除", false)]
         case .pinboard: return [("从分组移出", false), permanent]
         case .all: return [permanent]
         }

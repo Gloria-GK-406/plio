@@ -56,6 +56,14 @@ public enum PanelModal: Equatable, Sendable {
     case renameCard(cardID: String, currentTitle: String?)
 }
 
+struct CardTitleDraft {
+    let id: String
+    let title: String?
+
+    var trimmed: String { title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+    var exceedsLimit: Bool { trimmed.unicodeScalars.count > 120 }
+}
+
 public enum SearchToken: Hashable, Identifiable, Sendable {
     case pinboard(id: String, name: String)
     case kind(ItemKind)
@@ -190,6 +198,11 @@ public enum PanelFocusState: Equatable, Sendable {
     var pinboardDraft: PinboardDraft? {
         guard case let .modal(.createPinboard(_, draft), _) = self else { return nil }
         return draft
+    }
+
+    var cardTitleDraft: CardTitleDraft? {
+        guard case let .modal(.renameCard(id, title), _) = self else { return nil }
+        return CardTitleDraft(id: id, title: title)
     }
 
     var hasModalFocus: Bool {
@@ -388,6 +401,7 @@ public enum PanelInput: Equatable, Sendable {
     case openModal(PanelModal)
     case closeModal
     case updatePinboardDraft(String)
+    case updateCardTitleDraft(id: String, title: String)
     case deletePermanently(id: String)
     case open(firstCardID: String?)
     case close
@@ -455,6 +469,10 @@ public enum PanelFocusMachine {
     private static func reduceModal(state: inout PanelFocusState, input: PanelInput) -> [PanelEffect]? {
         guard case let .modal(modal, previous) = state else { return nil }
         switch input {
+        case let .updateCardTitleDraft(id, title):
+            guard case .renameCard(id, _) = modal else { return [] }
+            state = .modal(.renameCard(cardID: id, currentTitle: title), returnState: previous)
+            return []
         case let .updatePinboardDraft(name):
             guard case let .createPinboard(cardID, current) = modal else { return [] }
             var draft = current
@@ -872,6 +890,14 @@ public enum PanelFocusMachine {
         resetToFirst: Bool,
         capturedID: String?
     ) -> [PanelEffect] {
+        // Keep a live capture from moving keyboard focus away from the inline field.
+        if case let .modal(.renameCard(id, _), previous) = state {
+            if cards.contains(where: { $0.id == id }) {
+                setSelection(state: &state, id: id)
+                return []
+            }
+            state = restore(previous)
+        }
         // A deferred capture may have disappeared while previewing. A passive
         // refresh must never assign Return to an unrelated result.
         let capture = exactTargetID(explicit: capturedID, selected: nil, cards: cards)

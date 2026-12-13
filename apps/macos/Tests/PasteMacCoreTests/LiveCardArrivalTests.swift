@@ -30,6 +30,26 @@ struct LiveCardArrivalTests {
         await vm.queryTask?.value
     }
 
+    @Test func captureKeepsTheInlineTitleAttachedUntilItsCardDisappears() async {
+        let model = await open([head, older])
+        defer { model.closePanel() }
+        model.selectCard(older.id)
+        model.beginCardRename(id: older.id)
+        model.dispatch(.updateCardTitleDraft(id: older.id, title: "草稿"))
+        let target = model.scrollTarget
+        let new = makeCard(id: "new", updatedAt: 11)
+        await update(model, event: new, page: [new, head, older])
+        #expect(model.focusState.cardTitleDraft?.title == "草稿")
+        #expect(model.focusState.selectedCardID == older.id)
+        #expect(model.scrollTarget == target)
+        enqueue([new, head])
+        model.engineDidChangeHistory()
+        await model.queryTask?.value
+        #expect(model.focusState.acceptsDeckSwitch)
+        #expect(model.focusState.cardTitleDraft == nil)
+        #expect(model.cardRemovalRevision == 0)
+    }
+
     @Test func linkTitleCanEnterAndLeaveSearchWithoutAPhantomCapture() async throws {
         let forwarder = EngineEventForwarder()
         let store = try TestStore(listener: forwarder)
@@ -735,6 +755,38 @@ struct LiveCardArrivalTests {
         #expect(vm.focusState.selectedCardID == page[0].id)
         #expect(abs(strip.offset) < 1)
     }
+}
+
+@MainActor
+@Test func removingVisibleCardsClosesTheGapOncePerAction() async throws {
+    let source = ControlledDataSource()
+    var cards = ["a", "b", "c"].map { makeTestCard(id: $0) }
+    source.queryHandler = { _ in CardPage(items: cards, nextCursor: nil) }
+    source.onRemoval = { id, _, _ in cards.removeAll { $0.id == id } }
+    source.onBatch = { ids, _ in cards.removeAll { ids.contains($0.id) }; return true }
+    let model = PanelViewModel(dataSource: source, appIcons: AppIconCache(dataDirectory: .temporaryDirectory)) { _, _, _ in .pasted }
+    model.openPanel()
+    defer { model.closePanel() }
+    await model.queryTask?.value
+    model.completeRevealImmediately()
+    let strip = try MountedStrip(model)
+    defer { strip.window.orderOut(nil) }
+    let slot = try strip.screenX(of: "b")
+    #expect(try strip.screenX(of: "c") > slot)
+    model.selectCard("b")
+    model.dispatch(.deleteCard(cardID: nil))
+    #expect(model.cardRemovalRevision == 1)
+    #expect(model.selectedCardIDs == ["c"])
+    try await strip.settle()
+    #expect(try strip.screenX(of: "c") == slot)
+    #expect(model.dragCoordinator.cardFrames["b"] == nil)
+    #expect(model.cardRemovalRevision == 1)
+    model.selectAllCards()
+    model.dispatch(.deleteCard(cardID: nil))
+    #expect(model.cardRemovalRevision == 2)
+    try await strip.settle()
+    #expect(model.emptyState == .noHistory)
+    #expect(model.cardRemovalRevision == 2)
 }
 
 @MainActor

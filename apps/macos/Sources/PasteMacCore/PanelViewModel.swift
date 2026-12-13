@@ -105,6 +105,7 @@ public final class PanelViewModel: EngineEventReceiver {
     private var preview: PreviewSession?
     var deckCards: [CardSummary] { preview?.cards ?? cards }
     let arrivals = LiveCardArrivals()
+    private(set) var cardRemovalRevision: UInt64 = 0
     public private(set) var sourceApps: [SourceAppSummary] = []
     public var nextCursor: CardCursor? { isCurrentPageReady ? displayedPage?.cursor : nil }
     public private(set) var isPaused: Bool = false
@@ -530,8 +531,8 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func retainingWindow(in page: CardPage, windowLimit: Int, captures: [MatchedCapture]) -> CardPage {
         // A live capture directs the strip back to the front. Only a passive
-        // refresh, open preview or active multi-selection retains displaced rows.
-        let preserveWindow = captures.isEmpty || preview != nil || multipleSelection != nil
+        // refresh, open preview, inline rename or multi-selection retains displaced rows.
+        let preserveWindow = captures.isEmpty || preview != nil || multipleSelection != nil || focusState.cardTitleDraft != nil
         return page.keepingWindow(
             scope: currentQueryFilter.scope, limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
         )
@@ -997,7 +998,11 @@ public final class PanelViewModel: EngineEventReceiver {
             // A single FIFO drain survives panel dismissal. UI feedback does not.
             writeTask = Task { await drainWrites() }
         }
+        // Animate the immediate removal once, independent of the write receipt,
+        // passive history refreshes and changes to the search results.
+        let previousCount = cards.count
         projectWrites()
+        if cards.count < previousCount { cardRemovalRevision &+= 1 }
     }
 
     private func projectWrites() {
@@ -1175,6 +1180,29 @@ public final class PanelViewModel: EngineEventReceiver {
             pendingUpdates.remove(id: id)
             arrivals.remove(id: id)
         }
+    }
+
+    func beginCardRename(id: String) {
+        guard focusState.acceptsDeckSwitch, multipleSelection == nil, isCurrentPageReady,
+              let card = deckCards.first(where: { $0.id == id }) else { return }
+        dispatch(.openModal(.renameCard(cardID: id, currentTitle: card.customTitle)))
+        if let viewport = dragCoordinator.cardStripViewport, let frame = dragCoordinator.cardFrames[id],
+           frame.minX < viewport.minX || frame.maxX > viewport.maxX {
+            scrollToSelection(id)
+        }
+    }
+
+    func submitCardTitleDraft() {
+        guard let draft = focusState.cardTitleDraft else { return }
+        guard !draft.exceedsLimit else {
+            presentHUD(.init(message: "卡片标题最多 120 字"))
+            return
+        }
+        dispatch(.closeModal)
+        let title = draft.trimmed.isEmpty ? nil : draft.trimmed
+        guard let card = deckCards.first(where: { $0.id == draft.id }),
+              card.customTitle != title else { return }
+        renameCard(id: draft.id, title: title)
     }
 
     func renameCard(id: String, title: String?) {

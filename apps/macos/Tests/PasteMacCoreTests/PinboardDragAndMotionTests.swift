@@ -1005,7 +1005,7 @@ private func makeMockPasteboard(cardID: String?, extraText: String? = nil) -> NS
 
     let rightCardAnchor = CGRect(x: 1020, y: 56, width: 222, height: 222)
     let rightOrigin = ModalOverlayPlacement.origin(
-        for: .renameCard(cardID: "c1", currentTitle: nil),
+        for: .batch(.organize(ids: ["c1"])),
         anchor: rightCardAnchor,
         panelSize: panelSize,
         overlaySize: overlaySize
@@ -1015,7 +1015,7 @@ private func makeMockPasteboard(cardID: String?, extraText: String? = nil) -> NS
 
     let lowAnchor = CGRect(x: -40, y: 240, width: 222, height: 222)
     let clampedOrigin = ModalOverlayPlacement.origin(
-        for: .renameCard(cardID: "c2", currentTitle: nil),
+        for: .batch(.organize(ids: ["c2"])),
         anchor: lowAnchor,
         panelSize: panelSize,
         overlaySize: overlaySize

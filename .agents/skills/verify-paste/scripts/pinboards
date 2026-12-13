@@ -208,28 +208,30 @@ board_title() {
     target B copy "$body"
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$body'" 1
     show_for_target board-title com.apple.inputmethod.SCIM.ITABC
-    context_action AXStaticText "$body" 重命名…
+    context_action AXStaticText "$body" 重命名
+    snapshot_ax "board-inline-$context_step" 卡片标题
+    if grep -Eq "AXButton [|] 保存|重命名卡片" "$evidence/board-inline-$context_step.ax.txt"; then return 1; fi
     "$helper" input-sources >"$evidence/board-title-input.log"
     grep -Fqx 'current=com.apple.inputmethod.SCIM.ITABC' "$evidence/board-title-input.log"
     board_keys 45 34 4 0 31
     snapshot_ax board-title-marked 'AXTextField'
     grep -Eq 'AXTextField.*(nihao|你好|ni.hao|ni hao)' "$evidence/board-title-marked.ax.txt"
     board_keys 53
-    snapshot_ax board-title-after-escape '重命名卡片'
+    snapshot_ax board-title-after-escape '卡片标题'
     board_keys 45 34 4 0 31 36
-    snapshot_ax board-title-after-enter '重命名卡片'
+    snapshot_ax board-title-after-enter '卡片标题'
     expect_sql "$title_sql" ''
     "$helper" key 0 cmd
     board_keys 51
     snapshot_ax board-title-after-clear 'AXTextField'
     board_keys 45 34 4 0 31
     board_keys 49
-    snapshot_ax board-title-chinese 'AXTextField | 你好'
+    snapshot_ax board-title-chinese '你好'
     board_keys 12 9 6
     snapshot_ax board-title-mixed 'AXTextField'
     # Return commits the roman input first. The next Return saves the title.
     board_keys 36
-    snapshot_ax board-title-composed 'AXTextField | 你好qvz'
+    snapshot_ax board-title-composed '你好qvz'
     board_keys 36
     title=$(sql "$title_sql")
     [[ "$title" == 你好qvz ]] || return 1
@@ -247,7 +249,9 @@ board_title() {
     board_keys 6
     snapshot_ax board-title-long "$body"
     grep -Fq 'AXTextField | qvz' "$evidence/board-title-long.ax.txt"
-    context_action AXStaticText "$body" 重命名…
+    context_action AXStaticText "$body" 重命名
+    snapshot_ax "board-inline-$context_step" 卡片标题
+    if grep -Eq "AXButton [|] 保存|重命名卡片" "$evidence/board-inline-$context_step.ax.txt"; then return 1; fi
     "$helper" key 0 cmd
     board_keys 51 36
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$body' AND custom_title IS NULL" 1

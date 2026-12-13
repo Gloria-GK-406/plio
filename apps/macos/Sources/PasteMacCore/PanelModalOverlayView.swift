@@ -3,7 +3,7 @@ import PasteCoreBridge
 import SwiftUI
 
 enum ModalAnchor: Hashable {
-    case create, deck(DeckSelection), card(String)
+    case create, deck(DeckSelection), card(String), cardTitle(String)
 }
 
 struct ModalAnchors: PreferenceKey {
@@ -25,18 +25,7 @@ extension PanelModal {
         case let .batch(batch): batch.ids.last.map(ModalAnchor.card) ?? .create
         case .createPinboard, .editContent: .create
         case let .editPinboard(board), let .confirmDeletePinboard(board): .deck(.pinboard(id: board.id))
-        case let .renameCard(id, _): .card(id)
-        }
-    }
-
-    var heading: String {
-        switch self {
-        case .batch: "批量操作"
-        case .createPinboard: "新建分组"
-        case .editPinboard: "重命名分组"
-        case .confirmDeletePinboard: "删除分组？"
-        case .editContent: "编辑内容"
-        case .renameCard: "重命名卡片"
+        case let .renameCard(id, _): .cardTitle(id)
         }
     }
 }
@@ -50,38 +39,27 @@ struct PanelModalOverlayView: View {
     init(model: PanelViewModel, modal: PanelModal) {
         self.model = model
         self.modal = modal
-        var initialName = ""
-        switch modal {
-        case let .editPinboard(board): initialName = board.name
-        case let .renameCard(_, title): initialName = title ?? ""
-        default: break
-        }
-        _name = State(initialValue: initialName)
+        if case let .editPinboard(board) = modal { _name = State(initialValue: board.name) }
+        else { _name = State(initialValue: "") }
     }
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var editsBoard: Bool {
-        switch modal {
-        case .editPinboard: true
-        default: false
-        }
-    }
-    private var lengthLimit: Int { editsBoard ? 24 : 120 }
-    private var exceedsLimit: Bool { trimmed.unicodeScalars.count > lengthLimit }
-    private var valid: Bool { !exceedsLimit && (!editsBoard || !trimmed.isEmpty) }
+    private var exceedsLimit: Bool { trimmed.unicodeScalars.count > 24 }
+    private var valid: Bool { !exceedsLimit && !trimmed.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(modal.heading).font(.headline)
             if case let .confirmDeletePinboard(board) = modal {
+                Text("删除分组？").font(.headline)
                 Text("将从「\(board.name)」移出 \(board.itemCount) 张卡片。仅保存在此分组的卡片会被删除，历史与其他分组中的卡片会保留。")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             } else {
-                ModalTextField(text: $name, placeholder: editsBoard ? "分组名称（最多 24 字）" : "留空恢复默认标题",
+                Text("重命名分组").font(.headline)
+                ModalTextField(text: $name, placeholder: "分组名称（最多 24 字）",
                                submit: submit, cancel: close)
                     .frame(height: 25)
                 if exceedsLimit {
-                    Text(editsBoard ? "分组名称最多 24 字" : "卡片标题最多 120 字")
+                    Text("分组名称最多 24 字")
                         .font(.caption).foregroundStyle(.red)
                 }
             }
@@ -108,13 +86,14 @@ struct PanelModalOverlayView: View {
     private func close() { model.dispatch(.closeModal) }
 
     private func submit() {
-        guard valid else { return }
-        close()
         switch modal {
-        case .createPinboard, .batch, .editContent: return
-        case let .editPinboard(board): model.updatePinboard(board, name: trimmed, color: nil)
-        case let .confirmDeletePinboard(board): model.deletePinboard(board)
-        case let .renameCard(id, _): model.renameCard(id: id, title: trimmed.isEmpty ? nil : trimmed)
+        case let .editPinboard(board) where valid:
+            close()
+            model.updatePinboard(board, name: trimmed, color: nil)
+        case let .confirmDeletePinboard(board):
+            close()
+            model.deletePinboard(board)
+        default: return
         }
     }
 }
@@ -124,7 +103,11 @@ struct ModalTextField: NSViewRepresentable {
     let placeholder: String
     let submit: () -> Void
     let cancel: () -> Void
-    var inline = false
+    enum InlineStyle {
+        case pinboard
+        case cardTitle(size: CGFloat, header: DeckCardLayout.Header)
+    }
+    var inline: InlineStyle?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -134,14 +117,24 @@ struct ModalTextField: NSViewRepresentable {
         field.wantsFocus = true
         field.usesSingleLineMode = true
         field.placeholderString = placeholder
-        if inline {
+        if let inline {
             field.isBordered = false
             field.isBezeled = false
             field.drawsBackground = false
             field.focusRingType = .none
-            field.font = .systemFont(ofSize: 13)
             field.selectsAllOnFocus = true
-            field.setAccessibilityLabel("分组名称")
+            switch inline {
+            case .pinboard:
+                field.font = .systemFont(ofSize: 13)
+                field.setAccessibilityLabel("分组名称")
+            case let .cardTitle(size, header):
+                field.font = .systemFont(ofSize: size, weight: .semibold)
+                field.textColor = header == .inline ? .labelColor : .white
+                // Match the caret and selection to the white title on colored and image headers.
+                if header != .inline { field.appearance = NSAppearance(named: .darkAqua) }
+                field.setAccessibilityLabel("卡片标题")
+                field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            }
         }
         field.delegate = context.coordinator
         return field
@@ -163,7 +156,7 @@ struct ModalTextField: NSViewRepresentable {
             guard !textView.hasMarkedText() else { return false }
             switch command {
             case #selector(NSResponder.insertNewline(_:)): parent.submit()
-            case #selector(NSResponder.insertTab(_:)) where parent.inline: parent.submit()
+            case #selector(NSResponder.insertTab(_:)) where parent.inline != nil: parent.submit()
             case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
             default: return false
             }
