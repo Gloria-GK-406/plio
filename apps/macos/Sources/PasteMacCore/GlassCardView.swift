@@ -29,6 +29,7 @@ struct GlassCardView: View {
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
     private var isCardRevealed: Bool {
         reduceMotion || isRevealed
@@ -454,6 +455,9 @@ struct GlassCardView: View {
         for board in model.pinboards {
             let pinned = card.pinboardIds.contains(board.id)
             let action = menuItem(board.name) { model.setPinned(!pinned, boardID: board.id, cardID: card.id) }
+            let dot = ImageRenderer(content: PinboardDot(color: board.color).environment(\.colorScheme, colorScheme))
+            dot.scale = displayScale
+            action.image = dot.nsImage
             action.state = pinned ? .on : .off
             pinMenu.addItem(action)
         }
