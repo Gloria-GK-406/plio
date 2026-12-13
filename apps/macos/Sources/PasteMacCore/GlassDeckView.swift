@@ -246,6 +246,8 @@ struct GlassDeckView: View {
             Button("设置…") { viewModel.onOpenSettings() }
             Divider()
             Button("清空历史记录", role: .destructive) { confirmClear = true }
+            Divider()
+            Button("退出 Paste") { NSApp.terminate(nil) }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
