@@ -13,12 +13,16 @@ internal static class ClipboardFormats
     internal static readonly uint Html = RegisterClipboardFormatW("HTML Format");
     internal static readonly uint Rtf = RegisterClipboardFormatW("Rich Text Format");
     internal static readonly uint Url = RegisterClipboardFormatW("UniformResourceLocatorW");
-    internal static readonly uint Origin = RegisterClipboardFormatW("com.paste.app.self-origin");
+    private const string OriginName = "com.paste.app.self-origin";
+    internal static readonly uint Origin = RegisterClipboardFormatW(OriginName);
     internal static readonly uint Exclude = RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing");
     internal static readonly uint IncludeHistory = RegisterClipboardFormatW("CanIncludeInClipboardHistory");
     internal static readonly uint Transient = RegisterClipboardFormatW("Clipboard Viewer Ignore");
     private static readonly uint Password = RegisterClipboardFormatW("org.nspasteboard.ConcealedType");
     private static readonly uint MimePng = RegisterClipboardFormatW("image/png");
+
+    internal static void MarkOrigin(object sender, DataObjectCopyingEventArgs e) =>
+        e.DataObject.SetData(OriginName, new MemoryStream([1, 0, 0, 0]), false);
 
     [DllImport("user32")] private static extern uint RegisterClipboardFormatW([MarshalAs(UnmanagedType.LPWStr)] string format);
     [DllImport("user32")] private static extern bool OpenClipboard(nint owner);

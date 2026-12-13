@@ -6,6 +6,12 @@
     Background="{DynamicResource Base}" Foreground="{DynamicResource Ink}" FontFamily="{StaticResource UI}"
     TextOptions.TextFormattingMode="Display" UseLayoutRounding="True" SnapsToDevicePixels="True"
     PreviewKeyDown="KeyPressed" PreviewKeyUp="KeyReleased" PreviewMouseDown="WindowMouseDown">
+    <Window.Resources>
+        <ControlTemplate x:Key="InlineField" TargetType="TextBox">
+            <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Focusable="False"
+                          HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"/>
+        </ControlTemplate>
+    </Window.Resources>
     <Grid x:Name="PanelBody" Background="Transparent" Focusable="True" KeyboardNavigation.IsTabStop="False"
           FocusVisualStyle="{x:Null}">
         <Border BorderBrush="{DynamicResource Edge}" CornerRadius="8" BorderThickness="1" IsHitTestVisible="False"/>
@@ -62,14 +68,7 @@
                                 <TextBox x:Name="SearchBox" AutomationProperties.Name="搜索剪贴板" FontSize="13" Padding="0"
                                          Background="Transparent" BorderThickness="0" VerticalContentAlignment="Center"
                                          Foreground="{DynamicResource Ink}" CaretBrush="{DynamicResource Ink}" TextChanged="QueryChanged"
-                                         InputMethod.IsInputMethodEnabled="True">
-                                    <TextBox.Template>
-                                        <ControlTemplate TargetType="TextBox">
-                                            <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Focusable="False"
-                                                          HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"/>
-                                        </ControlTemplate>
-                                    </TextBox.Template>
-                                </TextBox>
+                                         InputMethod.IsInputMethodEnabled="True" Template="{StaticResource InlineField}"/>
                             </DockPanel>
                         </Grid>
                         <Button x:Name="ReturnHistory" Grid.Column="1" Style="{StaticResource SearchTool}" ToolTip="返回剪贴板历史"
@@ -85,7 +84,7 @@
                             <ContentControl x:Name="EditIcon" DockPanel.Dock="Left" Margin="0,0,6,0" VerticalAlignment="Center" Focusable="False"/>
                             <Button DockPanel.Dock="Right" Content="&#xE73E;" Style="{StaticResource IconButton}" ToolTip="完成"
                                     AutomationProperties.Name="完成" Click="CommitClick"/>
-                            <TextBox x:Name="EditBox" Background="Transparent" Foreground="{DynamicResource Ink}"
+                            <TextBox x:Name="EditBox" Background="Transparent" Foreground="{DynamicResource Ink}" MaxLength="24"
                                      BorderThickness="0" FontSize="14" VerticalContentAlignment="Center"
                                      AutomationProperties.Name="名称" InputMethod.IsInputMethodEnabled="True"/>
                         </DockPanel>

@@ -3,7 +3,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Width="390" Height="283" WindowStyle="None" ResizeMode="NoResize"
     ShowInTaskbar="False" Topmost="True" FontFamily="{StaticResource UI}"
-    Foreground="{DynamicResource Ink}" Background="{DynamicResource Base}"
+    Foreground="{DynamicResource Ink}" AllowsTransparency="True" Background="Transparent"
     TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
     PreviewKeyDown="EditorKeyDown">
     <Window.Resources>
@@ -38,8 +38,11 @@
             <Setter Property="Background" Value="{DynamicResource Hover}"/>
         </Style>
     </Window.Resources>
-    <Border BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="17">
-        <Grid>
+    <Grid>
+        <Border x:Name="EditorFace" CornerRadius="17" Background="{DynamicResource Popover}"/>
+        <Border BorderBrush="{DynamicResource Edge}" BorderThickness="1" IsHitTestVisible="False"
+                CornerRadius="{Binding CornerRadius, ElementName=EditorFace}"/>
+        <Grid Margin="1">
             <Grid.RowDefinitions>
                 <RowDefinition Height="38"/>
                 <RowDefinition Height="*"/>
@@ -75,5 +78,5 @@
                 </Grid>
             </Border>
         </Grid>
-    </Border>
+    </Grid>
 </Window>

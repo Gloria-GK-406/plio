@@ -24,7 +24,7 @@ internal static partial class Program
         var second = engine.Capture(Sample(engine, "检索 目标")).Card!;
         var first = engine.Capture(Sample(engine, "检索 内容")).Card!;
         engine.Capture(Sample(engine, "无关文字"));
-        engine.CreateBoard("资料分组", "blue", [second.Id]);
+        var board = engine.CreateBoard("资料分组", "blue", [second.Id]);
         host.ShowPanel();
         var panel = host.Panel!;
         panel.Width = 900;
@@ -116,7 +116,7 @@ internal static partial class Program
         MousePress(panel.VisibleCards.Single(c => c.Card.Id == second.Id), MouseButton.Right);
         Until(() => panel.ActiveMenu?.IsOpen == true, "right click search result");
         var menu = panel.ActiveMenu!;
-        Check(!menu.Items.OfType<MenuItem>().Any(i => i.Header as string == "从历史移除") &&
+        Check(!menu.Items.OfType<MenuItem>().Any(i => i.Header as string == "删除") &&
             Command(menu, "彻底删除…") != null, "global search removal scope");
         MenuKey(Command(menu, "彻底删除…"), Key.Enter);
         Until(() => panel.BatchOverlay.IsVisible, "global permanent deletion always requires confirmation");
@@ -147,6 +147,16 @@ internal static partial class Program
         KeyPress(panel, Key.Escape);
         Until(() => panel.TabScroll.IsVisible && panel.Deck.Items.Count == 3, "exit search");
         Check(panel.SearchBox.IsKeyboardFocusWithin, "ordinary browsing still supports type-to-search");
+        Until(() => panel.VisibleCards.Any(c => c.Card.Id == second.Id), "pinned card back in history");
+        MousePress(panel.VisibleCards.Single(c => c.Card.Id == second.Id), MouseButton.Right);
+        Until(() => panel.ActiveMenu?.IsOpen == true, "open history menu for pinned card");
+        menu = panel.ActiveMenu!;
+        Picture(menu, "history-delete");
+        MenuKey(Command(menu, "删除"), Key.Enter);
+        Until(() => panel.Deck.Items.Count == 2, "delete removes the history entry");
+        var pinned = engine.Query(new(board.Id)).Items.Single();
+        Check(pinned.Id == second.Id && !pinned.InHistory && engine.Detail(pinned.Id).Text == "已改为别的文字",
+            "history delete keeps the pinned card and its edited contents");
         panel.Dismiss();
         panel.Close();
         Console.WriteLine("PASS  search field and selected-card keyboard routing, Space, IME and filtered edit focus");

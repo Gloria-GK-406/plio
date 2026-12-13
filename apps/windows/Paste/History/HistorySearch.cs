@@ -214,10 +214,10 @@ internal partial class HistoryWindow
         heldOnOpen &= keys;
         if (Editing)
         {
-            if (key is Key.Enter or Key.Escape)
+            if (key is Key.Enter or Key.Escape || key == Key.Tab && nameEdit?.View != null)
             {
                 e.Handled = true;
-                FinishEdit(key == Key.Enter);
+                FinishEdit(key != Key.Escape);
             }
             return;
         }

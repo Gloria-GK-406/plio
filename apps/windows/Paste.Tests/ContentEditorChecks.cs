@@ -4,11 +4,33 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace Paste.Tests;
 
 internal static partial class Program
 {
+    private static void EditorCorners(ContentEditor editor)
+    {
+        editor.UpdateLayout();
+        var dpi = VisualTreeHelper.GetDpi(editor).DpiScaleX;
+        int w = (int)Math.Round(editor.ActualWidth * dpi), h = (int)Math.Round(editor.ActualHeight * dpi);
+        var bitmap = new RenderTargetBitmap(w, h, dpi * 96, dpi * 96, PixelFormats.Pbgra32);
+        bitmap.Render(editor);
+        var pixels = new byte[w * h * 4];
+        bitmap.CopyPixels(pixels, w * 4, 0);
+        bool Corners(int padding, bool visible)
+        {
+            var p = (int)Math.Round(padding * dpi);
+            return new[] { p, w - 1 - p }.All(x =>
+                new[] { p, h - 1 - p }.All(y => (pixels[(y * w + x) * 4 + 3] > 0) == visible));
+        }
+
+        Check(editor.AllowsTransparency && editor.EditorFace.CornerRadius == new CornerRadius(17) &&
+              Corners(0, false) && Corners(3, false) && Corners(8, true),
+            $"{editor.Title} draws all four rounded corners on a per-pixel transparent window");
+    }
+
     private static void FormattingChecks()
     {
         var external = Encoding.ASCII.GetBytes(@"{\rtf1\ansi {\b Paste} draft}" + "\0");
@@ -95,6 +117,7 @@ internal static partial class Program
         panel.BeginContentEdit();
         Check(panel.Draft == null, "multi-selection cannot edit");
         var editor = Edit(text);
+        EditorCorners(editor);
         Console.WriteLine($"HUD   {editor.Title} {editor.ActualWidth}x{editor.ActualHeight} at {VisualTreeHelper.GetDpi(editor).DpiScaleX}, draft length={StyledText.Read(editor.TextField.Document).Text.Length}, expected length={text.PreviewText.Length}");
         Check(editor.Title == "编辑文本" && Math.Abs(editor.ActualWidth - 390) < 1 && Math.Abs(editor.ActualHeight - 283) < 1 &&
               editor.Tools.Children.Count == 4 && !editor.SaveButton.IsEnabled &&
@@ -156,6 +179,8 @@ internal static partial class Program
             "edited card keeps focus and updates full detail");
 
         editor = Edit(link);
+        EditorCorners(editor);
+        Picture(editor, "edit-link");
         Check(editor.Tools.Children.Count == 0 && editor.LinkField.CaretIndex == link.PreviewText.Length &&
               Math.Abs(editor.ActualHeight - 170) < 1, "link field starts at end without formatting controls");
         foreach (var value in new[] { "foo", "file:///tmp", "http:///empty", "https://example.org:65536/",
@@ -171,6 +196,7 @@ internal static partial class Program
         Save(editor);
         Check(engine.Detail(link.Id).Text == "https://example.net/新页面?q=1", "link persists only trimmed URL");
         editor = Edit(image);
+        EditorCorners(editor);
         Check(editor.Tools.Children.Count == 2 && Math.Abs(editor.ActualWidth - 560) < 1 && Math.Abs(editor.ActualHeight - 380) < 1,
             "image toolbar and size");
         Click((Button)editor.Tools.Children[0]);

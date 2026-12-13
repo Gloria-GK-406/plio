@@ -63,11 +63,10 @@ internal partial class ContentEditor : Window
         }
         SourceInitialized += (_, _) =>
         {
-            Appearance.Overlay(this);
-            Appearance.Protect(this, panel.Host.Settings.ShowDuringScreenSharing);
+            Native.ConfigureOverlay(this, false);
+            RefreshAppearance();
             HwndSource.FromHwnd(Native.Handle(this))?.AddHook(ObserveComposition);
         };
-        SizeChanged += (_, _) => Native.RoundWindow(this, 17);
         Closing += (_, e) => e.Cancel = saving && !dismissing;
         Closed += (_, _) =>
         {
@@ -78,7 +77,7 @@ internal partial class ContentEditor : Window
 
     private void MarkCopy(object sender, DataObjectCopyingEventArgs e)
     {
-        e.DataObject.SetData("com.paste.app.self-origin", new MemoryStream([1, 0, 0, 0]), false);
+        ClipboardFormats.MarkOrigin(sender, e);
         if (link) return;
         // WPF's SelectAll includes the document's implicit final paragraph
         // separator. Exclude only that marker, preserving real trailing lines.
@@ -112,7 +111,11 @@ internal partial class ContentEditor : Window
 
     internal void RefreshAppearance()
     {
-        Appearance.Backdrop(this);
+        // Desktop Acrylic paints outside our 17-DIP outline even with a
+        // matching HWND region. Like the preview, let the rounded surface
+        // own every pixel, including the transparent corners.
+        EditorFace.SetResourceReference(Border.BackgroundProperty,
+            Appearance.SupportsAcrylic && panel.Host.Windows.Acrylic > 0 ? "Popover" : "Base");
         Appearance.Protect(this, panel.Host.Settings.ShowDuringScreenSharing);
     }
 

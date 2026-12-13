@@ -10,6 +10,11 @@ namespace Paste;
 
 internal static class Appearance
 {
+    // Paint the selection behind the glyphs, so a solid highlight can use
+    // a contrasting text color even over a tinted card header.
+    static Appearance() =>
+        AppContext.SetSwitch("Switch.System.Windows.Controls.Text.UseAdornerForTextboxSelectionRendering", false);
+
     public static readonly Dictionary<string, string> BoardColors = new()
     {
         ["red"] = "#FF3B3B",
