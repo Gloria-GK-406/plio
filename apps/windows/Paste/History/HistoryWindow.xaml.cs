@@ -36,7 +36,7 @@ internal partial class HistoryWindow : Window
     internal string? MembershipCard => HoverBoard != null || dragging || Editing ? null : hover?.Id ?? Selection.Focus;
     internal string? ScopeBoard => searching ? filters.Board : board;
     internal string? HoverBoard { get; private set; }
-    internal bool Editing => Editor.Visibility == Visibility.Visible;
+    internal bool Editing => nameEdit != null;
     private Card[] Selected
     {
         get
@@ -167,7 +167,7 @@ internal partial class HistoryWindow : Window
         if (menu != null) menu.IsOpen = false;
         CloseBatch();
         previewWindow?.Pane?.CloseNow();
-        Editor.Visibility = Visibility.Collapsed;
+        EndNameEdit();
         deferredArrival = null;
         deferredReload = false;
         composing = false;
@@ -295,6 +295,7 @@ internal partial class HistoryWindow : Window
 
     private void DeckWheel(object sender, MouseWheelEventArgs e)
     {
+        if (nameEdit?.View != null) { e.Handled = true; return; }
         if (Scroll is not { } scroll) return;
         // Precision pads already send sub-notch deltas. Avoid smoothing them twice.
         ScrollTo((wheelTarget ?? scroll.HorizontalOffset) - e.Delta * 1.65, Math.Abs(e.Delta) < 120 ? 0 : 155);
@@ -311,9 +312,10 @@ internal partial class HistoryWindow : Window
 
     private void DeckScrolled(object sender, ScrollChangedEventArgs e)
     {
-        if (ActivePreview != null && e.OriginalSource == Scroll && Scroll is { } strip &&
-            (e.HorizontalChange != 0 || e.ViewportWidthChange != 0)) FollowPreview(strip);
-        if (e.OriginalSource is not ScrollViewer scroll || !IsVisible || !ready || loadingMore ||
+        // The active title has its own horizontal scroll for long names.
+        if (Scroll is not { } scroll || e.OriginalSource != scroll) return;
+        if (ActivePreview != null && (e.HorizontalChange != 0 || e.ViewportWidthChange != 0)) FollowPreview(scroll);
+        if (!IsVisible || !ready || loadingMore ||
             scroll.ViewportWidth < 1 || scroll.HorizontalOffset + scroll.ViewportWidth < scroll.ExtentWidth - 600) return;
         _ = MoreAsync();
     }
@@ -457,14 +459,15 @@ internal partial class HistoryWindow : Window
             if (!BatchDialog.IsMouseOver) { CloseBatch(); e.Handled = true; }
             return;
         }
-        if (Editing && !Editor.IsMouseOver)
+        var source = Ancestor<Visual>(e.OriginalSource);
+        bool Within(Visual container) => source == container || source != null && container.IsAncestorOf(source);
+        if (nameEdit is { } edit)
         {
+            if (Within(edit.View == null ? Editor : edit.Field)) return;
             FinishEdit(true);
             e.Handled = true;
             return;
         }
-        var source = Ancestor<Visual>(e.OriginalSource);
-        bool Within(Visual container) => source == container || source != null && container.IsAncestorOf(source);
         if (ActivePreview != null)
         {
             var outside = !Within(SearchBorder);

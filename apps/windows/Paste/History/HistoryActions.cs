@@ -6,7 +6,8 @@ namespace Paste;
 internal partial class HistoryWindow
 {
     private bool modal;
-    private Func<string, Task>? commitEdit;
+    private sealed record NameEdit(TextBox Field, Func<string, Task> Save, CardView? View);
+    private NameEdit? nameEdit;
 
     private void OpenMenu(FrameworkElement anchor, ContextMenu popup, PlacementMode placement = PlacementMode.MousePoint)
     {
@@ -19,7 +20,7 @@ internal partial class HistoryWindow
         {
             if (popup != menu) return;
             menu = null;
-            if (Editing) EditBox.Focus();
+            if (nameEdit != null) nameEdit.Field.Focus();
             else RestorePanelFocus();
         };
         Menus.Open(popup, Host.Settings.ShowDuringScreenSharing);
@@ -115,10 +116,10 @@ internal partial class HistoryWindow
             create.Icon = Appearance.Glyph("plus", 14, null);
             pins.Items.Add(create);
             popup.Items.Add(pins);
-            Add("重命名…", () => RenameCard(card));
+            Add("重命名…", () => RenameCard(card), "F2");
         }
         if (!searching || ScopeBoard != null)
-            Add(ScopeBoard == null ? "从历史移除" : "从分组移出", () => RemoveSelected(false), destructive: batch);
+            Add(ScopeBoard == null ? "删除" : "从分组移出", () => RemoveSelected(false), destructive: batch);
         if (searching || ScopeBoard != null)
             Add("彻底删除…", () => RemoveSelected(true), destructive: batch);
         if (batch)
@@ -197,7 +198,12 @@ internal partial class HistoryWindow
             }));
             OpenMenu(pick, popup, PlacementMode.Top);
         };
-        StartEdit(group?.Name ?? "未命名", pick, 24, async value =>
+        TabScroll.Visibility = Visibility.Hidden;
+        Motion.To(SearchRow, OpacityProperty, 0, 0);
+        EditIcon.Content = pick;
+        Editor.Visibility = Visibility.Visible;
+        EnterControl(Editor, .9, 180);
+        StartNameEdit(EditBox, group?.Name ?? "未命名", async value =>
         {
             var name = string.IsNullOrWhiteSpace(value) ? "未命名" : value.Trim();
             if (group != null) await Task.Run(() => Host.Engine.UpdateBoard(group.Id, name, color));
@@ -209,45 +215,103 @@ internal partial class HistoryWindow
         });
     }
 
-    private void RenameCard(Card card) => StartEdit(card.CustomTitle ?? "", null, 120, async name =>
-        await Task.Run(() => Host.Engine.Rename(card.Id, name)));
+    private void RenameCard(Card selected)
+    {
+        var opened = session;
+        bool Current() => session == opened && IsPresented && ready && !Editing && !modal && !dragging &&
+            resize == null && Draft == null && ActivePreview == null && !Host.Clearing && !Host.Delivery.Busy &&
+            !Selection.Multiple && FocusedCard?.Id == selected.Id;
+        if (!Current()) return;
 
-    private void StartEdit(string value, object? icon, int max, Func<string, Task> save)
+        CardView? FindView() => VisibleCards.FirstOrDefault(v => v.DataContext is Card item && item.Id == selected.Id);
+        scrollMotion.Stop();
+        wheelTarget = null;
+        Deck.ScrollIntoView(FocusedCard);
+        if (FindView() is { } visible) BeginRename(visible);
+        else
+        {
+            // F2 also works after scrolling the selection out of the virtualized strip.
+            Deck.UpdateLayout();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                if (Current() && FindView() is { } view) BeginRename(view);
+            });
+        }
+    }
+
+    private void BeginRename(CardView view)
+    {
+        var card = view.Card;
+        var field = view.BeginRename();
+        if (searching) SetBrowsingResults(true);
+        StartNameEdit(field, card.Title, async value =>
+        {
+            var renamed = await Task.Run(() => Host.Engine.Rename(card.Id, value.Trim()));
+            if (nameEdit?.Field == field && view.DataContext is Card current && current.Id == card.Id)
+                view.CardTitle.Text = renamed.Title;
+        }, view);
+
+        // WPF updates the logical tree while recycling a card. Remove the field
+        // after that traversal, before the next input can reach a different card.
+        field.DataContextChanged += (_, e) =>
+        {
+            if (nameEdit?.Field != field || e.NewValue is Card next && next.Id == card.Id) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.DataBind, () =>
+            {
+                if (nameEdit?.Field != field || view.DataContext is Card current && current.Id == card.Id) return;
+                EndNameEdit();
+                RestorePanelFocus();
+                ResumeRefresh();
+            });
+        };
+    }
+
+    private void StartNameEdit(TextBox field, string value, Func<string, Task> save, CardView? view = null)
     {
         HideSearchOverlays();
-        commitEdit = save;
-        TabScroll.Visibility = Visibility.Hidden;
-        Motion.To(SearchRow, OpacityProperty, 0, 0);
-        EditIcon.Content = icon;
-        EditBox.MaxLength = max;
-        EditBox.Text = value;
-        Editor.Visibility = Visibility.Visible;
-        EnterControl(Editor, .9, 180);
+        var edit = nameEdit = new(field, save, view);
+        field.Text = value;
+        if (view != null && Keyboard.Focus(field) == field)
+        {
+            field.SelectAll();
+            return;
+        }
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
-            if (!Editing || !IsPresented) return;
-            EditBox.Focus();
-            Keyboard.Focus(EditBox);
-            EditBox.SelectAll();
+            if (nameEdit != edit || !IsPresented) return;
+            Keyboard.Focus(field);
+            field.SelectAll();
         });
+    }
+
+    private void EndNameEdit()
+    {
+        if (nameEdit is not { } edit) return;
+        nameEdit = null;
+        if (edit.View is { } view) view.EndRename(edit.Field);
+        else
+        {
+            Editor.Visibility = Visibility.Collapsed;
+            if (!IsPresented) return;
+            SetSearch(searching);
+            BuildTabs();
+        }
     }
 
     private async void FinishEdit(bool commit)
     {
-        if (composing || !Editing || modal) return;
-        var text = EditBox.Text;
-        var save = commitEdit;
-        if (commit && save != null)
+        if (composing || modal || nameEdit is not { } edit) return;
+        if (edit.View?.DataContext is Card card && edit.Field.Text.Trim() == card.Title) commit = false;
+        if (commit)
         {
             modal = true;
-            try { await save(text); }
+            edit.Field.IsReadOnly = true;
+            try { await edit.Save(edit.Field.Text); }
             catch (Exception error) { Host.Notice(DesktopHost.Describe(error)); return; }
-            finally { modal = false; }
+            finally { modal = false; edit.Field.IsReadOnly = false; }
+            if (nameEdit != edit) { Host.HistoryEdited(); return; }
         }
-        commitEdit = null;
-        Editor.Visibility = Visibility.Collapsed;
-        SetSearch(searching);
-        BuildTabs();
+        EndNameEdit();
         RestorePanelFocus();
         if (commit) Host.HistoryEdited();
         ResumeRefresh();

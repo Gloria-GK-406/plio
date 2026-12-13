@@ -81,6 +81,35 @@ internal partial class CardView : UserControl
         MouseLeave += (_, _) => window?.Hover(null);
     }
 
+    // Create one field for the active rename instead of a TextBox for every card.
+    internal TextBox BeginRename()
+    {
+        var field = new TextBox
+        {
+            Template = (ControlTemplate)FindResource("InlineField"),
+            Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0),
+            FontFamily = CardTitle.FontFamily, FontWeight = CardTitle.FontWeight, FontSize = CardTitle.FontSize,
+            Foreground = CardTitle.Foreground, CaretBrush = CardTitle.Foreground, FocusVisualStyle = null,
+            SelectionBrush = SystemParameters.HighContrast ? SystemColors.HighlightBrush : Appearance.Brush("#3B6194"),
+            SelectionTextBrush = SystemParameters.HighContrast ? SystemColors.HighlightTextBrush : Brushes.White,
+            SelectionOpacity = 1,
+            // The text presenter reserves two DIPs on each side for the caret.
+            Margin = new(-2, 0, -2, 0), Width = CardTitle.ActualWidth + 4, Height = CardTitle.ActualHeight,
+            MinWidth = 0, MinHeight = 0, MaxLength = 120, AllowDrop = false
+        };
+        AutomationProperties.SetName(field, "卡片标题");
+        DataObject.AddCopyingHandler(field, ClipboardFormats.MarkOrigin);
+        CardTitle.Visibility = Visibility.Collapsed;
+        Labels.Children.Insert(0, field);
+        return field;
+    }
+
+    internal void EndRename(TextBox field)
+    {
+        Labels.Children.Remove(field);
+        CardTitle.Visibility = Visibility.Visible;
+    }
+
     internal void ClearContent()
     {
         if (styled) { BodyText.Inlines.Clear(); styled = false; }

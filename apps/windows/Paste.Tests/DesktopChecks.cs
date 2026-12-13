@@ -71,7 +71,7 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         Appearance.Apply();
         Console.WriteLine($"UI    motion={Appearance.Motion}, contrast={SystemParameters.HighContrast}, dark={Appearance.Dark}");
-        if (args.Contains("--editor-ui")) { ContentEditorChecks(); SearchFocusChecks(); return; }
+        if (args.Contains("--editor-ui")) { CardRenameChecks(); ContentEditorChecks(); SearchFocusChecks(); return; }
         if (args.Contains("--resize-ui")) { ResizeChecks(); return; }
         using var folder = new Scratch();
         var engine = new Engine(folder.Path);
@@ -95,6 +95,7 @@ internal static partial class Program
         }
         if (!args.Contains("--motion-frames") && !args.Contains("--stack-ui"))
         {
+            CardRenameChecks();
             ContentEditorChecks();
             SearchFocusChecks();
             ResizeChecks();

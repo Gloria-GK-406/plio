@@ -71,6 +71,7 @@ internal static partial class Program
                 Until(() => panel.Draft is { } d && (d.LinkField.IsVisible ? !d.LinkField.IsReadOnly :
                     ((Button)d.Tools.Children[0]).IsEnabled), "Ctrl+E activates draft from preview");
                 var editor = panel.Draft!;
+                EditorCorners(editor);
                 var dpi = VisualTreeHelper.GetDpi(editor).DpiScaleX;
                 Check(!popup.IsVisible && (frame.TopLeft - editor.PointToScreen(new())).Length < 2 &&
                     Math.Abs(frame.Width - editor.ActualWidth * dpi) < 1.1 && Math.Abs(frame.Height - editor.ActualHeight * dpi) < 1.1,
@@ -106,6 +107,7 @@ internal static partial class Program
             var appearance = host.SaveWindowsAsync(host.Windows with { Theme = "light" });
             Until(() => appearance.IsCompletedSuccessfully && !Appearance.Dark, "light theme with draft open");
             Pump();
+            EditorCorners(draft);
             Check(StyledText.Read(field.Document).Matches(snapshot) && field.Foreground == Appearance.Resource("Ink"),
                 "adaptive editor ink is independent of stored formatting");
             Picture(draft, "edit-long-light");
