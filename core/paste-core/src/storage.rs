@@ -368,20 +368,39 @@ impl Prepared<'_> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LinkUpdate {
+    pub title: Option<String>,
+    pub favicon: Option<String>,
+    pub thumbnail: Option<String>,
+    pub no_cover_declared: bool,
+}
+
 pub(crate) fn update_link(
     tx: &Transaction<'_>,
     blobs: &Blobs,
     id: &str,
     body: String,
-    title: Option<String>,
-    favicon: Option<String>,
+    update: LinkUpdate,
 ) -> Result<CardSummary> {
-    let title = title.as_deref().map(capture::preview);
+    let title = update.title.as_deref().map(capture::preview);
     let search = searchable(body, title.as_deref());
     let sql =
-        "UPDATE items SET meta_json = json_set(meta_json, '$.title', ?, '$.favicon_blob_hash', ?),
+        "UPDATE items SET meta_json = json_set(meta_json, '$.title', ?, '$.favicon_blob_hash', ?, '$.no_cover_declared', ?),
+               thumb_blob_hash = coalesce(thumb_blob_hash, ?),
                search_text = ? WHERE id = ? AND kind='link' AND deleted_at IS NULL";
-    if tx.execute(sql, params![title, favicon, search, id])? == 0 {
+    if tx.execute(
+        sql,
+        params![
+            title,
+            update.favicon,
+            update.no_cover_declared,
+            update.thumbnail,
+            search,
+            id
+        ],
+    )? == 0
+    {
         return Err(PasteError::NotFound);
     }
     query::by_id(tx, blobs, id)

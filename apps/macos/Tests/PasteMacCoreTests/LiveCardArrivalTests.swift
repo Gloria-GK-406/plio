@@ -68,6 +68,24 @@ struct LiveCardArrivalTests {
         #expect(vm.arrivals.active.count == 1)
     }
 
+    @Test func linkCoverAppearsInPlaceWithoutChangingSelectionOrPastedURL() async {
+        let link = makeCard(id: "link", kind: .link, preview: "https://wallhaven.cc/", updatedAt: 9)
+        let vm = await open([head, link])
+        let selected = vm.focusState.selectedCardID
+        var updated = link
+        updated.metadata = .link(domain: "wallhaven.cc", path: "/", title: "Awesome Wallpapers - wallhaven.cc",
+                                 faviconBlobHash: "icon")
+        updated.thumbnailPath = "/tmp/cover"
+        vm.engineDidUpdateItem(updated, cause: .linkMetadata)
+        #expect(vm.cards == [head, updated])
+        #expect(vm.focusState.selectedCardID == selected)
+        #expect(vm.arrivals.active.isEmpty)
+        #expect(LinkLabel.headline("Awesome Wallpapers - wallhaven.cc", domain: "wallhaven.cc", fallback: link.previewText)
+                == "Awesome Wallpapers")
+        #expect(LinkLabel.headline(nil, domain: "wallhaven.cc", fallback: link.previewText) == link.previewText)
+        #expect(LinkLabel.domain("www.bilibili.com") == "bilibili.com")
+    }
+
     @Test func reloadCannotRollBackNewerLinkMetadata() async throws {
         let link = makeCard(id: "link", kind: .link, updatedAt: 9)
         var updated = link

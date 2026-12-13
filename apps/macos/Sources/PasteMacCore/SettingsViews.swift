@@ -576,7 +576,7 @@ struct SettingsView: View {
 
                 SettingsRow(
                     title: "生成链接预览",
-                    subtitle: "联网获取复制链接的网页标题与网站图标"
+                    subtitle: "联网获取复制链接的网页标题、站点图标和预览图"
                 ) {
                     Toggle("", isOn: binding(\.linkPreviews) { try model.save(.init(linkPreviews: $0)) })
                         .labelsHidden()

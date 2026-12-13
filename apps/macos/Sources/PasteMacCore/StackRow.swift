@@ -21,7 +21,7 @@ final class StackRow: NSView {
     init(_ entry: PasteStackSession.Entry, controller: PasteStackController, images: ImageMemoryCache) {
         id = entry.id
         self.controller = controller
-        host = NSHostingView(rootView: StackRowBody(entry: entry, images: images))
+        host = NSHostingView(rootView: StackRowBody(entry: entry, images: images, blobURL: controller.blobURL))
         super.init(frame: .zero)
         wantsLayer = true
         host.sizingOptions = [.intrinsicContentSize]
@@ -101,6 +101,7 @@ final class StackRow: NSView {
 private struct StackRowBody: View {
     var entry: PasteStackSession.Entry
     let images: ImageMemoryCache
+    let blobURL: (String) -> URL?
     var fullText: String?
     var leading = false
     var paused = false
@@ -133,12 +134,16 @@ private struct StackRowBody: View {
                         .frame(width: 24, height: 24)
                     Text(verbatim: card.previewText).monospaced()
                 }
-            case let .link(domain, _, title, _):
-                attachment("safari.fill", color: .blue, title: title ?? card.previewText,
-                           subtitle: domain)
+            case let .link(domain, _, title, hash):
+                attachment(title: LinkLabel.headline(title, domain: domain, fallback: card.previewText),
+                           subtitle: LinkLabel.domain(domain)) {
+                    LinkFavicon(url: hash.flatMap(blobURL), images: images, side: 26)
+                }
             case let .files(count, name):
                 let format = (name as NSString).pathExtension.uppercased()
-                attachment("doc.fill", color: .red, title: name, subtitle: count > 1 ? "\(count) 个文件" : (format.isEmpty ? "文件" : format))
+                attachment(title: name, subtitle: count > 1 ? "\(count) 个文件" : (format.isEmpty ? "文件" : format)) {
+                    Image(systemName: "doc.fill").font(.system(size: 23)).foregroundStyle(.red).frame(width: 26)
+                }
             case let .image(width, height, _):
                 ZStack {
                     if let thumbnail { Image(nsImage: thumbnail).resizable().scaledToFill() }
@@ -157,9 +162,9 @@ private struct StackRowBody: View {
         }
     }
 
-    private func attachment(_ symbol: String, color: Color, title: String, subtitle: String) -> some View {
+    private func attachment(title: String, subtitle: String, @ViewBuilder icon: () -> some View) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol).font(.system(size: 23)).foregroundStyle(color).frame(width: 26)
+            icon()
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: title).fontWeight(.medium)
                 Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary)

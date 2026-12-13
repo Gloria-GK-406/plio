@@ -365,7 +365,12 @@ impl PasteEngine {
             }
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let card = storage::update_link(&tx, &self.blobs, id, body, title, favicon_blob_hash)?;
+            let update = storage::LinkUpdate {
+                title,
+                favicon: favicon_blob_hash,
+                ..Default::default()
+            };
+            let card = storage::update_link(&tx, &self.blobs, id, body, update)?;
             tx.commit()?;
             card
         };

@@ -127,8 +127,8 @@ public final class AppCoordinator: EngineEventReceiver {
         monitor = ClipboardMonitor(board: board, engine: engine, icons: icons,
                                    settings: initial.settings, paused: initial.paused, clearGeneration: initial.clearGeneration)
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
-        stack = PasteStackController(engine: engine, monitor: monitor, executor: executor)
         let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
+        stack = PasteStackController(engine: engine, monitor: monitor, executor: executor, blobURL: backend.blobURL)
         let pasteExecutor = executor
         panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) {
             ids, plainText, copyOnly, target, isCurrent, dismiss in
@@ -204,6 +204,7 @@ public final class AppCoordinator: EngineEventReceiver {
 
     public func engineDidUpdateItem(_ card: CardSummary, cause: ItemUpdateCause) {
         panelViewModel.engineDidUpdateItem(card, cause: cause)
+        if cause == .linkMetadata { stack.session.updateLink(card) }
     }
 
     public func engineDidChangeHistory() {

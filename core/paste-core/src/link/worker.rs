@@ -121,7 +121,7 @@ impl LinkMetadataWorker {
             favicon_blob_hash,
             ..
         } = &card.metadata
-            && (title.is_none() || favicon_blob_hash.is_none())
+            && (title.is_none() || favicon_blob_hash.is_none() || card.thumbnail_path.is_none())
         {
             let _ = self.jobs.try_send(Job {
                 id: card.id.clone(),
@@ -202,8 +202,16 @@ impl WorkerState {
         else {
             return None;
         };
+        // Older cards may have both fields but predate cover discovery.
         if title.is_some() && favicon_blob_hash.is_some() {
-            return None;
+            let checked: bool = self.db.lock().ok()?.query_row(
+                "SELECT thumb_blob_hash IS NOT NULL OR json_extract(meta_json, '$.no_cover_declared') IS 1
+                 FROM items WHERE id=? AND deleted_at IS NULL",
+                [id], |row| row.get(0),
+            ).ok()?;
+            if checked {
+                return None;
+            }
         }
         Some((Url::parse(url.trim()).ok()?, capture::indexed_body(&url)))
     }
@@ -223,6 +231,10 @@ impl WorkerState {
         metadata: Metadata,
         changes: &watch::Receiver<u64>,
     ) -> Result<Option<CardSummary>> {
+        let thumbnail = metadata.cover.as_deref().and_then(super::cover_thumbnail);
+        if thumbnail.is_none() && metadata.title.is_none() && metadata.icon.is_none() {
+            return Ok(None);
+        }
         let access = self.blobs.access()?;
         let database = || {
             self.db
@@ -233,6 +245,7 @@ impl WorkerState {
             return Ok(None);
         }
         let icon = access.put_optional(metadata.icon.as_deref())?;
+        let thumbnail = access.put_optional(thumbnail.as_deref())?;
         let mut db = database()?;
         let tx = db.transaction()?;
         if !self.accepts(job, changes) || !job.epoch.permits_write(&tx)? {
@@ -252,8 +265,12 @@ impl WorkerState {
             &self.blobs,
             &job.id,
             body,
-            title.or(metadata.title),
-            favicon_blob_hash.or(icon),
+            storage::LinkUpdate {
+                title: title.or(metadata.title),
+                favicon: favicon_blob_hash.or(icon),
+                thumbnail,
+                no_cover_declared: metadata.no_cover_declared,
+            },
         )?;
         if !self.accepts(job, changes) {
             return Ok(None);

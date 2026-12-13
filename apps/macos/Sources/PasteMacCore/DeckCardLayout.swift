@@ -40,12 +40,15 @@ struct DeckCardLayout {
     var fileNameSize: CGFloat { bodySize - 0.5 }
     var colorValueSize: CGFloat { bodySize + 3 }
     var detailSize: CGFloat { bodySize - 2.5 }
-    var linkLines: Int { compact ? 2 : 3 }
+    var linkIconSide: CGFloat { round(side * 0.18) }
     var imageMode: ContentMode { compact ? .fill : .fit }
     var colorAlignment: Alignment { compact ? .center : .topLeading }
 
     // Keep the bottom row clear for board membership and keyboard hints.
     func bodyInsets(for kind: ItemKind) -> EdgeInsets {
+        if kind == .link {
+            return EdgeInsets(top: 0, leading: 0, bottom: compact ? 23 : 0, trailing: 0)
+        }
         if compact {
             switch kind {
             case .image: return EdgeInsets()

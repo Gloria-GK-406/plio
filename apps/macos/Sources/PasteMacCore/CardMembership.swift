@@ -19,6 +19,7 @@ struct CardMembershipFooter: View {
     let summary: String
     let badgeWidth: CGFloat
     let surface: Color
+    var leadingSummary = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var showsNames: Bool { expanded && !boards.isEmpty }
@@ -47,10 +48,11 @@ struct CardMembershipFooter: View {
             } else {
                 ZStack(alignment: .leading) {
                     ViewThatFits(in: .horizontal) {
-                        Text(summary).fixedSize().padding(.horizontal, inset)
+                        if !leadingSummary { Text(summary).fixedSize().padding(.horizontal, inset) }
                         HStack(spacing: 0) {
                             if !boards.isEmpty { dots.hidden() }
-                            Text(summary).lineLimit(1).frame(maxWidth: .infinity)
+                            Text(verbatim: summary).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: leadingSummary ? .leading : .center)
                                 .padding(.trailing, badgeWidth)
                         }
                     }
