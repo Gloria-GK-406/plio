@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 import WebKit
 
 enum PreviewPopoverGeometry {
+    private static let horizontalMargin: CGFloat = 16
     static let cornerRadius: CGFloat = 16
     static let arrowWidth: CGFloat = 28
     static let arrowHeight: CGFloat = 13
@@ -33,7 +34,6 @@ enum PreviewPopoverGeometry {
         backingScale: CGFloat = 2,
         selectedCardLift: CGFloat = 0
     ) -> Placement {
-        let horizontalMargin: CGFloat = 16
         let topMargin: CGFloat = 16
         let maxBubbleWidth = max(320, visibleFrame.width - horizontalMargin * 2)
 
@@ -53,20 +53,15 @@ enum PreviewPopoverGeometry {
             backingScale: max(1, backingScale)
         )
 
-        let minBubbleX = visibleFrame.minX + horizontalMargin
-        let maxBubbleX = max(minBubbleX, visibleFrame.maxX - bubbleWidth - horizontalMargin)
-        let bubbleMinX = min(max(anchorMidX - bubbleWidth / 2, minBubbleX), maxBubbleX).rounded()
-
-        let minArrowX = cornerRadius + arrowWidth / 2 + 6
-        let maxArrowX = max(minArrowX, bubbleWidth - cornerRadius - arrowWidth / 2 - 6)
-        let arrowX = min(max(anchorMidX - bubbleMinX, minArrowX), maxArrowX).rounded()
-
+        let (windowX, arrowX) = horizontalPosition(
+            anchorMidX: anchorMidX, bubbleWidth: bubbleWidth, visibleFrame: visibleFrame
+        )
         let minTipY = visibleFrame.minY + 12
         let maxTipY = max(minTipY, visibleFrame.maxY - bubbleHeight - arrowHeight - topMargin)
         let tipY = min(max(anchorTopY, minTipY), maxTipY).rounded()
 
         let windowFrame = CGRect(
-            x: bubbleMinX - shadowInsetHorizontal,
+            x: windowX,
             y: tipY - shadowInsetBottom,
             width: bubbleWidth + shadowInsetHorizontal * 2,
             height: bubbleHeight + arrowHeight + shadowInsetTop + shadowInsetBottom
@@ -77,6 +72,19 @@ enum PreviewPopoverGeometry {
             arrowX: arrowX,
             imageDisplaySize: imageDisplaySize
         )
+    }
+
+    static func horizontalPosition(
+        anchorMidX: CGFloat, bubbleWidth: CGFloat, visibleFrame: CGRect
+    ) -> (windowX: CGFloat, arrowX: CGFloat) {
+        let minBubbleX = visibleFrame.minX + horizontalMargin
+        let maxBubbleX = max(minBubbleX, visibleFrame.maxX - bubbleWidth - horizontalMargin)
+        let bubbleMinX = min(max(anchorMidX - bubbleWidth / 2, minBubbleX), maxBubbleX).rounded()
+
+        let minArrowX = cornerRadius + arrowWidth / 2 + 6
+        let maxArrowX = max(minArrowX, bubbleWidth - cornerRadius - arrowWidth / 2 - 6)
+        let arrowX = min(max(anchorMidX - bubbleMinX, minArrowX), maxArrowX).rounded()
+        return (bubbleMinX - shadowInsetHorizontal, arrowX)
     }
 
     private static func preferredBubbleSize(
@@ -137,12 +145,15 @@ final class PreviewPanelController {
     private var loadTask: Task<Void, Never>?
     private var presentTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored private var scrollObserver: NSObjectProtocol?
     private var showGeneration: UInt64 = 0
     private var mouseDownLocation: NSPoint?
     private var handledExplicitAction = false
     private var isDismissing = false
     private(set) var detail: ItemDetail?
     private(set) var bubbleScale: CGFloat = 1
+    private(set) var arrowX: CGFloat = 0
+    private(set) var linkActionTitle = PreviewPanelController.openTitle(for: nil)
 
     var isVisible: Bool { window.isVisible && !isDismissing }
     var windowFrame: CGRect { window.frame }
@@ -215,6 +226,12 @@ final class PreviewPanelController {
                         value = try await model.dataSource.loadItemDetail(id: card.id)
                     }
                     try Task.checkCancellation()
+                    if case let .link(raw, _, _, _, _) = value {
+                        let app = LinkWebPreviewView.previewableURL(from: raw).flatMap {
+                            NSWorkspace.shared.urlForApplication(toOpen: $0)
+                        }
+                        self?.linkActionTitle = Self.openTitle(for: app)
+                    }
                     self?.detail = value
                     guard card.kind == .files else { return }
                     try await Task.sleep(for: FileAvailability.freshness)
@@ -257,7 +274,8 @@ final class PreviewPanelController {
         let scale = parent.backingScaleFactor > 0
             ? parent.backingScaleFactor
             : (parent.screen?.backingScaleFactor ?? 2)
-        let anchorRect = Self.cardScreenFrame(for: card.id, in: parent)
+        let source = parent.contentView.flatMap { Self.findCardSourceView(in: $0, cardID: card.id) }
+        let anchorRect = source.map { parent.convertToScreen($0.convert($0.bounds, to: nil)) }
         let placement = PreviewPopoverGeometry.placement(
             visibleFrame: screen,
             anchorRect: anchorRect,
@@ -268,6 +286,7 @@ final class PreviewPanelController {
         )
 
         isDismissing = false
+        arrowX = placement.arrowX
         bubbleScale = reduceMotion ? 1.0 : 0.18
         applySharingType(parent.sharingType)
         window.ignoresMouseEvents = false
@@ -292,12 +311,19 @@ final class PreviewPanelController {
         // Keep the bottom deck as key window so its Liquid Glass tint never dims when preview opens.
         window.orderFront(nil)
 
+        if let source, let clip = source.enclosingScrollView?.contentView {
+            trackCard(source, in: clip, model: model, bubbleWidth: placement.bubbleSize.width)
+        }
         if !reduceMotion { animatePresentation() }
 
         loadDetail(for: card, model: model)
     }
 
     func hide(animated: Bool = false) {
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
         showGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
@@ -346,20 +372,47 @@ final class PreviewPanelController {
         window.alphaValue = 1
         window.contentView = nil
         detail = nil
+        linkActionTitle = Self.openTitle(for: nil)
         bubbleScale = 1.0
     }
 
     isolated deinit {
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
         loadTask?.cancel()
         presentTask?.cancel()
         dismissTask?.cancel()
     }
 
-    private static func cardScreenFrame(for cardID: String, in parent: NSWindow) -> CGRect? {
-        guard let root = parent.contentView,
-              let sourceView = findCardSourceView(in: root, cardID: cardID) else { return nil }
-        let rectInWindow = sourceView.convert(sourceView.bounds, to: nil)
-        return parent.convertToScreen(rectInWindow)
+    static func openTitle(for application: URL?) -> String {
+        guard let application else { return "在浏览器打开" }
+        let name = FileManager.default.displayName(atPath: application.path)
+        let displayName = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+        return "在 \(displayName == "Google Chrome" ? "Chrome" : displayName) 中打开"
+    }
+
+    private func trackCard(_ source: NSView, in clip: NSClipView, model: PanelViewModel, bubbleWidth: CGFloat) {
+        // The preview freezes the strip. Keep the anchor in scroll coordinates so
+        // a fast scroll can still dismiss it after the lazy stack recycles the view.
+        let anchor = source.convert(source.bounds, to: clip)
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+        ) { [weak self, weak clip, weak model] _ in
+            MainActor.assumeIsolated {
+                guard let self, let clip, let parent = clip.window, self.isVisible else { return }
+                guard !anchor.intersection(clip.bounds).isEmpty else {
+                    model?.dispatch(.closePreview)
+                    return
+                }
+                let rect = parent.convertToScreen(clip.convert(anchor, to: nil))
+                let position = PreviewPopoverGeometry.horizontalPosition(
+                    anchorMidX: rect.midX, bubbleWidth: bubbleWidth, visibleFrame: parent.screen?.visibleFrame ?? parent.frame
+                )
+                if self.arrowX != position.arrowX { self.arrowX = position.arrowX }
+                if self.window.frame.minX != position.windowX {
+                    self.window.setFrameOrigin(CGPoint(x: position.windowX, y: self.window.frame.minY))
+                }
+            }
+        }
     }
 
     private static func findCardSourceView(in view: NSView, cardID: String) -> CardDragSource.SourceView? {
@@ -455,7 +508,7 @@ private struct PreviewModalView: View {
     }
 
     private var arrowAnchor: UnitPoint {
-        UnitPoint(x: placement.arrowX / placement.bubbleSize.width, y: 1)
+        UnitPoint(x: controller.arrowX / placement.bubbleSize.width, y: 1)
     }
 
     private var totalBubbleSize: CGSize {
@@ -468,7 +521,7 @@ private struct PreviewModalView: View {
     private var bubbleShape: PreviewBubbleShape {
         PreviewBubbleShape(
             cornerRadius: PreviewPopoverGeometry.cornerRadius,
-            arrowX: placement.arrowX,
+            arrowX: controller.arrowX,
             arrowWidth: PreviewPopoverGeometry.arrowWidth,
             arrowHeight: PreviewPopoverGeometry.arrowHeight
         )
@@ -548,7 +601,7 @@ private struct PreviewModalView: View {
     private var headerActions: some View {
         switch card.kind {
         case .link:
-            actionPill("在浏览器打开") {
+            actionPill(controller.linkActionTitle) {
                 controller.performInteractiveAction {
                     model.openLink(cardID: card.id)
                 }
@@ -828,6 +881,21 @@ final class PreviewClickWebView: WKWebView {
     var onClickDismiss: (() -> Void)?
     private var mouseDownPoint: NSPoint?
 
+    convenience init(previewFrame: CGRect) {
+        let config = WKWebViewConfiguration()
+        // Keep WebKit's native platform/engine tokens and include the Safari
+        // version expected by sites that reject an unversioned web view.
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        config.applicationNameForUserAgent = "Version/\(major).0 Safari/605.1.15"
+        config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.suppressesIncrementalRendering = false
+
+        self.init(frame: previewFrame, configuration: config)
+        allowsBackForwardNavigationGestures = false
+        allowsMagnification = false
+    }
+
     override func mouseDown(with event: NSEvent) {
         mouseDownPoint = event.locationInWindow
     }
@@ -851,15 +919,8 @@ private struct PreviewWebView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> PreviewClickWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.mediaTypesRequiringUserActionForPlayback = .all
-        config.suppressesIncrementalRendering = false
-
-        let webView = PreviewClickWebView(frame: .zero, configuration: config)
+        let webView = PreviewClickWebView(previewFrame: .zero)
         webView.navigationDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = false
-        webView.allowsMagnification = false
         webView.onClickDismiss = onClickDismiss
         context.coordinator.loadedURL = url
         webView.load(URLRequest(url: url))
