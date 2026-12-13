@@ -1312,6 +1312,85 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
     #expect(vm.cards.count == 90)
 }
 
+@MainActor
+private func findCardSource(_ id: String, in view: NSView) -> CardDragSource.SourceView? {
+    if let source = view as? CardDragSource.SourceView, source.card?.card.id == id { return source }
+    return view.subviews.lazy.compactMap { findCardSource(id, in: $0) }.first
+}
+
+@MainActor @Test func previewWebViewIncludesSafariVersionInUserAgent() async throws {
+    let web = PreviewClickWebView(previewFrame: .zero)
+    let userAgent: String? = await withCheckedContinuation { continuation in
+        web.evaluateJavaScript("navigator.userAgent") { value, _ in
+            continuation.resume(returning: value as? String)
+        }
+    }
+    let agent = try #require(userAgent)
+    #expect(agent.contains("AppleWebKit/") && agent.contains("Version/") && agent.contains(" Safari/"))
+}
+
+@MainActor @Test func previewLinkActionUsesTheOpeningApplicationName() {
+    #expect(PreviewPanelController.openTitle(for: URL(fileURLWithPath: "/Applications/Google Chrome.app")) == "在 Chrome 中打开")
+    #expect(PreviewPanelController.openTitle(for: URL(fileURLWithPath: "/Applications/Safari.app")) == "在 Safari 中打开")
+    #expect(PreviewPanelController.openTitle(for: nil) == "在浏览器打开")
+}
+
+@MainActor @Test func previewFollowsScrolledCardWithoutRecreatingContent() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    for index in 1...24 {
+        _ = try store.engine.ingest(snapshot: .init(sourceAppId: "test", sourceAppName: "Test", text: "Scroll \(index)"))
+    }
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                            appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: { 1 }, reduceMotion: { false })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    let panel = try #require(deck.searchField.window)
+    let content = try #require(panel.contentView)
+    try await waitUntil {
+        content.layoutSubtreeIfNeeded()
+        return vm.cards.count >= 3 && findCardSource(vm.cards[2].id, in: content) != nil
+    }
+    let id = vm.cards[2].id
+    let source = try #require(findCardSource(id, in: content))
+    let scroll = try #require(source.enclosingScrollView)
+    let clip = scroll.contentView
+    let previousFocus = vm.focusState
+    vm.dispatch(.requestPreview(cardID: id))
+    try await waitUntil { deck.preview.detail != nil && deck.preview.bubbleScale == 1 }
+    let host = try #require(deck.preview.panelForTesting.contentView)
+    let original = deck.preview.windowFrame
+    let start = clip.bounds.origin
+    func scrollBy(_ distance: CGFloat) {
+        clip.scroll(to: CGPoint(x: start.x + distance, y: start.y))
+        scroll.reflectScrolledClipView(clip)
+    }
+    scrollBy(64)
+    #expect(clip.bounds.minX == start.x + 64)
+    #expect(abs(deck.preview.windowFrame.minX - (original.minX - 64)) <= 1)
+    scrollBy(0)
+    #expect(deck.preview.windowFrame == original)
+    #expect(deck.preview.panelForTesting.contentView === host)
+    let rightEdge = source.convert(source.bounds, to: clip).maxX - start.x
+    scrollBy(rightEdge - source.bounds.width)
+    let pinned = deck.preview.windowFrame
+    let arrow = deck.preview.arrowX
+    scrollBy(rightEdge - 12)
+    #expect(deck.preview.windowFrame == pinned)
+    #expect(deck.preview.arrowX < arrow)
+    #expect(deck.preview.isVisible)
+    scrollBy(rightEdge)
+    try await waitUntil { !deck.preview.isVisible }
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        #expect(deck.preview.panelForTesting.isVisible && deck.preview.bubbleScale < 1)
+    }
+    try await waitUntil { !deck.preview.panelForTesting.isVisible }
+    #expect(deck.isVisible)
+    #expect(vm.focusState == previousFocus)
+}
+
 @MainActor @Test func previewWindowLoadsColdTextRestoresSearchAndClosesWithDeck() async throws {
     _ = NSApplication.shared
     let store = try TestStore()
@@ -1904,10 +1983,6 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
 
     let mainWindow = try #require(deck.searchField.window)
     let mainContent = try #require(mainWindow.contentView)
-    func findCardSource(_ id: String, in view: NSView) -> CardDragSource.SourceView? {
-        if let source = view as? CardDragSource.SourceView, source.card?.card.id == id { return source }
-        return view.subviews.lazy.compactMap { findCardSource(id, in: $0) }.first
-    }
     try await waitUntil { mainContent.layoutSubtreeIfNeeded(); return findCardSource(secondID, in: mainContent) != nil }
     let secondView = try #require(findCardSource(secondID, in: mainContent))
     let secondCenter = secondView.convert(NSPoint(x: secondView.bounds.midX, y: secondView.bounds.midY), to: nil)
