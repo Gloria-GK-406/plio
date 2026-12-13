@@ -2,6 +2,7 @@
 mod blob;
 mod capture;
 mod detail;
+mod edit;
 mod image_text;
 mod link;
 mod model;
@@ -344,6 +345,24 @@ impl PasteEngine {
         storage::paused(&*self.db()?, now()?)
     }
 
+    fn link_body(
+        &self,
+        id: &str,
+        access: &blob::BlobAccess<'_>,
+        favicon_blob_hash: Option<&str>,
+    ) -> Result<(ContentVersion, String)> {
+        let stored = detail::load(&*self.db()?, id)?;
+        let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) = stored.decode(&self.blobs)?
+        else {
+            return Err(PasteError::InvalidInput("expected a link".into()));
+        };
+        let body = capture::indexed_body(&url);
+        if let Some(hash) = favicon_blob_hash {
+            access.require_file(hash)?;
+        }
+        Ok((stored.version, body))
+    }
+
     /// Replaces fetched link metadata without changing chronological position.
     pub fn update_link_metadata(
         &self,
@@ -353,16 +372,7 @@ impl PasteEngine {
     ) -> Result<()> {
         let card = {
             let access = self.blobs.access()?;
-            let stored = detail::load(&*self.db()?, id)?;
-            let detail::Snapshot::Ready(ItemDetail::Link { url, .. }) =
-                stored.decode(&self.blobs)?
-            else {
-                return Err(PasteError::InvalidInput("expected a link".into()));
-            };
-            let body = capture::indexed_body(&url);
-            if let Some(hash) = &favicon_blob_hash {
-                access.require_file(hash)?;
-            }
+            let (version, body) = self.link_body(id, &access, favicon_blob_hash.as_deref())?;
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let update = storage::LinkUpdate {
@@ -370,7 +380,7 @@ impl PasteEngine {
                 favicon: favicon_blob_hash,
                 ..Default::default()
             };
-            let card = storage::update_link(&tx, &self.blobs, id, body, update)?;
+            let card = storage::update_link(&tx, &self.blobs, &version, body, update)?;
             tx.commit()?;
             card
         };

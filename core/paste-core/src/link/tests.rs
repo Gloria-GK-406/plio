@@ -765,3 +765,275 @@ async fn open_graph_takes_priority_and_invalid_covers_keep_the_title_and_icon() 
     assert!(cover_thumbnail(&png(1, 1)).is_none());
     assert!(cover_thumbnail(&png(4097, 80)).is_none());
 }
+
+fn cover_size(path: &std::path::Path) -> (u32, u32) {
+    let decoded = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap();
+    (decoded.width(), decoded.height())
+}
+
+#[test]
+fn edit_link_requeues_and_rejects_the_old_page_even_across_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = fixture();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.icon_gate = Some(gate.clone());
+    net.responses.lock().unwrap().extend([
+        response(br#"<title>stale</title><meta property="og:image" content="/old.png">"#.to_vec()),
+        response(png(18, 18)),
+        response(png(320, 160)),
+    ]);
+    let requests = net.requests.clone();
+    let (sender, events) = mpsc::channel();
+    let listener = Arc::new(Events(sender));
+    let a = PasteEngine::open_with_network(dir.path(), "a".into(), Some(listener.clone()), net)
+        .unwrap();
+    let fresh = fixture();
+    fresh.responses.lock().unwrap().extend([
+        response(br#"<title>fresh</title><meta property="og:image" content="/new.png">"#.to_vec()),
+        response(png(32, 32)),
+        response(png(240, 120)),
+    ]);
+    let fresh_requests = fresh.requests.clone();
+    let b = PasteEngine::open_with_network(dir.path(), "b".into(), Some(listener), fresh).unwrap();
+    a.ingest(RawClipboardSnapshot {
+        text: Some(url().to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let (card, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while requests.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let draft = b.load_editable(&card.id).unwrap();
+    b.edit_item(&draft.version, "https://site.example/edited", None)
+        .unwrap();
+    let (update, cause) = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::LinkMetadata);
+    assert!(matches!(&update.metadata, CardMetadata::Link {title: Some(t), ..} if t == "fresh"));
+    assert_eq!(fresh_requests.lock().unwrap()[0].0.path(), "/edited");
+    let thumb = update.thumbnail_path.as_ref().unwrap();
+    assert_eq!(cover_size(thumb), (240, 120));
+    gate.notify_one();
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(a.query_cards(Default::default()).unwrap().items, [update]);
+    assert_eq!(
+        a.query_cards(crate::QueryFilter {
+            query: Some("/edited".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn edit_preview_opt_out_in_another_process_prevents_icon_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = fixture();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.icon_gate = Some(gate.clone());
+    net.responses.lock().unwrap().extend([
+        response(b"<title>blocked</title>".to_vec()),
+        response(png(1, 1)),
+    ]);
+    let requests = net.requests.clone();
+    let (sender, events) = mpsc::channel();
+    let engine = PasteEngine::open_with_network(
+        dir.path(),
+        "test".into(),
+        Some(Arc::new(Events(sender))),
+        net,
+    )
+    .unwrap();
+    engine
+        .ingest(RawClipboardSnapshot {
+            text: Some(url().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (card, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while requests.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    // External settings writes cannot signal this process's in-memory cancellation channel.
+    let db = rusqlite::Connection::open(dir.path().join("paste.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE config SET settings=json_set(settings,'$.link_previews',json('false'))",
+        [],
+    )
+    .unwrap();
+    gate.notify_one();
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(
+        engine.query_cards(Default::default()).unwrap().items,
+        [card]
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn edit_link_releases_cover_icon_and_title_together_before_refetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = fixture();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.icon_gate = Some(gate.clone());
+    net.responses.lock().unwrap().extend([
+        response(
+            br#"<title>oldtitle</title><meta property="og:image" content="/old.png">"#.to_vec(),
+        ),
+        response(png(16, 16)),
+        response(png(320, 160)),
+        response(
+            br#"<title>newtitle</title><meta property="og:image" content="/new.png">"#.to_vec(),
+        ),
+        response(png(32, 32)),
+        response(png(240, 120)),
+    ]);
+    let (sender, events) = mpsc::channel();
+    let engine = PasteEngine::open_with_network(
+        dir.path(),
+        "test".into(),
+        Some(Arc::new(Events(sender))),
+        net,
+    )
+    .unwrap();
+    gate.notify_one();
+    engine
+        .ingest(RawClipboardSnapshot {
+            text: Some(url().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (initial, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (enriched, _) = events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let old = enriched.thumbnail_path.unwrap();
+    assert!(old.exists());
+    let draft = engine.load_editable(&initial.id).unwrap();
+    let saved = engine
+        .edit_item(&draft.version, "https://site.example/replaced", None)
+        .unwrap();
+    assert_eq!(saved.id, initial.id);
+    assert!(saved.thumbnail_path.is_none());
+    assert!(matches!(
+        saved.metadata,
+        CardMetadata::Link {
+            title: None,
+            favicon_blob_hash: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        engine.query_cards(Default::default()).unwrap().items,
+        std::slice::from_ref(&saved)
+    );
+    let search = |q: &str| {
+        engine
+            .query_cards(crate::QueryFilter {
+                query: Some(q.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+    };
+    assert!(search("oldtitle").is_empty());
+    assert!(search("article").is_empty());
+    assert_eq!(search("replaced"), [saved]);
+    engine.run_maintenance_gc().unwrap();
+    assert!(!old.exists());
+    gate.notify_one();
+    let (fresh, cause) = events.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(cause, ItemUpdateCause::LinkMetadata);
+    assert_eq!(fresh.id, initial.id);
+    assert_eq!(
+        cover_size(fresh.thumbnail_path.as_ref().unwrap()),
+        (240, 120)
+    );
+    assert!(
+        matches!(&fresh.metadata, CardMetadata::Link { title: Some(t), favicon_blob_hash: Some(icon), .. }
+        if t == "newtitle" && icon == &blake3::hash(&png(32, 32)).to_hex().to_string())
+    );
+    assert_eq!(search("newtitle"), [fresh]);
+}
+
+#[test]
+fn edit_clear_cancels_inflight_cover_for_a_retained_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = fixture();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    net.page_gate = Some(gate.clone());
+    net.responses.lock().unwrap().extend([
+        response(br#"<title>late</title><meta property="og:image" content="/cover.png">"#.to_vec()),
+        response(png(32, 32)),
+        response(png(320, 160)),
+    ]);
+    let requests = net.requests.clone();
+    let (sender, events) = mpsc::channel();
+    let engine = PasteEngine::open_with_network(
+        dir.path(),
+        "test".into(),
+        Some(Arc::new(Events(sender))),
+        net,
+    )
+    .unwrap();
+    let previews = |on| {
+        engine
+            .update_settings(SettingsPatch {
+                link_previews: Some(on),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    previews(false);
+    engine
+        .ingest(RawClipboardSnapshot {
+            text: Some(url().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (initial, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    let board = engine
+        .create_pinboard_with_item("保留", crate::PinboardColor::Teal, Some(&initial.id))
+        .unwrap();
+    previews(true);
+    gate.notify_one();
+    let draft = engine.load_editable(&initial.id).unwrap();
+    let mut saved = engine
+        .edit_item(&draft.version, "https://site.example/changed", None)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while requests.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(requests.lock().unwrap()[2].0.path(), "/cover.png");
+    PasteEngine::open(dir.path(), "clear", None)
+        .unwrap()
+        .clear_history()
+        .unwrap();
+    gate.notify_one();
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    saved.in_history = false;
+    assert_eq!(
+        engine
+            .query_cards(crate::QueryFilter {
+                scope: crate::QueryScope::Pinboard { id: board.id },
+                ..Default::default()
+            })
+            .unwrap()
+            .items,
+        [saved]
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+        0
+    );
+}

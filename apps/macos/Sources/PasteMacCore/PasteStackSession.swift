@@ -39,7 +39,7 @@ final class PasteStackSession {
         didSet {
             if phase != .running {
                 outstandingCaptures.removeAll()
-                earlyLinks.removeAll()
+                earlyUpdates.removeAll()
             }
         }
     }
@@ -88,27 +88,51 @@ final class PasteStackSession {
     @ObservationIgnored private var serial: UInt64 = 0
     @ObservationIgnored private var outstandingCaptures = Set<Entry.ID>()
 
-    // A fast worker can notify the main actor before ingest returns its card ID.
-    @ObservationIgnored private var earlyLinks: [String: CardMetadata] = [:]
+    // Metadata and edits can both reach the main actor before ingest returns its card ID.
+    @ObservationIgnored private var earlyUpdates: [String: CardSummary] = [:]
 
-    func updateLink(_ update: CardSummary) {
-        guard case .link = update.metadata, phase != .closed else { return }
-        if !outstandingCaptures.isEmpty { earlyLinks[update.id] = update.metadata }
-        var changed = false
-        for index in entries.indices where entries[index].card?.id == update.id {
-            guard var card = entries[index].card, card.metadata != update.metadata else { continue }
-            card.metadata = update.metadata
-            entries[index].content = .ready(card)
-            changed = true
+    private enum Change {
+        case edit, linkMetadata
+
+        func merging(_ card: CardSummary, into current: CardSummary?) -> CardSummary {
+            guard var current, current.updatedAt >= card.updatedAt else { return card }
+            if current.updatedAt > card.updatedAt { return current }
+            // A link fetch for this very edit can finish before the editor receives its receipt.
+            if case .edit = self { return card.kind == .link ? current : card }
+            current.metadata = card.metadata
+            current.thumbnailPath = card.thumbnailPath
+            return current
         }
-        if let removed = undo?.entries {
-            for (index, entry) in removed.enumerated() where entry.card?.id == update.id {
-                guard var card = entry.card else { continue }
-                card.metadata = update.metadata
-                undo?.entries[index].content = .ready(card)
+    }
+
+    func updateLink(_ card: CardSummary) {
+        guard case .link = card.metadata else { return }
+        refresh(card, for: .linkMetadata)
+    }
+
+    func applyEdit(_ card: CardSummary) {
+        refresh(card, for: .edit)
+    }
+
+    private func refresh(_ card: CardSummary, for change: Change) {
+        if !outstandingCaptures.isEmpty {
+            earlyUpdates[card.id] = change.merging(card, into: earlyUpdates[card.id])
+        }
+        let positions = Set(references.compactMap { $0.value == card.id ? $0.key : nil })
+        guard !positions.isEmpty else { return }
+        for i in entries.indices where positions.contains(entries[i].id) {
+            let merged = change.merging(card, into: entries[i].card)
+            entries[i].content = .ready(merged)
+        }
+        if var removed = undo {
+            for i in removed.entries.indices where positions.contains(removed.entries[i].id) {
+                let merged = change.merging(card, into: removed.entries[i].card)
+                removed.entries[i].content = .ready(merged)
             }
+            undo = removed
         }
-        if changed { onChange() }
+        if case .edit = change { invalidateDelivery(of: card.id, positions: positions) }
+        onChange()
     }
 
     var emptyMessage: String? {
@@ -205,7 +229,7 @@ final class PasteStackSession {
         }
         // Removing a placeholder must not suppress a privacy refusal in this run.
         guard outstandingCaptures.remove(id) != nil else { return }
-        defer { if outstandingCaptures.isEmpty { earlyLinks.removeAll() } }
+        defer { if outstandingCaptures.isEmpty { earlyUpdates.removeAll() } }
         switch result {
         case .ignored(.sensitive), .ignored(.ignoredApp), .ignored(.paused):
             pause("已暂停收集，请确认后继续")
@@ -219,7 +243,7 @@ final class PasteStackSession {
               case .preparing = entries[index].content else { return }
         switch result {
         case .inserted(var card), .bumped(var card):
-            if let metadata = earlyLinks[card.id] { card.metadata = metadata }
+            if let update = earlyUpdates[card.id], update.updatedAt >= card.updatedAt { card = update }
             entries[index].content = .ready(card)
             notice = nil
         case .ignored, nil:
@@ -302,6 +326,14 @@ final class PasteStackSession {
     func advanceManually() {
         guard let copied, entries.first?.id == copied, phase == .running, delivery == nil else { return }
         take(at: 0, count: copiedIDs.count, sent: true)
+    }
+
+    private func invalidateDelivery(of cardID: String, positions: Set<Entry.ID>) {
+        if delivery?.cardIDs.contains(cardID) == true { delivery = nil }
+        if !positions.isDisjoint(with: copiedIDs) {
+            copiedIDs = []
+            notice = nil
+        }
     }
 
     /// A delayed liveness response must not affect entries added after its snapshot.

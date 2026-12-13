@@ -1195,7 +1195,7 @@ func immediateTypingAfterSearchTokenStartsWithAnEmptyEditor(command: Selector) a
     #expect(controller.hudFrame.minY >= controller.panelFrame.maxY)
 }
 
-final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
+final class GateableBackendDataSource: PanelDataSource, ContentEditing, @unchecked Sendable {
     private let underlying: PasteEngineBackend
     private let state = Mutex<(
         holdNextFirstPage: Bool,
@@ -1245,6 +1245,12 @@ final class GateableBackendDataSource: PanelDataSource, @unchecked Sendable {
         return try await underlying.queryCards(filter: filter)
     }
 
+    func loadEditable(id: String) async throws -> EditableContent {
+        try await underlying.loadEditable(id: id)
+    }
+    func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary {
+        try await underlying.editItem(version: version, text: text, rich: rich)
+    }
     func applyCardBatch(ids: [String], action: CardBatchAction) async throws -> Bool {
         try await underlying.applyCardBatch(ids: ids, action: action)
     }
@@ -1335,7 +1341,8 @@ private func findCardSource(_ id: String, in view: NSView) -> CardDragSource.Sou
     #expect(PreviewPanelController.openTitle(for: nil) == "在浏览器打开")
 }
 
-@MainActor @Test func previewFollowsScrolledCardWithoutRecreatingContent() async throws {
+@MainActor @Test(arguments: [false, true])
+func previewFollowsScrolledCardWithoutRecreatingContent(afterEditing: Bool) async throws {
     _ = NSApplication.shared
     let store = try TestStore()
     defer { try? store.remove() }
@@ -1360,6 +1367,17 @@ private func findCardSource(_ id: String, in view: NSView) -> CardDragSource.Sou
     let previousFocus = vm.focusState
     vm.dispatch(.requestPreview(cardID: id))
     try await waitUntil { deck.preview.detail != nil && deck.preview.bubbleScale == 1 }
+    if afterEditing {
+        vm.requestEdit()
+        let editor = try #require(deck.editor)
+        try await waitUntil { editor.textView.isEditable }
+        #expect(!deck.preview.isVisible)
+        editor.window.sendEvent(try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: editor.window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
+            keyCode: UInt16(kVK_Escape))))
+        try await waitUntil { deck.preview.detail != nil && deck.preview.bubbleScale == 1 }
+    }
     let host = try #require(deck.preview.panelForTesting.contentView)
     let original = deck.preview.windowFrame
     let start = clip.bounds.origin

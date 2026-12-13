@@ -69,6 +69,7 @@ public enum PanelLayoutGeometry {
 @MainActor
 public final class PastePanelController {
     public let viewModel: PanelViewModel
+    private(set) var editor: ContentEditor?
     private var previewController: PreviewPanelController?
     var preview: PreviewPanelController {
         if let previewController { return previewController }
@@ -129,6 +130,9 @@ public final class PastePanelController {
         viewModel.onSettingsUpdated = { [weak self] settings in
             self?.applySettings(settings)
         }
+        viewModel.onRequestEdit = { [weak self] card in
+            self?.showEditor(card)
+        }
         viewModel.onRequestPreview = { [weak self] card in
             guard let self else { return }
             searchFieldBridge.resignFocus(in: panel)
@@ -167,6 +171,7 @@ public final class PastePanelController {
         let sharingType: NSWindow.SharingType = settings.showDuringScreenSharing ? .readOnly : .none
         applySharingType(sharingType)
         previewController?.applySharingType(sharingType)
+        editor?.window.sharingType = sharingType
         hudController.setSharingType(sharingType)
     }
 
@@ -247,7 +252,35 @@ public final class PastePanelController {
         }
     }
 
+    private func showEditor(_ card: CardSummary) {
+        guard let source = viewModel.dataSource as? any ContentEditing else {
+            viewModel.finishEditing(saved: nil)
+            viewModel.presentHUD(.readFailed)
+            return
+        }
+        searchFieldBridge.resignFocus(in: panel)
+        previewController?.hide(animated: false)
+        editor = ContentEditor(card: card, source: source, parent: panel) { [weak self] sender, event in
+            guard let self, self.editor === sender else { return }
+            switch event {
+            case .historyChanged:
+                // A second engine can change the same store without notifying our listener.
+                viewModel.engineDidChangeHistory()
+            case let .finished(saved):
+                sender.dismiss()
+                self.editor = nil
+                panel.makeKey()
+                viewModel.finishEditing(saved: saved)
+                if case .searching = viewModel.focusState { searchFieldBridge.focus(in: panel) }
+            }
+        }
+    }
+
     public func toggle() {
+        if let editor {
+            editor.window.makeKeyAndOrderFront(nil)
+            return
+        }
         if viewModel.focusState.isVisible {
             viewModel.dispatch(.close)
         } else {
@@ -358,7 +391,14 @@ public final class PastePanelController {
         if finished { preferences.set(Int(frame.height), forKey: Self.heightKey) }
     }
 
+    func dismissForMenu() {
+        guard isVisible, editor == nil else { return }
+        hide(animated: false)
+    }
+
     public func hide(animated: Bool = true) {
+        editor?.dismiss()
+        editor = nil
         resizeHandle.cancel()
         invalidatePendingHide()
         suppressedQuickPasteUntilRelease = false
@@ -453,15 +493,8 @@ public final class PastePanelController {
             MainActor.assumeIsolated { self?.handleOutsideClick(windowNumber: event.windowNumber) }
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if case .previewing = self.viewModel.focusState, event.window === self.panel {
-                    self.viewModel.dispatch(.closePreview)
-                    return
-                }
-                if event.window?.level == .normal { self.dismissForOutsideClick() }
-            }
-            return event
+            let consumed = MainActor.assumeIsolated { self?.handleLocalClick(in: event.window) ?? false }
+            return consumed ? nil : event
         }
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             MainActor.assumeIsolated { self?.syncModifierFlags(event.modifierFlags) }
@@ -470,6 +503,19 @@ public final class PastePanelController {
             MainActor.assumeIsolated { self?.syncModifierFlags(event.modifierFlags) }
             return event
         }
+    }
+
+    func handleLocalClick(in window: NSWindow?) -> Bool {
+        if window === panel {
+            if let editor {
+                editor.window.makeKeyAndOrderFront(nil)
+                return true
+            }
+            if case .previewing = viewModel.focusState { viewModel.dispatch(.closePreview) }
+        } else if window?.level == .normal {
+            dismissForOutsideClick()
+        }
+        return false
     }
 
     func handleOutsideClick(windowNumber: Int) {
@@ -482,6 +528,7 @@ public final class PastePanelController {
     }
 
     private func dismissForOutsideClick() {
+        guard editor == nil else { return }
         if viewModel.focusState.pinboardDraft != nil { viewModel.submitPinboardDraft() }
         else if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
         else { hide() }
@@ -504,26 +551,38 @@ public final class PastePanelController {
     }
 
     private func handleShortcut(_ event: NSEvent) -> Bool {
-        if event.modifierFlags.shortcutFlags == .command, event.keyCode == UInt16(kVK_ANSI_C),
-           shouldCopyCards(in: panel.firstResponder as? NSTextView) {
-            viewModel.pasteSelection(copyOnly: true)
+        if let editor {
+            editor.window.makeKey()
             return true
         }
-        if handleFieldEditing(event) { return true }
+        if handleCardCommand(event) || handleFieldEditing(event) { return true }
         // A key the modal declines belongs to its field editor (e.g. ⌥2).
         if case .modal = viewModel.focusState { return handleModalKey(event) }
         return handleDeckShortcut(event) || handleQuickPasteKey(event)
     }
 
+    private func handleCardCommand(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.shortcutFlags == .command else { return false }
+        let field = panel.firstResponder as? NSTextView
+        switch Int(event.keyCode) {
+        case kVK_ANSI_E where field?.hasMarkedText() != true: viewModel.requestEdit()
+        case kVK_ANSI_C where shouldCopyCards(in: field): viewModel.pasteSelection(copyOnly: true)
+        default: return false
+        }
+        return true
+    }
+
     // The nonactivating panel has no Edit menu to route these equivalents.
     // Restrict them to our own first responder and leave composition to the IME.
     private func handleFieldEditing(_ event: NSEvent) -> Bool {
+        guard let editor = panel.firstResponder as? NSTextView, editor.isFieldEditor else { return false }
+        return Self.handleTextEditing(event, editor: editor)
+    }
+
+    static func handleTextEditing(_ event: NSEvent, editor: NSTextView) -> Bool {
         let flags = event.modifierFlags.shortcutFlags
-        guard flags.contains(.command),
-              let editor = panel.firstResponder as? NSTextView,
-              editor.isFieldEditor, editor.isEditable, !editor.hasMarkedText(),
-              let character = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        switch (flags, character) {
+        guard editor.isEditable, !editor.hasMarkedText() else { return false }
+        switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
         case (.command, "a"): editor.selectAll(nil)
         case (.command, "c"): editor.copy(nil)
         case (.command, "x"): editor.cut(nil)
@@ -674,6 +733,7 @@ public final class PastePanelController {
     isolated deinit {
         revealTask?.cancel()
         finishHiding?.cancel()
+        editor?.dismiss()
         previewController?.hide()
         removeOutsideClickMonitor()
     }

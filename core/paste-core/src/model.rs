@@ -132,6 +132,19 @@ pub struct FileReference {
     pub exists: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentVersion {
+    pub id: String,
+    pub revision: i64,
+    pub clear_generation: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditableContent {
+    pub version: ContentVersion,
+    pub detail: ItemDetail,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemDetail {
     Text {
@@ -483,6 +496,12 @@ impl SettingsPatch {
 pub enum PasteError {
     #[error("item not found")]
     NotFound,
+    #[error("content changed or removed")]
+    EditConflict,
+    #[error("content already exists")]
+    DuplicateContent,
+    #[error("content exceeds item size limit")]
+    ContentTooLarge,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("storage error: {0}")]

@@ -55,7 +55,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if let panel = coordinator.panel, panel.isVisible { panel.hide(animated: false) }
+        coordinator.panel?.dismissForMenu()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

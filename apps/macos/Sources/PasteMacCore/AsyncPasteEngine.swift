@@ -22,11 +22,18 @@ public protocol PanelDataSource: Sendable {
     func blobURL(for hash: String) -> URL?
 }
 
+protocol ContentEditing: Sendable {
+    func loadEditable(id: String) async throws -> EditableContent
+    func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary
+}
+
 /// Offloads every synchronous Rust FFI call off `@MainActor` via `@concurrent` so
 /// background ingest locks (e.g. large 5K image encoding) never stall panel presentation or typing.
-public struct PasteEngineBackend: PanelDataSource {
+public struct PasteEngineBackend: PanelDataSource, ContentEditing {
     private let engine: PasteEngine
     private let blobsDirectory: URL
+
+    var onEdited: @MainActor @Sendable (CardSummary) -> Void = { _ in }
 
     public init(engine: PasteEngine, dataDirectory: URL) {
         self.engine = engine
@@ -91,6 +98,16 @@ public struct PasteEngineBackend: PanelDataSource {
     public func listSourceApps() async throws -> [SourceAppSummary] {
         try Task.checkCancellation()
         return try engine.listSourceApps()
+    }
+
+    @concurrent func loadEditable(id: String) async throws -> EditableContent {
+        try engine.loadEditable(id: id)
+    }
+
+    @concurrent func editItem(version: ContentVersion, text: String, rich: RichPayload?) async throws -> CardSummary {
+        let saved = try engine.editItem(version: version, text: text, rich: rich)
+        await onEdited(saved)
+        return saved
     }
 
     public func loadItemDetail(id: String) async throws -> ItemDetail {

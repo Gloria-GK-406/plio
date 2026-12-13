@@ -233,6 +233,8 @@ impl Previous {
         tx.execute(
             "UPDATE items SET updated_at=?, source_app_id=?, source_app_name=?,
              custom_title=CASE WHEN deleted_at IS NULL THEN custom_title END,
+             meta_json=CASE WHEN deleted_at IS NULL THEN meta_json ELSE
+                json_set(meta_json,'$.content_revision',coalesce(json_extract(meta_json,'$.content_revision'),0)+1) END,
              history_removed_at=NULL, deleted_at=NULL WHERE id=?",
             params![stamp, s.source_app_id, s.source_app_name, self.id],
         )?;
@@ -379,10 +381,12 @@ pub(crate) struct LinkUpdate {
 pub(crate) fn update_link(
     tx: &Transaction<'_>,
     blobs: &Blobs,
-    id: &str,
+    version: &ContentVersion,
     body: String,
     update: LinkUpdate,
 ) -> Result<CardSummary> {
+    version.check(tx)?;
+    let id = &version.id;
     let title = update.title.as_deref().map(capture::preview);
     let search = searchable(body, title.as_deref());
     let sql =

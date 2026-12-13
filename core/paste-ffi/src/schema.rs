@@ -1,10 +1,11 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
     CardBatchAction, CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata,
-    DeletePinboardResult, FileReference, IgnoreReason, ImageTextJob, IngestResult, ItemDetail,
-    ItemKind, ItemUpdateCause, MonitorState, PasteError, PasteMode, Pinboard, PinboardColor,
-    PlainTextModifier, QueryFilter, QueryScope, QuickPasteModifier, RawClipboardSnapshot,
-    RetentionPolicy, RichFormat, RichPayload, Settings, SourceAppSummary, StorageStats,
+    ContentVersion, DeletePinboardResult, EditableContent, FileReference, IgnoreReason,
+    ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause, MonitorState, PasteError,
+    PasteMode, Pinboard, PinboardColor, PlainTextModifier, QueryFilter, QueryScope,
+    QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings,
+    SourceAppSummary, StorageStats,
 };
 use std::path::PathBuf;
 
@@ -144,6 +145,19 @@ struct CardSummary {
 struct FileReference {
     path: String,
     exists: bool,
+}
+
+#[uniffi::remote(Record)]
+struct ContentVersion {
+    id: String,
+    revision: i64,
+    clear_generation: i64,
+}
+
+#[uniffi::remote(Record)]
+struct EditableContent {
+    version: ContentVersion,
+    detail: ItemDetail,
 }
 
 #[uniffi::remote(Enum)]
@@ -351,6 +365,9 @@ struct Settings {
 #[uniffi(flat_error)]
 enum PasteError {
     NotFound,
+    EditConflict,
+    DuplicateContent,
+    ContentTooLarge,
     InvalidInput(String),
     Storage(String),
     Io(std::io::Error),

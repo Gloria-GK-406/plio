@@ -22,6 +22,7 @@ struct GlassCardView: View {
 
     @State private var appIcon: NSImage?
     @State private var thumbnailImage: NSImage?
+    @State private var richPreview: AttributedString?
     private var isHovered: Bool { model.membershipHover == .card(card.id) }
     private var isDimmed: Bool {
         guard case let .board(id) = model.membershipFocus else { return false }
@@ -229,14 +230,28 @@ struct GlassCardView: View {
         }
     }
 
+    private struct RichPreviewKey: Equatable {
+        let updatedAt: Int64
+        let bodySize: CGFloat
+    }
+
     private var textBody: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(card.previewText)
+            Text(richPreview ?? AttributedString(card.previewText))
                 .font(.system(size: layout.bodySize))
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .lineSpacing(3)
                 .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
+        }
+        .task(id: RichPreviewKey(updatedAt: card.updatedAt, bodySize: layout.bodySize)) {
+            richPreview = nil
+            guard case .text(_, _, .rtf) = card.metadata,
+                  case let .text(text, rich) = try? await model.dataSource.loadItemDetail(id: card.id),
+                  !Task.isCancelled else { return }
+            let formatted = TextFormat.decode(text, rich: rich, size: layout.bodySize)
+            let range = NSRange(location: 0, length: min(formatted.length, card.previewText.utf16.count))
+            richPreview = AttributedString(formatted.attributedSubstring(from: range))
         }
     }
 
@@ -481,6 +496,11 @@ struct GlassCardView: View {
         }
         addClipboardActions(to: menu)
         menu.addItem(.separator())
+        if card.kind.supportsEditing {
+            let edit = menuItem("编辑") { model.requestEdit(cardID: card.id) }
+            edit.keyEquivalent = "e"
+            menu.addItem(edit)
+        }
         menu.addItem(pinMenuItem())
         menu.addItem(menuItem("重命名…") {
             model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))

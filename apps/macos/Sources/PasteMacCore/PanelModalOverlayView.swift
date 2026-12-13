@@ -23,7 +23,7 @@ extension PanelModal {
     var anchor: ModalAnchor {
         switch self {
         case let .batch(batch): batch.ids.last.map(ModalAnchor.card) ?? .create
-        case .createPinboard: .create
+        case .createPinboard, .editContent: .create
         case let .editPinboard(board), let .confirmDeletePinboard(board): .deck(.pinboard(id: board.id))
         case let .renameCard(id, _): .card(id)
         }
@@ -35,6 +35,7 @@ extension PanelModal {
         case .createPinboard: "新建分组"
         case .editPinboard: "重命名分组"
         case .confirmDeletePinboard: "删除分组？"
+        case .editContent: "编辑内容"
         case .renameCard: "重命名卡片"
         }
     }
@@ -110,7 +111,7 @@ struct PanelModalOverlayView: View {
         guard valid else { return }
         close()
         switch modal {
-        case .createPinboard, .batch: return
+        case .createPinboard, .batch, .editContent: return
         case let .editPinboard(board): model.updatePinboard(board, name: trimmed, color: nil)
         case let .confirmDeletePinboard(board): model.deletePinboard(board)
         case let .renameCard(id, _): model.renameCard(id: id, title: trimmed.isEmpty ? nil : trimmed)

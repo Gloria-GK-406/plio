@@ -94,13 +94,16 @@ public final class PanelViewModel: EngineEventReceiver {
         guard let page = displayedPage, page.deck == activeDeck else { return [] }
         return page.cards
     }
-    // A preview bubble points at a specific on-screen card. Keep the strip and
-    // its numbered shortcuts on that snapshot while the live page refreshes.
-    private struct PreviewSnapshot {
+    // The preview can outlive its bubble while the editor owns keyboard focus.
+    // Its target may differ from the selection to restore on dismissal.
+    private struct PreviewSession {
+        let targetID: String
         var cards: [CardSummary]
         var latestCaptureID: String?
+        var pendingPresentation = false
     }
-    private var preview: PreviewSnapshot?
+    private var preview: PreviewSession?
+    private var editedCardToReveal: String?
     var deckCards: [CardSummary] { preview?.cards ?? cards }
     let arrivals = LiveCardArrivals()
     public private(set) var sourceApps: [SourceAppSummary] = []
@@ -125,6 +128,7 @@ public final class PanelViewModel: EngineEventReceiver {
     var onAddToStack: ([CardSummary]) -> Bool = { _ in false }
     var onDragOutside: () -> Void = {}
     public var onShowHUD: (HUDNotice) -> Void = { _ in }
+    var onRequestEdit: (CardSummary) -> Void = { _ in }
     public var onRequestPreview: (CardSummary) -> Void = { _ in }
     public var onClosePreview: () -> Void = {}
     public var onResumeCapture: () -> Void = {}
@@ -476,34 +480,36 @@ public final class PanelViewModel: EngineEventReceiver {
 
     private func needsLargerWindow(_ page: CardPage, limit: UInt32) -> Bool {
         guard isCurrentPageReady, page.items.count >= limit, let cursor = page.nextCursor else { return false }
-        let selected = focusState.selectedCardID
-        let returnID: String? = switch focusState {
-        case let .previewing(_, .browsing(id)): id
-        case let .previewing(_, .searching(search)): search.selectedCardID
-        default: nil
-        }
+        let retained = retainedSelectionIDs
         let received = Set(page.items.map(\.id))
         return cards.contains { card in
-            guard card.id == selected || card.id == returnID || multipleSelection?.members.contains(card.id) == true else { return false }
-            return cursor.mayPrecede(card) && !received.contains(card.id)
+            retained.contains(card.id) && cursor.mayPrecede(card) && !received.contains(card.id)
         }
     }
 
+    private var retainedSelectionIDs: Set<String> {
+        let selection = switch focusState {
+        case let .previewing(_, .browsing(id)): id
+        case let .previewing(_, .searching(search)): search.selectedCardID
+        default: focusState.selectedCardID
+        }
+        var retained = multipleSelection?.members ?? []
+        if let selection { retained.insert(selection) }
+        if let preview { retained.insert(preview.targetID) }
+        return retained
+    }
+
     private var previewToVerify: String? {
-        guard pendingUpdates.historyChanged, case let .previewing(id, .searching(search)) = focusState,
-              search.hasActiveFilters else { return nil }
+        guard pendingUpdates.historyChanged, let id = preview?.targetID else { return nil }
+        let filter = currentQueryFilter
+        guard filter.query != nil || !filter.sourceAppIds.isEmpty || !filter.kinds.isEmpty else { return nil }
         return id
     }
 
     private func applyLoadedPage(_ snapshot: PanelCardUpdates.Snapshot, windowLimit: Int) {
         let captures = isCurrentPageReady && usesRecentOrder
             ? pendingUpdates.captures(in: snapshot.page, previous: cards, limit: windowLimit) : []
-        // A live capture directs the strip back to the front. Only a passive
-        // refresh, open preview or active multi-selection retains displaced rows.
-        let preserveWindow = captures.isEmpty || preview != nil || multipleSelection != nil
-        let page = snapshot.page.keepingWindow(
-            scope: currentQueryFilter.scope, limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
-        )
+        let page = retainingWindow(in: snapshot.page, windowLimit: windowLimit, captures: captures)
         let selectFirst = pendingResetToFirst || cards.isEmpty
         let historyChanged = pendingUpdates.historyChanged
         pendingUpdates = PanelCardUpdates()
@@ -514,8 +520,18 @@ public final class PanelViewModel: EngineEventReceiver {
             if historyChanged { reconcilePreview(verifiedID: snapshot.verifiedPreviewID) }
         } else {
             dispatch(.reconcileCards(resetToFirst: selectFirst, capturedID: captures.first?.id))
+            revealEditedCard()
         }
         pendingResetToFirst = false
+    }
+
+    private func retainingWindow(in page: CardPage, windowLimit: Int, captures: [MatchedCapture]) -> CardPage {
+        // A live capture directs the strip back to the front. Only a passive
+        // refresh, open preview or active multi-selection retains displaced rows.
+        let preserveWindow = captures.isEmpty || preview != nil || multipleSelection != nil
+        return page.keepingWindow(
+            scope: currentQueryFilter.scope, limit: windowLimit, retaining: preserveWindow ? Set(cards.map(\.id)) : []
+        )
     }
 
     private func commitPage(_ page: CardPage) {
@@ -540,18 +556,19 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func reconcilePreview(verifiedID: String?) {
-        guard case let .previewing(id, _) = focusState else { return }
+        guard let id = preview?.targetID else { return }
         var liveIDs = Set(cards.map(\.id))
         if let verifiedID { liveIDs.insert(verifiedID) }
         guard liveIDs.contains(id) else {
-            dispatch(.closePreview)
+            invalidatePreview()
             return
         }
-        // A deletion or retention pass must not leave stale cards visible.
         preview?.cards.removeAll { !liveIDs.contains($0.id) }
+        presentPreviewIfReady()
     }
 
     private func resetLiveArrivals() {
+        editedCardToReveal = nil
         pendingUpdates = PanelCardUpdates()
         arrivals.clear()
     }
@@ -686,6 +703,34 @@ public final class PanelViewModel: EngineEventReceiver {
         }
     }
 
+    func requestEdit(cardID: String? = nil) {
+        guard !pasting, !clearingHistory, multipleSelection == nil,
+              let id = cardID ?? focusState.selectedCardID, canAct(on: id),
+              let card = deckCards.first(where: { $0.id == id }), card.kind.supportsEditing else { return }
+        dispatch(.openModal(.editContent))
+        onRequestEdit(card)
+    }
+
+    func finishEditing(saved: CardSummary?) {
+        dispatch(.closeModal)
+        if let saved {
+            committed.page?.cards.applyEditedCard(saved)
+            preview?.cards.applyEditedCard(saved)
+            if usesRecentOrder { editedCardToReveal = saved.id }
+        }
+        if saved != nil {
+            pendingUpdates.historyChanged = true
+            reloadCards()
+        }
+        if let target = preview?.targetID { dispatch(.requestPreview(cardID: target)) }
+    }
+
+    private func revealEditedCard() {
+        guard let id = editedCardToReveal, queryTask == nil else { return }
+        editedCardToReveal = nil
+        if focusState.selectedCardID == id { scrollToSelection(id) }
+    }
+
     public func openLink(cardID: String) {
         loadDetailForAction(cardID: cardID, label: "Open link") { detail in
             guard case let .link(urlString, _, _, _, _) = detail,
@@ -716,7 +761,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     private func canAct(on cardID: String) -> Bool {
-        guard focusState.isVisible else { return false }
+        guard focusState.isVisible, preview?.pendingPresentation != true else { return false }
         if case .modal = focusState { return false }
         return isCurrentPageReady && deckCards.contains(where: { $0.id == cardID })
     }
@@ -786,14 +831,13 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public func engineDidChangeHistory() {
-        if focusState.isVisible, writeTask == nil, !clearingHistory {
-            refreshPinboards()
-            // History changes can invalidate a preview. A capture or title update
-            // alone can merely move a card out of the current filter.
-            pendingUpdates.historyChanged = true
-            reloadCards(reason: .preserveSelection)
-            refreshSourceApps()
-        }
+        guard focusState.isVisible, !clearingHistory else { return }
+        // Block preview restoration now, even if the write queue must drain before we can verify the target.
+        pendingUpdates.historyChanged = true
+        guard writeTask == nil else { return }
+        refreshPinboards()
+        reloadCards(reason: .preserveSelection)
+        refreshSourceApps()
     }
 
     func scrollToSelection(_ id: String) { perform(.scrollToCard(id: id)) }
@@ -802,25 +846,13 @@ public final class PanelViewModel: EngineEventReceiver {
         switch effect {
         case let .reloadCards(reason):
             reloadCards(reason: reason)
-        case .dismissPanel:
-            closePanel()
-            onDismissPanel()
+        case .dismissPanel, .openPreview, .closePreview:
+            updatePresentation(effect)
         case let .scrollToCard(id):
             scrollNonce &+= 1
             scrollTarget = ScrollTarget(cardID: id, nonce: scrollNonce)
         case let .paste(id, plainText):
             pasteCard(id: id, plainText: plainText)
-        case let .openPreview(id):
-            arrivals.clear()
-            if let card = cards.first(where: { $0.id == id }) {
-                preview = PreviewSnapshot(cards: cards)
-                onRequestPreview(card)
-            }
-        case .closePreview:
-            let latest = preview?.latestCaptureID
-            preview = nil
-            dispatch(.reconcileCards(resetToFirst: false, capturedID: latest))
-            onClosePreview()
         case let .switchDeck(deck):
             switchDeck(deck)
         case let .unpinItem(boardID, id):
@@ -830,6 +862,47 @@ public final class PanelViewModel: EngineEventReceiver {
         case let .deleteItem(id):
             removeReference(id: id, boardID: nil)
         }
+    }
+
+    private func updatePresentation(_ effect: PanelEffect) {
+        if case .dismissPanel = effect {
+            closePanel()
+            onDismissPanel()
+        } else if case let .openPreview(id) = effect {
+            arrivals.clear()
+            if preview == nil {
+                preview = PreviewSession(targetID: id, cards: cards)
+                // A pending read was scoped to the previous session's target.
+                if pendingUpdates.historyChanged { reloadCards() }
+            }
+            preview?.pendingPresentation = true
+            presentPreviewIfReady()
+        } else {
+            endPreview()
+            onClosePreview()
+        }
+    }
+
+    // A clear or history query can still be validating the target when the
+    // user cancels. Do not even ask the window controller to open it yet.
+    private func presentPreviewIfReady() {
+        guard let preview, preview.pendingPresentation, !clearingHistory, !pendingUpdates.historyChanged,
+              case .previewing = focusState,
+              let target = preview.cards.first(where: { $0.id == preview.targetID }) else { return }
+        self.preview?.pendingPresentation = false
+        onRequestPreview(target)
+    }
+
+    private func invalidatePreview() {
+        if case .previewing = focusState { dispatch(.closePreview) }
+        else { endPreview() }
+    }
+
+    private func endPreview() {
+        let latest = preview?.latestCaptureID
+        preview = nil
+        dispatch(.reconcileCards(resetToFirst: false, capturedID: latest))
+        revealEditedCard()
     }
 
     private var decks: [DeckSelection] { [.history] + pinboards.map { .pinboard(id: $0.id) } }
@@ -874,15 +947,13 @@ public final class PanelViewModel: EngineEventReceiver {
         let fallback = replacementDeck(afterRemovingFrom: previous)
         if let fallback {
             if focusState.searchState == nil {
-                dismissSecondaryFocus()
-                dispatch(.selectDeck(fallback))
+                replaceScope(.selectDeck(fallback))
                 return
             }
             activeDeck = fallback
         }
         if let token = focusState.searchState?.boardToken, !fresh.contains(where: { $0.id == token.boardID }) {
-            dismissSecondaryFocus()
-            dispatch(.removeToken(token))
+            replaceScope(.removeToken(token))
         } else if fallback != nil {
             reloadCards(reason: .preserveSelection)
         }
@@ -896,11 +967,16 @@ public final class PanelViewModel: EngineEventReceiver {
         return .pinboard(id: pinboards[min(oldIndex, pinboards.count - 1)].id)
     }
 
-    private func dismissSecondaryFocus() {
-        switch focusState {
-        case .previewing: dispatch(.closePreview)
-        case .modal: dispatch(.closeModal)
-        default: break
+    private func replaceScope(_ input: PanelInput) {
+        if preview != nil { invalidatePreview() }
+        if case .modal(.editContent, _) = focusState {
+            // Change the editor's return destination without closing its window.
+            dispatch(.closeModal)
+            dispatch(input)
+            dispatch(.openModal(.editContent))
+        } else {
+            if case .modal = focusState { dispatch(.closeModal) }
+            dispatch(input)
         }
     }
 
