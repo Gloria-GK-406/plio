@@ -80,7 +80,7 @@ extension PanelEdit {
         case .pin, .batch(_, .setPinboards): "未能更新卡片所属分组，请重试"
         case .move, .batch(_, .move): "未能保存卡片顺序，请重试"
         case .rename: "未能保存卡片标题，请重试"
-        case .removeReference(_, nil, _), .batch(_, .removeFromHistory): "未能从历史移除卡片，请重试"
+        case .removeReference(_, nil, _), .batch(_, .removeFromHistory): "未能删除卡片，请重试"
         case .removeReference: "未能从分组移出卡片，请重试"
         case .deletePermanently, .batch(_, .deletePermanently): "未能删除卡片，请重试"
         }

@@ -15,6 +15,7 @@ struct GlassCardView: View {
     let fileStatus: FileAvailability?
 
     private var isSelected: Bool { model.isSelected(card.id) }
+    private var showsSelection: Bool { isSelected && titleDraft == nil }
     private var isDragging: Bool { model.dragCoordinator.draggingCardIDs.contains(card.id) }
     private var isPlainTextMode: Bool { model.isPlainTextModifierPressed }
     private var isRevealed: Bool { model.isDeckRevealed }
@@ -50,8 +51,13 @@ struct GlassCardView: View {
                 SpringKeyframe(1, duration: 0.30, spring: .snappy)
             }
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                CardDragSource(card: card, model: model, pageVersion: pageVersion, menu: contextMenu)
+            .overlayPreferenceValue(ModalAnchors.self) { anchors in
+                if titleDraft == nil {
+                    GeometryReader { geometry in
+                        CardDragSource(card: card, model: model, pageVersion: pageVersion, menu: contextMenu,
+                                       titleFrame: anchors[.cardTitle(card.id)].map { geometry[$0] } ?? .zero)
+                    }
+                }
             }
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .onHover { model.trackMembership(.card(card.id), inside: $0) }
@@ -73,6 +79,10 @@ struct GlassCardView: View {
     }
 
     private var header: DeckCardLayout.Header { layout.header(for: card.kind) }
+    private var titleDraft: CardTitleDraft? {
+        guard let draft = model.focusState.cardTitleDraft, draft.id == card.id else { return nil }
+        return draft
+    }
 
     private var cardContents: some View {
         VStack(spacing: 0) {
@@ -129,7 +139,7 @@ struct GlassCardView: View {
     }
 
     private var cardShadowColor: Color {
-        if isSelected { return Color.accentColor.opacity(0.24) }
+        if showsSelection { return Color.accentColor.opacity(0.24) }
         return Color.black.opacity(isHovered ? 0.14 : 0.08)
     }
 
@@ -188,14 +198,30 @@ struct GlassCardView: View {
     }
 
     @ViewBuilder private var labels: some View {
-        Text(card.customTitle ?? card.kind.localizedLabel)
-            .font(.system(size: layout.bodySize + 1, weight: .semibold))
-            .lineLimit(1)
-            .layoutPriority(1)
-        Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
-            .font(.system(size: 11))
-            .opacity(header.timeOpacity)
-            .lineLimit(1)
+        if let draft = titleDraft {
+            ModalTextField(
+                text: Binding(get: { draft.title ?? card.kind.localizedLabel },
+                              set: { model.dispatch(.updateCardTitleDraft(id: card.id, title: $0)) }),
+                placeholder: card.kind.localizedLabel,
+                submit: model.submitCardTitleDraft, cancel: { model.dispatch(.closeModal) },
+                inline: .cardTitle(size: layout.bodySize + 1, header: header)
+            )
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(card.customTitle ?? card.kind.localizedLabel)
+                .font(.system(size: layout.bodySize + 1, weight: .semibold))
+                .lineLimit(1)
+                .layoutPriority(1)
+                .modalAnchor(.cardTitle(card.id))
+                .help("点击以重命名")
+        }
+        if !layout.compact || titleDraft == nil {
+            Text(RelativeTimeFormatter.format(epochMs: card.updatedAt))
+                .font(.system(size: 11))
+                .opacity(header.timeOpacity)
+                .lineLimit(1)
+        }
     }
 
     @ViewBuilder
@@ -453,10 +479,10 @@ struct GlassCardView: View {
     private var selectionOverlay: some View {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
             .strokeBorder(
-                isSelected
+                showsSelection
                     ? Color.accentColor
                     : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
-                lineWidth: isSelected ? 3 : 0.75
+                lineWidth: showsSelection ? 3 : 0.75
             )
     }
 
@@ -502,9 +528,7 @@ struct GlassCardView: View {
             menu.addItem(edit)
         }
         menu.addItem(pinMenuItem())
-        menu.addItem(menuItem("重命名…") {
-            model.dispatch(.openModal(.renameCard(cardID: card.id, currentTitle: card.customTitle)))
-        })
+        menu.addItem(menuItem("重命名") { model.beginCardRename(id: card.id) })
         for option in model.removalOptions {
             menu.addItem(menuItem(option.title) {
                 model.dispatch(option.permanent ? .deletePermanently(id: card.id) : .deleteCard(cardID: card.id))

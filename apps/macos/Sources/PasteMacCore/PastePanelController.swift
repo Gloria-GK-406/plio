@@ -239,7 +239,16 @@ public final class PastePanelController {
 
     private func attachPanelCallbacks(to target: PasteNonActivatingPanel) {
         target.onBeforeMouseEvent = { [weak self] event in
-            if event.type != .leftMouseUp { self?.updateSearchFocus(for: event) }
+            guard let self, event.type != .leftMouseUp else { return false }
+            if viewModel.focusState.cardTitleDraft != nil {
+                if let field = (panel.firstResponder as? NSTextView)?.delegate as? NSTextField,
+                   field !== searchField, field.convert(field.bounds, to: nil).contains(event.locationInWindow) {
+                    return false
+                }
+                viewModel.submitCardTitleDraft()
+                return true
+            }
+            updateSearchFocus(for: event)
             return false
         }
         target.interceptKey = { [weak self] event in
@@ -556,7 +565,8 @@ public final class PastePanelController {
 
     private func dismissForOutsideClick() {
         guard editor == nil else { return }
-        if viewModel.focusState.pinboardDraft != nil { viewModel.submitPinboardDraft() }
+        if viewModel.focusState.cardTitleDraft != nil { viewModel.submitCardTitleDraft() }
+        else if viewModel.focusState.pinboardDraft != nil { viewModel.submitPinboardDraft() }
         else if case .modal = viewModel.focusState { viewModel.dispatch(.closeModal) }
         else { hide() }
     }

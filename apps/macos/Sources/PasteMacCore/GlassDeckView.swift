@@ -91,7 +91,10 @@ struct GlassDeckView: View {
 
     @ViewBuilder
     private func modalOverlay(_ anchors: [ModalAnchor: Anchor<CGRect>]) -> some View {
-        if viewModel.focusState.pinboardDraft != nil {
+        if viewModel.focusState.cardTitleDraft != nil {
+            // The card owns its field. The panel handles outside clicks before AppKit moves focus.
+            EmptyView()
+        } else if viewModel.focusState.pinboardDraft != nil {
             GeometryReader { geometry in
                 // 仅拦截编辑框以外的点击，框内仍由原生文本编辑器处理选择和光标。
                 let editor = anchors[.create].map { geometry[$0].insetBy(dx: -3, dy: -3) } ?? .zero
@@ -493,6 +496,7 @@ struct GlassDeckView: View {
                 .zIndex(1)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: viewModel.arrivals.revision)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: viewModel.cardRemovalRevision)
     }
 
     @ViewBuilder

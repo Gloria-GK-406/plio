@@ -252,6 +252,84 @@ struct ContentEditorTests {
         #expect(try store.engine.loadItemDetail(id: id) == .text(text: "corrected\n第二行", rich: nil))
     }
 
+    @Test(arguments: [CGFloat(160), 222])
+    func clickTitleEditsInPlaceAndRespectsCompositionAndCancellation(side: CGFloat) async throws {
+        let store = try TestStore()
+        defer { try? store.remove() }
+        let deck = try await open(store, "body", "other")
+        defer { deck.hide(animated: false) }
+        let model = deck.viewModel
+        let card = try #require(model.cards.last)
+        let panel = try #require(deck.searchField.window)
+        let root = try #require(panel.contentView)
+        panel.setContentSize(CGSize(width: 800, height: side + 76))
+        func click(_ point: CGPoint) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                panel.sendEvent(try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
+            }
+        }
+        func clickTitle() async throws -> CGPoint {
+            try await waitUntil {
+                root.layoutSubtreeIfNeeded()
+                guard let source = findCardSource(card.id, in: root) else { return false }
+                return source.bounds.width == side && source.card?.titleFrame.isEmpty == false
+            }
+            let source = try #require(findCardSource(card.id, in: root))
+            let title = try #require(source.card?.titleFrame)
+            let rect = source.convert(source.bounds, to: nil)
+            let point = CGPoint(x: rect.minX + title.midX, y: rect.maxY - title.midY)
+            try click(point)
+            return point
+        }
+        func startRename() async throws -> NSTextView {
+            let point = try await clickTitle()
+            try await waitUntil { (panel.firstResponder as? NSTextView)?.isFieldEditor == true }
+            let editor = try #require(panel.firstResponder as? NSTextView)
+            let field = try #require(editor.delegate as? NSTextField)
+            #expect(field.accessibilityLabel() == "卡片标题")
+            #expect(!field.isBordered && !field.isBezeled && !field.drawsBackground)
+            #expect(field.focusRingType == .none)
+            #expect(field.textColor == (side < 208 ? NSColor.labelColor : NSColor.white))
+            #expect(field.convert(field.bounds, to: nil).contains(point))
+            #expect(editor.selectedRange() == NSRange(location: 0, length: editor.string.utf16.count))
+            #expect(model.focusState.cardTitleDraft?.id == card.id)
+            return editor
+        }
+        #expect(!model.isSelected(card.id))
+        _ = try await clickTitle()
+        #expect(model.isSelected(card.id))
+        #expect(model.focusState.cardTitleDraft == nil)
+        let editor = try await startRename()
+        #expect(editor.string == card.kind.localizedLabel)
+        let field = try #require(editor.delegate as? NSTextField)
+        editor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: editor.selectedRange())
+        for command in [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.cancelOperation(_:))] {
+            #expect(field.delegate?.control?(field, textView: editor, doCommandBy: command) == false)
+        }
+        editor.insertText("  你好  ", replacementRange: editor.markedRange())
+        try click(CGPoint(x: panel.frame.width / 2, y: 30))
+        try await waitUntil { model.cards.last?.customTitle == "你好" }
+        try await waitUntil { (try? store.engine.queryCards(filter: .init()).items.last?.customTitle) == "你好" }
+        let renamed = try await startRename()
+        #expect(renamed.string == "你好")
+        renamed.insertText(String(repeating: "字", count: 121), replacementRange: renamed.selectedRange())
+        renamed.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        #expect(model.focusState.cardTitleDraft?.exceedsLimit == true)
+        panel.sendEvent(try key(kVK_Escape, "\u{1b}", []))
+        #expect(model.focusState == .browsing(selectedCardID: card.id))
+        #expect(model.cards.last?.customTitle == "你好")
+        let clear = try await startRename()
+        clear.deleteBackward(nil)
+        clear.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try await waitUntil { model.cards.last?.customTitle == nil && model.focusState.acceptsDeckSwitch }
+        try await waitUntil {
+            (try? store.engine.queryCards(filter: .init()).items.contains { $0.id == card.id && $0.customTitle == nil }) == true
+        }
+        #expect(try store.engine.loadItemDetail(id: card.id) == .text(text: "body", rich: nil))
+    }
+
     @Test func contextMenuAndPreviewButtonEditTheSameCardWithoutRenamingIt() async throws {
         let store = try TestStore()
         defer { try? store.remove() }
@@ -275,7 +353,8 @@ struct ContentEditorTests {
         editor.window.sendEvent(try key(kVK_Escape, "\u{1b}", []))
         #expect(model.focusState == .browsing(selectedCardID: id))
         let secondMenu = try #require(findCardSource(id, in: root)?.menu(for: click))
-        let rename = try #require(secondMenu.item(withTitle: "重命名…"))
+        #expect(secondMenu.item(withTitle: "删除") != nil)
+        let rename = try #require(secondMenu.item(withTitle: "重命名"))
         secondMenu.performActionForItem(at: secondMenu.index(of: rename))
         try await waitUntil { (panel.firstResponder as? NSTextView)?.isFieldEditor == true }
         let title = try #require(panel.firstResponder as? NSTextView)

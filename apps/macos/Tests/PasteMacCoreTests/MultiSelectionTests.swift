@@ -168,7 +168,7 @@ struct MultiSelectionTests {
         #expect(model.selectedCardIDs == ["four", "two"])
         #expect(model.focusState.selectedCardID == "two")
         #expect(model.cards.first?.id == extra.id)
-        let stale = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "从历史移除" })
+        let stale = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "删除" })
         let removed = refreshed.filter { $0.id != "two" }
         source.queryHandler = { _ in CardPage(items: removed, nextCursor: nil) }
         model.engineDidChangeHistory()
