@@ -127,8 +127,9 @@ public final class AppCoordinator: EngineEventReceiver {
         monitor = ClipboardMonitor(board: board, engine: engine, icons: icons,
                                    settings: initial.settings, paused: initial.paused, clearGeneration: initial.clearGeneration)
         executor = PasteExecutor(engine: engine, board: board, monitor: monitor)
-        let backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
+        var backend = PasteEngineBackend(engine: engine, dataDirectory: dataDirectory)
         stack = PasteStackController(engine: engine, monitor: monitor, executor: executor, blobURL: backend.blobURL)
+        backend.onEdited = { [weak stack] card in stack?.session.applyEdit(card) }
         let pasteExecutor = executor
         panelViewModel = PanelViewModel(dataSource: backend, appIcons: icons) {
             ids, plainText, copyOnly, target, isCurrent, dismiss in
@@ -276,7 +277,7 @@ public final class AppCoordinator: EngineEventReceiver {
     }
 
     private func showSettings() {
-        panel?.hide(animated: false)
+        panel?.dismissForMenu()
         let current = (try? DefaultIgnoredApps.seedIfNeeded(engine: engine, current: monitor.settings)) ?? monitor.settings
         applySettings(current)
         if settingsWindow == nil {

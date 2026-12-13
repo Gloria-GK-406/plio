@@ -52,6 +52,7 @@ public enum PanelModal: Equatable, Sendable {
     case createPinboard(pinCardID: String?, draft: PinboardDraft = PinboardDraft())
     case editPinboard(Pinboard)
     case confirmDeletePinboard(Pinboard)
+    case editContent
     case renameCard(cardID: String, currentTitle: String?)
 }
 
@@ -219,6 +220,8 @@ public enum PanelFocusState: Equatable, Sendable {
 }
 
 public extension ItemKind {
+    var supportsEditing: Bool { self == .text || self == .link }
+
     static let allKinds: [ItemKind] = [.text, .image, .link, .files, .color]
 
     /// Cached once per process so search suggestion matching never re-queries locale settings.
@@ -468,6 +471,8 @@ public enum PanelFocusMachine {
             switch state {
             case let .browsing(id): state = .modal(modal, returnState: .browsing(selectedCardID: id))
             case let .searching(search): state = .modal(modal, returnState: .searching(search))
+            case let .previewing(_, previous) where modal == .editContent:
+                state = .modal(modal, returnState: previous)
             default: break
             }
             return []

@@ -1801,3 +1801,226 @@ fn batch_failures_roll_back_titles_references_and_permanent_deletions() {
     assert!(e.load_item_detail(&ids[0]).is_err());
     assert_eq!(e.list_pinboards().unwrap()[1].item_count, 0);
 }
+
+#[test]
+fn edit_preserves_identity_and_membership_and_replaces_every_representation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let original = "old content ".repeat(3000);
+    let card = inserted(engine.ingest(snapshot(&original, "Notes")).unwrap());
+    let draft = engine.load_editable(&card.id).unwrap();
+    assert_eq!(
+        draft.detail,
+        ItemDetail::Text {
+            text: original.clone(),
+            rich: None
+        }
+    );
+    let pin = engine
+        .create_pinboard_with_item("Pin", PinboardColor::Teal, Some(&card.id))
+        .unwrap();
+    engine
+        .rename_item(&card.id, Some("saved title".into()))
+        .unwrap();
+    let rich = RichPayload {
+        format: RichFormat::Rtf,
+        data: br"{\rtf1\b new}".to_vec(),
+    };
+    let text = format!("new content\n{}", "好".repeat(9000));
+    let saved = engine
+        .edit_item(&draft.version, &text, Some(&rich))
+        .unwrap();
+    assert_eq!(saved.id, card.id);
+    assert_eq!(saved.created_at, card.created_at);
+    assert!(saved.updated_at > card.updated_at);
+    assert_eq!(saved.custom_title.as_deref(), Some("saved title"));
+    assert_eq!(saved.pinboard_ids, [pin.id]);
+    assert_eq!(saved.source_app_name, "Notes");
+    assert_eq!(saved.byte_size, (text.len() + rich.data.len()) as u64);
+    assert_eq!(
+        saved.preview_text,
+        text.chars().take(512).collect::<String>()
+    );
+    assert_eq!(
+        saved.metadata,
+        CardMetadata::Text {
+            characters: 9012,
+            lines: 2,
+            rich_format: Some(RichFormat::Rtf)
+        }
+    );
+    assert!(search(&engine, "old content").is_empty());
+    assert_eq!(search(&engine, "new content"), std::slice::from_ref(&saved));
+    assert_eq!(search(&engine, "saved title"), std::slice::from_ref(&saved));
+    engine.run_maintenance_gc().unwrap();
+    drop(engine);
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let draft = engine.load_editable(&card.id).unwrap();
+    assert_eq!(
+        draft.detail,
+        ItemDetail::Text {
+            text: text.clone(),
+            rich: Some(rich.clone())
+        }
+    );
+    assert_eq!(engine.get_storage_stats().unwrap().item_count, 1);
+    engine.edit_item(&draft.version, &text, None).unwrap();
+    assert_eq!(
+        engine.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: text.clone(),
+            rich: None
+        }
+    );
+    assert!(
+        matches!(engine.ingest(snapshot(&text, "Notes")).unwrap(), IngestResult::Bumped(c) if c.id == card.id)
+    );
+    assert_ne!(
+        inserted(engine.ingest(snapshot(&original, "Notes")).unwrap()).id,
+        card.id
+    );
+}
+
+#[test]
+fn edit_rejects_stale_drafts_even_after_aba_revival_and_pinned_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = PasteEngine::open(dir.path(), "a", None).unwrap();
+    let b = PasteEngine::open(dir.path(), "b", None).unwrap();
+    let card = inserted(a.ingest(snapshot("first", "Notes")).unwrap());
+    let load = || a.load_editable(&card.id).unwrap().version;
+    let stale = load();
+    b.edit_item(&stale, "other", None).unwrap();
+    b.edit_item(&load(), "first", None).unwrap();
+    let conflict = |v: &ContentVersion| {
+        assert!(matches!(
+            a.edit_item(v, "late", None),
+            Err(PasteError::EditConflict)
+        ))
+    };
+    conflict(&stale);
+    let before_delete = load();
+    b.delete_item_permanently(&card.id).unwrap();
+    assert!(a.edit_item(&before_delete, "late", None).is_err());
+    assert_eq!(
+        inserted(b.ingest(snapshot("first", "Notes")).unwrap()).id,
+        card.id
+    );
+    conflict(&before_delete);
+    b.create_pinboard_with_item("保留", PinboardColor::Red, Some(&card.id))
+        .unwrap();
+    let before_clear = load();
+    b.clear_history().unwrap();
+    conflict(&before_clear);
+    assert_eq!(
+        a.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Text {
+            text: "first".into(),
+            rich: None
+        }
+    );
+    assert!(!a.edit_item(&load(), "new", None).unwrap().in_history);
+    assert!(a.query_cards(Default::default()).unwrap().items.is_empty());
+}
+
+#[test]
+fn edit_rejects_empty_oversize_unsupported_and_conflicting_content_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    let add = |s| inserted(engine.ingest(snapshot(s, "Notes")).unwrap());
+    let color = add("#aabbcc");
+    assert!(engine.load_editable(&color.id).is_err());
+    let card = add("alpha");
+    let dup = add("other");
+    let draft = engine.load_editable(&card.id).unwrap();
+    let edit = |s: &str| engine.edit_item(&draft.version, s, None);
+    assert!(matches!(edit("other"), Err(PasteError::DuplicateContent)));
+    assert!(edit("alpha").is_err());
+    assert!(edit(" \n\t ").is_err());
+    let mut fake = draft.version.clone();
+    fake.id = color.id.clone();
+    assert!(engine.edit_item(&fake, "bad", None).is_err());
+    engine
+        .update_settings(SettingsPatch {
+            max_item_bytes: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(edit("123456"), Err(PasteError::ContentTooLarge)));
+    assert!(matches!(
+        engine.edit_item(
+            &draft.version,
+            "12345",
+            Some(&RichPayload {
+                format: RichFormat::Rtf,
+                data: vec![1]
+            })
+        ),
+        Err(PasteError::ContentTooLarge)
+    ));
+    assert_eq!(engine.load_editable(&card.id).unwrap(), draft);
+    assert_eq!(
+        engine.query_cards(Default::default()).unwrap().items,
+        [dup.clone(), card.clone(), color]
+    );
+    engine.delete_item(&dup.id).unwrap();
+    assert_eq!(edit("other").unwrap().id, card.id);
+}
+
+#[test]
+fn edit_link_is_strict_and_drops_stale_metadata_and_search_terms() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "mac", None).unwrap();
+    engine
+        .update_settings(SettingsPatch {
+            link_previews: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let card = inserted(
+        engine
+            .ingest(snapshot("https://old.example/a", "Safari"))
+            .unwrap(),
+    );
+    let draft = engine.load_editable(&card.id).unwrap();
+    engine
+        .update_link_metadata(&card.id, Some("legacy".into()), None)
+        .unwrap();
+    for invalid in [
+        "file:///tmp/foo",
+        "paste",
+        "https://",
+        "https:///a",
+        "https://a b",
+        "https://abc:65536",
+        "http://a\nb",
+    ] {
+        assert!(
+            engine.edit_item(&draft.version, invalid, None).is_err(),
+            "{invalid}"
+        );
+    }
+    let new = "https://new.example/b?q=a#c";
+    let rich = RichPayload {
+        format: RichFormat::Rtf,
+        data: vec![1],
+    };
+    assert!(engine.edit_item(&draft.version, new, Some(&rich)).is_err());
+    assert_eq!(search(&engine, "legacy").len(), 1);
+    let edited = engine
+        .edit_item(&draft.version, &format!(" {new} "), None)
+        .unwrap();
+    assert_eq!(edited.preview_text, new);
+    assert_eq!(
+        engine.load_item_detail(&card.id).unwrap(),
+        ItemDetail::Link {
+            url: new.into(),
+            domain: "new.example".into(),
+            path: "/b".into(),
+            title: None,
+            favicon_blob_hash: None
+        }
+    );
+    assert!(search(&engine, "legacy").is_empty());
+    assert!(search(&engine, "old.example").is_empty());
+    assert_eq!(search(&engine, "new.example"), [edited]);
+}

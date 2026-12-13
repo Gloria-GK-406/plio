@@ -58,7 +58,7 @@ fn color_value(text: &str) -> Option<ColorMetadata> {
     })
 }
 
-fn http_url(text: &str) -> Option<Url> {
+pub(crate) fn http_url(text: &str) -> Option<Url> {
     let s = text.trim();
     let (scheme, _) = s.split_once("://")?;
     if !["http", "https"]
@@ -145,7 +145,7 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn prepare(self) -> std::result::Result<Prepared<'a>, IgnoreReason> {
+    pub(crate) fn prepare(self) -> std::result::Result<Prepared<'a>, IgnoreReason> {
         Ok(match self {
             Self::Files(paths) => Prepared::files(paths),
             Self::Image(bytes) => Prepared::image(bytes).map_err(|e| match e {

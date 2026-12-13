@@ -1,5 +1,13 @@
 import PasteCoreBridge
 
+extension Array where Element == CardSummary {
+    mutating func applyEditedCard(_ saved: CardSummary) {
+        guard let index = firstIndex(where: { $0.id == saved.id }),
+              self[index].updatedAt < saved.updatedAt else { return }
+        self[index] = saved
+    }
+}
+
 /// Events waiting for a snapshot of the current filter. A newer reload can cancel
 /// its predecessor, but only a committed page consumes the accumulated events.
 struct PanelCardUpdates {
@@ -47,13 +55,27 @@ struct PanelCardUpdates {
             var snapshot = Snapshot(page: try await source.queryCards(filter: filter))
             try Task.checkCancellation()
             if let previewID, !snapshot.page.items.contains(where: { $0.id == previewID }) {
-                // An unrelated deletion may occur after the preview left the filter.
-                if (try? await source.loadItemDetail(id: previewID)) != nil { snapshot.verifiedPreviewID = previewID }
+                if await isInScope(previewID, scope: filter.scope, source: source) {
+                    snapshot.verifiedPreviewID = previewID
+                }
             }
             return .success(snapshot)
         } catch {
             return .failure(error)
         }
+    }
+
+    // A global detail can survive removal from a pinboard. For a filtered
+    // board verify membership in its own unfiltered, manually ordered pages.
+    private static func isInScope(_ id: String, scope: QueryScope, source: any PanelDataSource) async -> Bool {
+        if case .all = scope { return (try? await source.loadItemDetail(id: id)) != nil }
+        var filter = QueryFilter(scope: scope)
+        repeat {
+            guard !Task.isCancelled, let page = try? await source.queryCards(filter: filter) else { return false }
+            if page.items.contains(where: { $0.id == id }) { return true }
+            filter.cursor = page.nextCursor
+        } while filter.cursor != nil
+        return false
     }
 
     func captures(in page: CardPage, previous: [CardSummary], limit: Int) -> [MatchedCapture] {

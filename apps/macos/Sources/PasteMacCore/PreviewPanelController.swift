@@ -599,6 +599,11 @@ private struct PreviewModalView: View {
 
     @ViewBuilder
     private var headerActions: some View {
+        if card.kind.supportsEditing, model.multipleSelection == nil {
+            actionPill("编辑") {
+                controller.performInteractiveAction { model.requestEdit(cardID: card.id) }
+            }
+        }
         switch card.kind {
         case .link:
             actionPill(controller.linkActionTitle) {
@@ -633,9 +638,9 @@ private struct PreviewModalView: View {
     @ViewBuilder
     private func content(_ detail: ItemDetail) -> some View {
         switch detail {
-        case .text(let text, _):
+        case .text(let text, let rich):
             ScrollView {
-                Text(verbatim: text)
+                Text(AttributedString(TextFormat.decode(text, rich: rich)))
                     .font(.system(size: 13.5))
                     .foregroundStyle(Color(nsColor: .labelColor))
                     .lineSpacing(4)

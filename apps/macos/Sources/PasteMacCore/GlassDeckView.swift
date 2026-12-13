@@ -103,6 +103,9 @@ struct GlassDeckView: View {
                 Color.clear.contentShape(outside, eoFill: true)
                     .onTapGesture { viewModel.submitPinboardDraft() }
             }
+        } else if case .modal(.editContent, _) = viewModel.focusState {
+            // The independent panel owns input until Save or Cancel.
+            Color.clear.contentShape(Rectangle())
         } else if case let .modal(modal, _) = viewModel.focusState {
             GeometryReader { geometry in
                 let anchor = anchors[modal.anchor].map { geometry[$0] }

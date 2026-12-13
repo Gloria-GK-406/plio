@@ -3,6 +3,8 @@ use rusqlite::Connection;
 use std::{fs, path::Path};
 
 pub(crate) struct Stored {
+    pub(crate) version: ContentVersion,
+    pub(crate) cover_checked: bool,
     meta: String,
     inline: Option<String>,
     payload: Option<String>,
@@ -82,10 +84,20 @@ impl Snapshot {
 }
 
 pub(crate) fn load(db: &Connection, id: &str) -> Result<Stored> {
-    let sql = "SELECT meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash
-               FROM items WHERE id = ? AND deleted_at IS NULL";
-    let (meta, inline, payload, rich) = db.query_row(sql, [id], |row| row.try_into())?;
+    let sql = "SELECT meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash,
+               coalesce(json_extract(meta_json,'$.content_revision'),0),
+               coalesce(json_extract(settings,'$.clear_generation'),0),
+               thumb_blob_hash IS NOT NULL OR json_extract(meta_json,'$.no_cover_declared') IS 1
+               FROM items,config WHERE items.id = ? AND deleted_at IS NULL AND config.id=1";
+    let (meta, inline, payload, rich, revision, clear_generation, cover_checked) =
+        db.query_row(sql, [id], |row| row.try_into())?;
     Ok(Stored {
+        version: ContentVersion {
+            id: id.to_owned(),
+            revision,
+            clear_generation,
+        },
+        cover_checked,
         meta,
         inline,
         payload,

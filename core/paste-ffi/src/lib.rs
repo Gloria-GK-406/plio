@@ -1,9 +1,9 @@
 mod schema;
 use core::{
-    CardBatchAction, CardPage, CardSummary, DeletePinboardResult, ImageTextJob, IngestResult,
-    ItemDetail, ItemUpdateCause, MonitorState, PasteMode, Pinboard, PinboardColor,
-    PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot, Result,
-    RetentionPolicy, Settings, SourceAppSummary, StorageStats,
+    CardBatchAction, CardPage, CardSummary, ContentVersion, DeletePinboardResult, EditableContent,
+    ImageTextJob, IngestResult, ItemDetail, ItemUpdateCause, MonitorState, PasteMode, Pinboard,
+    PinboardColor, PlainTextModifier, QueryFilter, QuickPasteModifier, RawClipboardSnapshot,
+    Result, RetentionPolicy, RichPayload, Settings, SourceAppSummary, StorageStats,
 };
 use paste_core as core;
 use std::sync::Arc;
@@ -193,6 +193,17 @@ impl PasteEngine {
     pub fn record_item_pasted(&self, id: String) -> Result<()> {
         self.0.record_item_pasted(&id)
     }
+    pub fn load_editable(&self, id: String) -> Result<EditableContent> {
+        self.0.load_editable(&id)
+    }
+    pub fn edit_item(
+        &self,
+        version: ContentVersion,
+        text: String,
+        rich: Option<RichPayload>,
+    ) -> Result<CardSummary> {
+        self.0.edit_item(&version, &text, rich.as_ref())
+    }
     pub fn load_item_detail(&self, id: String) -> Result<ItemDetail> {
         self.0.load_item_detail(&id)
     }
@@ -378,5 +389,44 @@ mod tests {
         let saved = open().get_settings().unwrap();
         assert!(saved.shortcut.is_none());
         assert!(saved.always_paste_plain_text);
+    }
+
+    #[test]
+    fn edit_bridge_roundtrips_a_format_only_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            PasteEngine::open(dir.path().display().to_string(), "mac".into(), None).unwrap();
+        let IngestResult::Inserted(card) = engine
+            .ingest(RawClipboardSnapshot {
+                text: Some("draft".into()),
+                ..Default::default()
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let draft = engine.load_editable(card.id.clone()).unwrap();
+        assert_eq!(
+            draft.detail,
+            ItemDetail::Text {
+                text: "draft".into(),
+                rich: None
+            }
+        );
+        let rich = core::RichPayload {
+            format: core::RichFormat::Rtf,
+            data: br"{\rtf1\b draft}".to_vec(),
+        };
+        let edited = engine
+            .edit_item(draft.version, "draft".into(), Some(rich.clone()))
+            .unwrap();
+        assert_eq!(edited.id, card.id);
+        assert_eq!(
+            engine.load_item_detail(edited.id).unwrap(),
+            ItemDetail::Text {
+                text: "draft".into(),
+                rich: Some(rich)
+            }
+        );
     }
 }
