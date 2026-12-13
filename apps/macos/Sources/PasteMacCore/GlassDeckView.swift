@@ -14,7 +14,6 @@ struct GlassDeckView: View {
     @State private var trailingWidth: CGFloat = 28
     @State private var showsFilterPicker = false
     @State private var tokenWidth: CGFloat = 0
-    @State private var searchBarLeft: CGFloat = 0
     @State private var isMagnifierHovered = false
     @State private var isMoreHovered = false
     @State private var confirmClear = false
@@ -47,13 +46,13 @@ struct GlassDeckView: View {
                 )
                 .allowsHitTesting(false)
         }
-        .coordinateSpace(name: "deck")
         .overlay(alignment: .topLeading) {
             if !showsFilterPicker, case let .searching(search) = viewModel.focusState {
                 let suggestions = viewModel.currentSuggestions
                 if !suggestions.isEmpty { suggestionPopover(for: search, suggestions: suggestions) }
             }
         }
+        .coordinateSpace(name: "deck")
         .overlayPreferenceValue(ModalAnchors.self) { anchors in
             modalOverlay(anchors)
         }
@@ -139,7 +138,7 @@ struct GlassDeckView: View {
             let characters = suggestions.map { $0.title.count }.max() ?? 0
             let preferred = boardsOnly ? max(120, CGFloat(characters) * 13 + 64) : 268
             let width = min(preferred, 268, max(0, geometry.size.width - 28))
-            let left = min(max(14, searchBarLeft), geometry.size.width - width - 14)
+            let left = min(max(14, fieldBridge.capsuleFrame.minX), geometry.size.width - width - 14)
             SuggestionPopoverView(
                 maximumHeight: min(206, max(0, geometry.size.height - 54)),
                 suggestions: suggestions,
@@ -148,6 +147,8 @@ struct GlassDeckView: View {
                 onSelect: { dispatchSearchCommand(.addToken($0.token)) }
             )
             .frame(width: width)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { fieldBridge.suggestionsFrame = $0 }
+            .onDisappear { fieldBridge.suggestionsFrame = .zero }
             .offset(x: left, y: 44)
             .transaction { $0.animation = nil }
         }
@@ -288,12 +289,12 @@ struct GlassDeckView: View {
         hasHighlightedSuggestion: Bool
     ) -> some View {
         HStack(spacing: isExpanded ? 16 : 0) {
-            searchCapsule(search, isSearching: isSearching, hasHighlightedSuggestion: hasHighlightedSuggestion)
+            searchCapsule(search, hasHighlightedSuggestion: hasHighlightedSuggestion)
                 .padding(.horizontal, isExpanded ? 10 : 0)
                 .frame(idealWidth: isExpanded ? 260 : 1, maxWidth: isExpanded ? 636 : 1)
                 .frame(height: isExpanded ? 32 : 1)
                 .background { if isExpanded { searchFieldBackground } }
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("deck")).minX } action: { searchBarLeft = $0 }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck")) } action: { fieldBridge.capsuleFrame = $0 }
 
             if isExpanded {
                 SearchShortcuts(model: viewModel, onReturn: returnToHistory)
@@ -307,13 +308,12 @@ struct GlassDeckView: View {
     }
 
     @ViewBuilder
-    private func searchCapsule(_ search: SearchState?, isSearching: Bool, hasHighlightedSuggestion: Bool) -> some View {
+    private func searchCapsule(_ search: SearchState?, hasHighlightedSuggestion: Bool) -> some View {
         let isExpanded = search != nil
         HStack(spacing: isExpanded ? 6 : 0) {
             if let search { searchLeadingChrome(tokens: search.tokens) }
             searchFieldView(
                 isExpanded: isExpanded,
-                isSearching: isSearching,
                 hasHighlightedSuggestion: hasHighlightedSuggestion
             )
             if let search {
@@ -348,7 +348,9 @@ struct GlassDeckView: View {
         Capsule(style: .circular)
             .fill(Color.primary.opacity(0.10))
             .overlay {
-                Capsule(style: .circular).stroke(Color.accentColor.opacity(0.48), lineWidth: 3).padding(-1.5)
+                if viewModel.focusState.isSearchFieldFocused {
+                    Capsule(style: .circular).stroke(Color.accentColor.opacity(0.48), lineWidth: 3).padding(-1.5)
+                }
             }
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
     }
@@ -363,7 +365,6 @@ struct GlassDeckView: View {
 
     func searchFieldView(
         isExpanded: Bool,
-        isSearching: Bool,
         hasHighlightedSuggestion: Bool
     ) -> some View {
         let minW: CGFloat = isExpanded ? 120 : 1
@@ -372,7 +373,7 @@ struct GlassDeckView: View {
         return SearchTokenField(
             bridge: fieldBridge,
             currentText: { viewModel.focusState.searchState?.query ?? "" },
-            isFocused: isSearching,
+            isFocused: viewModel.focusState.isSearchFieldFocused,
             hasHighlightedSuggestion: hasHighlightedSuggestion,
             onTextChange: {
                 if showsFilterPicker { showsFilterPicker = false }

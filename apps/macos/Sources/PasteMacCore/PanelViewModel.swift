@@ -253,7 +253,7 @@ public final class PanelViewModel: EngineEventReceiver {
     }
 
     public var currentSuggestions: [SearchSuggestion] {
-        guard case let .searching(search) = focusState else { return [] }
+        guard case let .searching(search) = focusState, search.isEditing else { return [] }
         return SuggestionMatcher.match(query: search.query, excluding: search.tokens, sourceApps: sourceApps, pinboards: pinboards)
     }
 

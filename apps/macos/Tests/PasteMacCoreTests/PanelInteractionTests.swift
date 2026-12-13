@@ -947,8 +947,7 @@ func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
     model.dispatch(.activateSearch(initialText: "pa"))
     let bridge = SearchFieldBridge()
     let deck = GlassDeckView(viewModel: model, fieldBridge: bridge)
-    let delayed = deck.searchFieldView(isExpanded: true,
-                                       isSearching: true, hasHighlightedSuggestion: false)
+    let delayed = deck.searchFieldView(isExpanded: true, hasHighlightedSuggestion: false)
     // The editor and model have moved on before SwiftUI applies the previous render.
     bridge.field.stringValue = "pas"
     model.dispatch(.updateSearchQuery("pas"))
@@ -965,8 +964,7 @@ func pumpMainRunLoop(seconds: TimeInterval = 0.12, window: NSWindow? = nil) {
 
     // SwiftUI can also re-enter before the next edit notification reaches the model.
     editor.string = "paste"
-    host.rootView = deck.searchFieldView(isExpanded: true,
-                                         isSearching: true, hasHighlightedSuggestion: true)
+    host.rootView = deck.searchFieldView(isExpanded: true, hasHighlightedSuggestion: true)
     host.layoutSubtreeIfNeeded()
     #expect(editor.string == "paste")
 }
@@ -1076,6 +1074,76 @@ func immediateTypingAfterSearchTokenStartsWithAnEmptyEditor(command: Selector) a
     guard case .browsing = vm.focusState else { Issue.record("Expected browsing state after Esc"); return }
     #expect(!controller.searchField.isSearchInteractive)
     #expect(controller.searchField.currentEditor() == nil)
+}
+
+@MainActor @Test func clickingSearchResultsRoutesSpaceToPreviewUntilSearchIsFocusedAgain() async throws {
+    _ = NSApplication.shared
+    let store = try TestStore()
+    defer { try? store.remove() }
+    for text in ["sample one", "sample two", "unrelated"] {
+        _ = try store.engine.ingest(snapshot: .init(sourceAppId: "app", sourceAppName: "Sample", text: text))
+    }
+    let model = PanelViewModel(dataSource: PasteEngineBackend(engine: store.engine, dataDirectory: store.dir),
+                               appIcons: AppIconCache(dataDirectory: store.dir)) { _, _, _ in .pasted }
+    let deck = PastePanelController(viewModel: model, frontmostPID: { 1 }, reduceMotion: { true })
+    deck.show()
+    defer { deck.hide(animated: false) }
+    let window = try #require(deck.searchField.window)
+    let content = try #require(window.contentView)
+    model.dispatch(.addToken(.kind(.text)))
+    model.dispatch(.updateSearchQuery("sample"))
+    try await waitUntil {
+        content.layoutSubtreeIfNeeded()
+        return model.isCurrentPageReady && model.cards.count == 2 && deck.searchField.currentEditor() != nil &&
+            !model.currentSuggestions.isEmpty && findCardSource(model.cards[1].id, in: content) != nil
+    }
+    model.dispatch(.moveSuggestion(delta: 1))
+    try #require(model.focusState.searchState?.highlightedSuggestionID != nil)
+    let id = model.cards[1].id
+    let card = try #require(findCardSource(id, in: content))
+    func click(_ point: CGPoint) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        }
+    }
+    try click(card.convert(CGPoint(x: card.bounds.midX, y: card.bounds.midY), to: nil))
+    try #require(model.focusState.selectedCardID == id)
+    #expect(deck.searchField.currentEditor() == nil)
+    #expect(model.focusState.searchState?.highlightedSuggestionID == nil)
+    #expect(model.currentSuggestions.isEmpty)
+    let space = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+        isARepeat: false, keyCode: UInt16(kVK_Space)))
+    window.sendEvent(space)
+    try #require(deck.preview.isVisible)
+    #expect(model.focusState.selectedCardID == id)
+    deck.preview.panelForTesting.sendEvent(space)
+    content.layoutSubtreeIfNeeded()
+    #expect(!deck.preview.isVisible)
+    #expect(deck.searchField.currentEditor() == nil)
+    #expect(model.focusState.searchState?.query == "sample")
+    #expect(model.focusState.searchState?.tokens == [.kind(.text)])
+    #expect(model.focusState.selectedCardID == id)
+
+    let find = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
+        isARepeat: false, keyCode: UInt16(kVK_ANSI_F)))
+    #expect(window.performKeyEquivalent(with: find))
+    try #require(deck.searchField.currentEditor() != nil)
+    window.sendEvent(space)
+    #expect(model.focusState.searchState?.query == "sample ")
+    #expect(!deck.preview.isVisible)
+    try click(CGPoint(x: 20, y: window.frame.height - 24))
+    #expect(deck.searchField.currentEditor() == nil)
+    #expect(model.focusState.searchState?.query == "sample ")
+
+    // The padding inside the capsule is also a focus target.
+    let field = deck.searchField.convert(deck.searchField.bounds, to: nil)
+    try click(CGPoint(x: field.midX, y: field.maxY + 3))
+    #expect(deck.searchField.currentEditor() != nil)
+    #expect(deck.searchField.stringValue == "sample ")
 }
 
 @MainActor @Test func groupB_PendingFilterArrowPreservesSelectionAndStaleContextActionsDropped() async throws {
