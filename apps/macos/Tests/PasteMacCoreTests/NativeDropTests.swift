@@ -46,7 +46,10 @@ import Testing
     let boardVersion = NSPasteboard.general.changeCount
     let backend = PasteEngineBackend(engine: f.engine, dataDirectory: f.dir)
     let vm = PanelViewModel(dataSource: backend, appIcons: AppIconCache(dataDirectory: f.dir)) { _, _, _ in .pasted }
-    let deck = PastePanelController(viewModel: vm)
+    let domain = UUID().uuidString
+    let preferences = try #require(UserDefaults(suiteName: domain))
+    defer { preferences.removePersistentDomain(forName: domain) }
+    let deck = PastePanelController(viewModel: vm, frontmostPID: SourceApplication.frontmostPID, preferences: preferences)
     defer { deck.hide(animated: false) }
 
     let screen = try #require(NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) })
@@ -76,6 +79,7 @@ import Testing
         let root = try #require(window.contentView)
         try await waitUntil { root.layoutSubtreeIfNeeded(); return dragSource(in: root)?.card?.card.id == vm.cards.first?.id && !vm.cards.isEmpty }
         try await Task.sleep(for: .milliseconds(230))
+        if snapshot.text != nil { try await verifyTopEdgeResize(window, model: vm) }
         let source = try #require(dragSource(in: root))
         let start = window.convertPoint(toScreen: source.convert(CGPoint(x: source.bounds.midX, y: source.bounds.midY), to: nil))
         let end = CGPoint(x: target.frame.midX, y: target.frame.midY)
@@ -133,6 +137,22 @@ import Testing
     // Share one WindowServer session so physical pointer tests can never run in parallel.
     try await verifyPinboardDragging(store: f, deck: deck)
     #expect(NSPasteboard.general.changeCount == boardVersion)
+}
+
+@MainActor private func verifyTopEdgeResize(_ window: NSWindow, model: PanelViewModel) async throws {
+    let original = window.frame
+    let id = try #require(model.cards.first?.id)
+    for height: CGFloat in [236, 364, 298] {
+        let start = CGPoint(x: original.minX + 120, y: window.frame.maxY - 5)
+        try #require(NSWindow.windowNumber(at: start, belowWindowWithWindowNumber: 0) == window.windowNumber)
+        try await deliverDrag(from: start, to: CGPoint(x: start.x, y: original.minY + height - 5))
+        let expected = PanelLayoutGeometry.clampedHeight(height, screenHeight: try #require(window.screen).frame.height)
+        #expect(window.frame.origin == original.origin)
+        #expect(window.frame.width == original.width)
+        try #require(window.frame.height == expected)
+        let side = expected - 76
+        try await waitUntil { model.dragCoordinator.cardFrames[id]?.size == CGSize(width: side, height: side) }
+    }
 }
 
 @MainActor private func verifyPinboardDragging(store: TestStore, deck: PastePanelController) async throws {

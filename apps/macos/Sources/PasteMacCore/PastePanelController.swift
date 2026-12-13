@@ -4,7 +4,14 @@ import SwiftUI
 import PasteCoreBridge
 
 public enum PanelLayoutGeometry {
-    public static let panelHeight: CGFloat = 298
+    static let verticalInsets: CGFloat = 76 // toolbar, outer insets and card shadows
+    public static let panelHeight: CGFloat = verticalInsets + DeckCardLayout.defaultSide
+
+    static func clampedHeight(_ proposed: CGFloat, screenHeight: CGFloat) -> CGFloat {
+        let maximum = min(verticalInsets + DeckCardLayout.sides.upperBound, floor(screenHeight * 0.6))
+        return max(verticalInsets + DeckCardLayout.sides.lowerBound, min(maximum, proposed.rounded()))
+    }
+
     public static let horizontalInset: CGFloat = 10
     public static let bottomMargin: CGFloat = 10
     public static let panelCornerRadius: CGFloat = 24
@@ -16,10 +23,15 @@ public enum PanelLayoutGeometry {
     }
 
     public static func panelFrame(for screenFrame: CGRect) -> CGRect {
+        panelFrame(for: screenFrame, height: panelHeight)
+    }
+
+    static func panelFrame(for screenFrame: CGRect, height: CGFloat) -> CGRect {
         let width = max(320, screenFrame.width - horizontalInset * 2)
         let originX = screenFrame.minX + (screenFrame.width - width) / 2
         let originY = screenFrame.minY + bottomMargin
-        return CGRect(x: originX.rounded(), y: originY.rounded(), width: width.rounded(), height: panelHeight)
+        return CGRect(x: originX.rounded(), y: originY.rounded(), width: width.rounded(),
+                      height: clampedHeight(height, screenHeight: screenFrame.height))
     }
 
     public static func hasScreenBelow(_ screenFrame: CGRect, among allFrames: [CGRect]) -> Bool {
@@ -74,6 +86,9 @@ public final class PastePanelController {
     private var localFlagsMonitor: Any?
     private var hideGeneration: UInt64 = 0
     private var restingPanelFrame: CGRect?
+    private let resizeHandle = PanelResizeHandle()
+    private let preferences: UserDefaults
+    private static let heightKey = "PastePanelHeight"
     private var suppressedQuickPasteUntilRelease = false
     private var suppressedPlainTextUntilRelease = false
     private let reduceMotion: @MainActor () -> Bool
@@ -87,12 +102,14 @@ public final class PastePanelController {
     }
 
     init(viewModel: PanelViewModel, frontmostPID: @escaping () -> pid_t?,
+         preferences: UserDefaults = .standard,
          reduceMotion: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
          initialModifierFlags: @escaping @MainActor () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags },
          waitForFade: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .milliseconds(160)) },
          previewOpened: @escaping (CardSummary) -> Void = { _ in }) {
         self.viewModel = viewModel
         self.frontmostPID = frontmostPID
+        self.preferences = preferences
         self.reduceMotion = reduceMotion
         self.initialModifierFlags = initialModifierFlags
         self.waitForFade = waitForFade
@@ -101,8 +118,12 @@ public final class PastePanelController {
             frame: PanelLayoutGeometry.panelFrame(for: NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)),
             sharingType: initialSharingType,
             viewModel: viewModel,
-            fieldBridge: searchFieldBridge
+            fieldBridge: searchFieldBridge,
+            resizeHandle: resizeHandle
         )
+        resizeHandle.onResize = { [weak self] height, finished in
+            self?.resize(to: height, finished: finished)
+        }
         hudController.setSharingType(initialSharingType)
         attachPanelCallbacks(to: panel)
         viewModel.onSettingsUpdated = { [weak self] settings in
@@ -175,7 +196,8 @@ public final class PastePanelController {
         frame: NSRect,
         sharingType: NSWindow.SharingType,
         viewModel: PanelViewModel,
-        fieldBridge: SearchFieldBridge
+        fieldBridge: SearchFieldBridge,
+        resizeHandle: PanelResizeHandle
     ) -> PasteNonActivatingPanel {
         let panel = PasteNonActivatingPanel(contentRect: frame)
         panel.sharingType = sharingType
@@ -190,7 +212,13 @@ public final class PastePanelController {
         hosting.layer?.masksToBounds = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         dropContainer.addSubview(hosting)
+        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        dropContainer.addSubview(resizeHandle)
         NSLayoutConstraint.activate([
+            resizeHandle.leadingAnchor.constraint(equalTo: dropContainer.leadingAnchor, constant: PanelLayoutGeometry.panelCornerRadius),
+            resizeHandle.trailingAnchor.constraint(equalTo: dropContainer.trailingAnchor, constant: -PanelLayoutGeometry.panelCornerRadius),
+            resizeHandle.topAnchor.constraint(equalTo: dropContainer.topAnchor),
+            resizeHandle.heightAnchor.constraint(equalToConstant: 10),
             hosting.leadingAnchor.constraint(equalTo: dropContainer.leadingAnchor),
             hosting.trailingAnchor.constraint(equalTo: dropContainer.trailingAnchor),
             hosting.topAnchor.constraint(equalTo: dropContainer.topAnchor),
@@ -254,7 +282,9 @@ public final class PastePanelController {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let screenFrame = activeScreen?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let targetFrame = PanelLayoutGeometry.panelFrame(for: screenFrame)
+        let saved = preferences.object(forKey: Self.heightKey) as? Int
+        let height = saved.map { CGFloat($0) } ?? PanelLayoutGeometry.panelHeight
+        let targetFrame = PanelLayoutGeometry.panelFrame(for: screenFrame, height: height)
         restingPanelFrame = targetFrame
 
         let targetPID = frontmostPID()
@@ -316,7 +346,20 @@ public final class PastePanelController {
         hudController.reposition(on: screen, avoidingPanelFrame: panelFrame)
     }
 
+    private func resize(to height: CGFloat, finished: Bool) {
+        guard var frame = restingPanelFrame else { return }
+        let screen = panel.screen
+        frame.size.height = PanelLayoutGeometry.clampedHeight(height, screenHeight: screen?.frame.height ?? 800)
+        if frame != restingPanelFrame {
+            restingPanelFrame = frame
+            panel.setFrame(frame, display: true)
+            repositionLiveHUDIfNeeded(on: screen, panelFrame: frame)
+        }
+        if finished { preferences.set(Int(frame.height), forKey: Self.heightKey) }
+    }
+
     public func hide(animated: Bool = true) {
+        resizeHandle.cancel()
         invalidatePendingHide()
         suppressedQuickPasteUntilRelease = false
         suppressedPlainTextUntilRelease = false

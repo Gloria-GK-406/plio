@@ -74,7 +74,7 @@ extension LiveCardArrivalTests {
             try await waitUntil { vm.cards.count == 56 }
             let mounted = try MountedStrip(vm)
             strip = mounted
-            mounted.scroll(to: 44 * (GlassCardView.size + DeckCardStrip.spacing))
+            mounted.scroll(to: 44 * (DeckCardLayout.defaultSide + DeckCardStrip.spacing))
             let selected = vm.cards[45].id
             vm.dispatch(.selectCard(id: selected))
             try #require(mounted.offset > 10_000)

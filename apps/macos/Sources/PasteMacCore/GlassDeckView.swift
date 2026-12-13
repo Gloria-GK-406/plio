@@ -138,6 +138,7 @@ struct GlassDeckView: View {
             let width = min(preferred, 268, max(0, geometry.size.width - 28))
             let left = min(max(14, searchBarLeft), geometry.size.width - width - 14)
             SuggestionPopoverView(
+                maximumHeight: min(206, max(0, geometry.size.height - 54)),
                 suggestions: suggestions,
                 highlightedID: search.highlightedSuggestionID,
                 model: viewModel,
@@ -467,11 +468,18 @@ struct GlassDeckView: View {
         )
     }
 
+    private func cardStrip(_ page: DeckPage) -> some View {
+        GeometryReader { geometry in
+            let side = max(DeckCardLayout.sides.lowerBound, geometry.size.height - 18)
+            DeckCardStrip(viewModel: viewModel, page: page, layout: DeckCardLayout(side: side))
+        }
+    }
+
     @ViewBuilder
     private func deckContent(_ page: DeckPage) -> some View {
         let empty = viewModel.deckCards.isEmpty ? page.emptyState : .none
         ZStack {
-            DeckCardStrip(viewModel: viewModel, page: page)
+            cardStrip(page)
                 .allowsHitTesting(empty == .none)
                 .accessibilityHidden(empty != .none)
             emptyContent(page, state: empty)
@@ -582,6 +590,7 @@ private struct SearchTokenPill: View {
 }
 
 private struct SuggestionPopoverView: View {
+    let maximumHeight: CGFloat
     let suggestions: [SearchSuggestion]
     let highlightedID: String?
     let model: PanelViewModel
@@ -618,7 +627,7 @@ private struct SuggestionPopoverView: View {
                 if let highlightedID { proxy.scrollTo(highlightedID) }
             }
         }
-        .frame(height: min(206, contentHeight))
+        .frame(height: min(maximumHeight, contentHeight))
         .background { PanelGlassBackground(shape: RoundedRectangle(cornerRadius: 14, style: .continuous)) }
         .transaction { $0.animation = nil }
     }
