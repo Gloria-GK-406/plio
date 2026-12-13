@@ -62,9 +62,12 @@ impl Network for PublicNetwork {
     async fn resolve(&self, host: &str) -> Option<Vec<IpAddr>> {
         let cache = self.0.clone();
         let resolver = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
             let modified = std::fs::metadata("/etc/resolv.conf")
                 .and_then(|m| m.modified())
                 .ok();
+            #[cfg(not(unix))]
+            let modified = None;
             cache.lock().ok()?.get(Instant::now(), modified, || {
                 let mut builder = TokioResolver::builder_tokio().ok()?;
                 builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;

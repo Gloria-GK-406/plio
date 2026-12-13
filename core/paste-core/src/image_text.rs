@@ -34,7 +34,7 @@ pub(crate) fn phrase(term: &str) -> String {
 
 const INSERT: &str = "INSERT INTO image_text_fts(rowid, terms) VALUES (?,?)";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImageTextJob {
     pub id: String,
     pub blob_hash: String,

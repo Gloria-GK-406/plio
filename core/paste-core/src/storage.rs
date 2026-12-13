@@ -198,7 +198,10 @@ fn previous(db: &Connection, hash: &blake3::Hash) -> Result<Option<Previous>> {
 pub(crate) fn newest_time(db: &Connection, id: &str, now: i64) -> Result<i64> {
     let sql = "SELECT updated_at, id FROM items WHERE deleted_at IS NULL
                ORDER BY updated_at DESC, id DESC LIMIT 1";
-    let top: Option<(i64, String)> = db.query_row(sql, [], |row| row.try_into()).optional()?;
+    let top: Option<(i64, String)> = db
+        .prepare_cached(sql)?
+        .query_row([], |row| row.try_into())
+        .optional()?;
     Ok(top.map_or(now, |(ts, top_id)| {
         now.max(ts + i64::from(id <= top_id.as_str()))
     }))

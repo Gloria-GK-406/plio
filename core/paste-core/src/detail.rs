@@ -1,5 +1,5 @@
 use crate::{blob::Blobs, *};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{fs, path::Path};
 
 pub(crate) struct Stored {
@@ -11,6 +11,10 @@ pub(crate) struct Stored {
     rich: Option<String>,
 }
 impl Stored {
+    pub(crate) fn omit_rich(&mut self) {
+        self.rich = None;
+    }
+
     /// Resolve immutable blob references only after dropping the SQLite guard.
     pub(crate) fn decode(&self, blobs: &Blobs) -> Result<Snapshot> {
         decode(self, serde_json::from_str(&self.meta)?, blobs)
@@ -83,14 +87,27 @@ impl Snapshot {
     }
 }
 
+// This lookup must be self-contained. A miss is resolved from scratch under
+// the blob guard so that a concurrent sweep cannot invalidate a pending read.
+pub(crate) fn inline_text(db: &Connection, id: &str, include_rich: bool) -> Result<Option<String>> {
+    let sql = "SELECT inline_text FROM items
+               WHERE id = ? AND deleted_at IS NULL AND kind = 'text'
+               AND inline_text IS NOT NULL AND (NOT ? OR rich_payload_blob_hash IS NULL)";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![id, include_rich], |row| row.get(0))
+        .optional()?)
+}
+
 pub(crate) fn load(db: &Connection, id: &str) -> Result<Stored> {
     let sql = "SELECT meta_json, inline_text, payload_blob_hash, rich_payload_blob_hash,
                coalesce(json_extract(meta_json,'$.content_revision'),0),
                coalesce(json_extract(settings,'$.clear_generation'),0),
                thumb_blob_hash IS NOT NULL OR json_extract(meta_json,'$.no_cover_declared') IS 1
                FROM items,config WHERE items.id = ? AND deleted_at IS NULL AND config.id=1";
-    let (meta, inline, payload, rich, revision, clear_generation, cover_checked) =
-        db.query_row(sql, [id], |row| row.try_into())?;
+    let (meta, inline, payload, rich, revision, clear_generation, cover_checked) = db
+        .prepare_cached(sql)?
+        .query_row([id], |row| row.try_into())?;
     Ok(Stored {
         version: ContentVersion {
             id: id.to_owned(),
@@ -172,6 +189,83 @@ mod tests {
     }
 
     #[test]
+    fn inline_lookup_preserves_text_and_only_skips_unneeded_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        let insert = |text: &str, rich| {
+            let IngestResult::Inserted(card) = engine
+                .ingest(RawClipboardSnapshot {
+                    text: Some(text.into()),
+                    rich,
+                    ..Default::default()
+                })
+                .unwrap()
+            else {
+                panic!("missing card")
+            };
+            card.id
+        };
+        let text = "  中文\r\n📋\t正文  ";
+        let plain = insert(text, None);
+        let html = RichPayload {
+            format: RichFormat::Html,
+            data: b"<b>formatted</b>".to_vec(),
+        };
+        let formatted = insert("formatted", Some(html.clone()));
+        let color = insert("#697BF5", None);
+        {
+            let db = engine.db().unwrap();
+            assert_eq!(
+                inline_text(&db, &plain, true).unwrap().as_deref(),
+                Some(text)
+            );
+            assert_eq!(inline_text(&db, &formatted, true).unwrap(), None);
+            assert_eq!(
+                inline_text(&db, &formatted, false).unwrap().as_deref(),
+                Some("formatted")
+            );
+            assert_eq!(inline_text(&db, &color, false).unwrap(), None);
+        }
+        assert_eq!(
+            engine.load_item_detail(&formatted).unwrap(),
+            ItemDetail::Text {
+                text: "formatted".into(),
+                rich: Some(html),
+            }
+        );
+        engine.delete_item(&plain).unwrap();
+        assert!(engine.load_item_detail(&plain).is_err());
+    }
+
+    #[test]
+    fn unformatted_detail_reads_the_full_text_without_opening_the_rich_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
+        let text = "正文 📋".repeat(4096);
+        let IngestResult::Inserted(card) = engine
+            .ingest(RawClipboardSnapshot {
+                text: Some(text.clone()),
+                rich: Some(RichPayload {
+                    format: RichFormat::Html,
+                    data: b"<b>example</b>".to_vec(),
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+        else {
+            panic!("missing text card")
+        };
+        let stored = load(&engine.db().unwrap(), &card.id).unwrap();
+        let path = engine.blobs.path(stored.rich.as_deref().unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(engine.load_item_detail(&card.id).is_err());
+        assert_eq!(
+            engine.load_item_detail_without_rich(&card.id).unwrap(),
+            ItemDetail::Text { text, rich: None }
+        );
+    }
+
+    #[test]
     fn slow_file_probe_allows_capture_and_query_on_same_handle() {
         let dir = tempfile::tempdir().unwrap();
         let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
@@ -189,7 +283,7 @@ mod tests {
             let (started, probing) = mpsc::channel();
             let (release, wait) = mpsc::channel();
             let reader = scope.spawn(|| {
-                engine.load_detail_with_probe(&card.id, move |_| {
+                engine.load_detail_with_probe(&card.id, true, move |_| {
                     started.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(3)).unwrap();
                     Ok(false)

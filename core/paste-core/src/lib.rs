@@ -242,13 +242,14 @@ impl PasteEngine {
             let tx = db.transaction()?;
             let now = now()?;
             let mut changed = 0;
+            let mut update = tx.prepare_cached(
+                "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
+            )?;
             for id in ids.iter().rev() {
                 let stamp = storage::newest_time(&tx, id, now)?;
-                changed += tx.execute(
-                    "UPDATE items SET updated_at=? WHERE id=? AND deleted_at IS NULL",
-                    params![stamp, id],
-                )?;
+                changed += update.execute(params![stamp, id])?;
             }
+            drop(update);
             tx.commit()?;
             changed
         };
@@ -260,17 +261,30 @@ impl PasteEngine {
 
     /// Returned paths are owned by the history and may be removed after deletion and GC.
     pub fn load_item_detail(&self, id: &str) -> Result<ItemDetail> {
-        self.load_detail_with_probe(id, Path::try_exists)
+        self.load_detail_with_probe(id, true, Path::try_exists)
+    }
+
+    /// Skip opening the optional RTF/HTML blob when only unformatted text
+    /// is needed. Other item kinds retain their usual detail and file checks.
+    pub fn load_item_detail_without_rich(&self, id: &str) -> Result<ItemDetail> {
+        self.load_detail_with_probe(id, false, Path::try_exists)
     }
 
     fn load_detail_with_probe(
         &self,
         id: &str,
+        include_rich: bool,
         probe: impl Fn(&Path) -> std::io::Result<bool>,
     ) -> Result<ItemDetail> {
+        if let Some(text) = detail::inline_text(&*self.db()?, id, include_rich)? {
+            return Ok(ItemDetail::Text { text, rich: None });
+        }
         let snapshot = {
             let _access = self.blobs.access()?;
-            let stored = detail::load(&*self.db()?, id)?;
+            let mut stored = detail::load(&*self.db()?, id)?;
+            if !include_rich {
+                stored.omit_rich();
+            }
             stored.decode(&self.blobs)?
         };
         snapshot.resolve(probe)
