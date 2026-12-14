@@ -18,7 +18,7 @@ try {
     $options = @('--screenshots', (Join-Path $root 'dist\windows-evidence'))
     if (-not $SkipBundle) {
         & (Join-Path $PSScriptRoot 'build-windows-app.ps1')
-        $options += @('--bundle', (Join-Path $root 'dist\windows\Paste.exe'))
+        $options += @('--bundle', (Join-Path $root 'dist\windows\Plio.exe'))
     }
     dotnet run --project $tests -c Release --no-build -- @options
     if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed.' }

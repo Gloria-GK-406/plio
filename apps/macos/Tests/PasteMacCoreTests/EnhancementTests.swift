@@ -107,7 +107,7 @@ import Testing
     defer { coordinator.stop() }
     let existingWindows = NSApp.windows
     coordinator.onShowSettings()
-    let first = try #require(NSApp.windows.first { $0.title == "Paste 设置" && !existingWindows.contains($0) })
+    let first = try #require(NSApp.windows.first { $0.title == "Plio 设置" && !existingWindows.contains($0) })
     try await waitUntil { first.isVisible }
     first.contentView?.layoutSubtreeIfNeeded()
     func pressW(_ modifiers: NSEvent.ModifierFlags, characters: String) throws -> Bool {

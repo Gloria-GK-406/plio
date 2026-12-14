@@ -11,8 +11,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Paste.ico</ApplicationIcon>
     <Version>0.1.0</Version>
-    <Product>Paste</Product>
-    <Description>Paste 剪贴板历史</Description>
+    <AssemblyName>Plio</AssemblyName>
+    <RootNamespace>Paste</RootNamespace>
+    <Product>Plio</Product>
+    <Description>Plio 剪贴板历史</Description>
     <WorkspaceRoot>$(MSBuildThisFileDirectory)..\..\..</WorkspaceRoot>
     <CargoOutput Condition="'$(CARGO_TARGET_DIR)' == ''">$(WorkspaceRoot)\target</CargoOutput>
     <CargoOutput Condition="'$(CARGO_TARGET_DIR)' != ''">$(CARGO_TARGET_DIR)</CargoOutput>

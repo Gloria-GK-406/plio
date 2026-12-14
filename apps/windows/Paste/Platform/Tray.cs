@@ -17,7 +17,7 @@ internal sealed class Tray : IDisposable
     public Tray(DesktopHost host)
     {
         this.host = host;
-        var resource = Application.GetResourceStream(new Uri("pack://application:,,,/Paste;component/Assets/Paste.ico"));
+        var resource = Application.GetResourceStream(new Uri("pack://application:,,,/Plio;component/Assets/Paste.ico"));
         icon = new Icon(resource.Stream, 32, 32);
         pausedIcon = PauseIcon();
         item = new Forms.NotifyIcon { Icon = icon, Visible = true };
@@ -58,7 +58,7 @@ internal sealed class Tray : IDisposable
     {
         var paused = host.State.Paused;
         item.Icon = paused ? pausedIcon : icon;
-        item.Text = paused ? "Paste · 已暂停记录" : $"Paste · {host.HistoryKeys} 打开剪贴板历史";
+        item.Text = paused ? "Plio · 已暂停记录" : $"Plio · {host.HistoryKeys} 打开剪贴板历史";
         if (activeMenu != null) activeMenu.IsOpen = false;
     }
 
@@ -94,14 +94,14 @@ internal sealed class Tray : IDisposable
             menu.Items.Add(command);
         }
         Add("history", Appearance.ActionItem("打开剪贴板历史", () => host.ShowPanel(target), host.HistoryKeys));
-        Add("stack", Appearance.ActionItem(host.Stack.Running ? "暂停 Paste Stack" : host.Stack.Open ? "继续 Paste Stack" : "启动 Paste Stack",
+        Add("stack", Appearance.ActionItem(host.Stack.Running ? "暂停 Plio Stack" : host.Stack.Open ? "继续 Plio Stack" : "启动 Plio Stack",
             host.ToggleStack, host.StackKeys));
         menu.Items.Add(new Separator());
         Add(host.State.Paused ? "resume" : "pause", Menus.Recording(host));
         Add("trash", Appearance.ActionItem("清空全部历史…", host.ConfirmClear));
         Add("settings", Appearance.ActionItem("打开设置…", host.ShowSettings));
         menu.Items.Add(new Separator());
-        Add("exit", Appearance.ActionItem("退出 Paste", () => Application.Current.Shutdown()));
+        Add("exit", Appearance.ActionItem("退出 Plio", () => Application.Current.Shutdown()));
 
         activeMenu = menu;
         owner.Deactivated += (_, _) => menu.IsOpen = false;
@@ -129,7 +129,7 @@ internal sealed class Tray : IDisposable
 internal static class LoginItem
 {
     private const string Path = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string Name = "Paste";
+    private const string Name = "Plio";
     public static string? Current()
     {
         using var key = Registry.CurrentUser.OpenSubKey(Path);

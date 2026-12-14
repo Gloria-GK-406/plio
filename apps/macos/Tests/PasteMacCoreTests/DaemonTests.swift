@@ -167,11 +167,14 @@ extension LiveCardArrivalTests {
 }
 
 @Test func dataDirectoryAndShortcuts() throws {
-    let args = ["PasteApp", "--data-dir", "/tmp/arg"]
-    #expect(try DataDirectory.resolve(arguments: args, environment: ["PASTE_DATA_DIR": "/tmp/env"]).path == "/tmp/arg")
-    #expect(try DataDirectory.resolve(arguments: [], environment: ["PASTE_DATA_DIR": "/tmp/env"]).path == "/tmp/env")
-    #expect(try DataDirectory.resolve(arguments: [], environment: [:]).path.hasSuffix("/Library/Application Support/Paste"))
-    #expect(throws: (any Error).self) { try DataDirectory.resolve(arguments: ["PasteApp", "--data-dir"], environment: [:]) }
+    let args = ["Plio", "--data-dir", "/tmp/arg"]
+    let environment = ["PLIO_DATA_DIR": "/tmp/env"]
+    #expect(try DataDirectory.resolve(arguments: args, environment: environment).path == "/tmp/arg")
+    #expect(try DataDirectory.resolve(arguments: [], environment: environment).path == "/tmp/env")
+    let defaultURL = URL.applicationSupportDirectory.appendingPathComponent("Plio", isDirectory: true)
+    #expect(try DataDirectory.resolve(arguments: [], environment: [:]) == defaultURL)
+    #expect(try DataDirectory.resolve(arguments: [], environment: ["PASTE_DATA_DIR": "/tmp/legacy"]) == defaultURL)
+    #expect(throws: (any Error).self) { try DataDirectory.resolve(arguments: ["Plio", "--data-dir"], environment: [:]) }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let id = try DataDirectory.deviceID(in: dir)

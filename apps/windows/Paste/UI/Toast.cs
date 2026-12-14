@@ -15,7 +15,7 @@ internal sealed class Toast : Window
 
     public Toast()
     {
-        Title = "Paste";
+        Title = "Plio";
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         ShowActivated = ShowInTaskbar = false;

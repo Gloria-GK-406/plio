@@ -5,10 +5,10 @@
 先按 [桌面验收说明](../SKILL.md) 构建并自检。在解锁的 macOS 桌面从仓库根目录运行以下命令。需要启用 ABC 和简体拼音输入源。
 
 ```sh
-PASTE_VERIFY_PINBOARDS=1 .agents/skills/verify-paste/scripts/verify paste
+PLIO_VERIFY_PINBOARDS=1 .agents/skills/verify-plio/scripts/verify paste
 ```
 
-单测某一条时，在命令前加 `PASTE_VERIFY_CASE=E2E-15` 等编号。使用已获授权的图形驱动时可运行 `.agents/skills/verify-paste/scripts/desktop-driver pinboards`。所有动作仅针对隔离的测试库、独立目标应用和合成样本。
+单测某一条时，在命令前加 `PLIO_VERIFY_CASE=E2E-15` 等编号。使用已获授权的图形驱动时可运行 `.agents/skills/verify-plio/scripts/desktop-driver pinboards`。所有动作仅针对隔离的测试库、独立目标应用和合成样本。
 
 ## 通过标准
 

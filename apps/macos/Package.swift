@@ -4,10 +4,10 @@ import PackageDescription
 
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let package = Package(
-    name: "Paste",
+    name: "Plio",
     platforms: [.macOS("26.0")],
     products: [
-        .executable(name: "PasteApp", targets: ["PasteApp"]),
+        .executable(name: "Plio", targets: ["PasteApp"]),
         .library(name: "PasteMacCore", targets: ["PasteMacCore"]),
         .library(name: "PasteCoreBridge", targets: ["PasteCoreBridge"])
     ],

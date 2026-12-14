@@ -542,7 +542,7 @@ struct GlassCardView: View {
         if card.kind != .image {
             menu.addItem(menuItem("粘贴为纯文本") { model.pasteCard(id: card.id, plainText: true) })
         }
-        menu.addItem(menuItem("加入 Paste Stack") { model.addToStack(cardID: card.id) })
+        menu.addItem(menuItem("加入 Plio Stack") { model.addToStack(cardID: card.id) })
         menu.addItem(menuItem("预览") { model.dispatch(.requestPreview(cardID: card.id)) })
         if card.kind == .link { menu.addItem(menuItem("在浏览器中打开") { model.openLink(cardID: card.id) }) }
         if card.kind == .files { menu.addItem(menuItem("在 Finder 中显示") { model.revealInFinder(cardID: card.id) }) }

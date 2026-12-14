@@ -5,12 +5,12 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $dist = Join-Path $root 'dist\windows'
 $stage = Join-Path $dist ('.publish-' + [Guid]::NewGuid().ToString('N'))
-$final = Join-Path $dist 'Paste.exe'
+$final = Join-Path $dist 'Plio.exe'
 
 Push-Location -LiteralPath $root
 try {
     if (-not [Environment]::Is64BitOperatingSystem -or $env:OS -ne 'Windows_NT') {
-        throw 'Build Paste on 64-bit Windows.'
+        throw 'Build Plio on 64-bit Windows.'
     }
     foreach ($command in 'cargo', 'rustc', 'dotnet') {
         if (-not (Get-Command $command -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -32,7 +32,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)." }
 
     # Only replace the last successful build once the self-contained EXE exists.
-    $built = Join-Path $stage 'Paste.exe'
+    $built = Join-Path $stage 'Plio.exe'
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'No executable was published.' }
     if (Test-Path -LiteralPath $final -PathType Leaf) {
         [IO.File]::Replace($built, $final, (Join-Path $stage 'previous.exe'))

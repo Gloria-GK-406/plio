@@ -10,13 +10,13 @@ case "$mode" in
     *) echo "Usage: $0 {doctor|capture|paste|fallback|manual}" >&2; exit 2 ;;
 esac
 
-app="$repo/dist/Paste.app"
-evidence=$(mktemp -d /tmp/verify-paste.XXXXXXXX)
-scratch=$(mktemp -d /tmp/verify-paste-private.XXXXXXXX)
+app="$repo/dist/Plio.app"
+evidence=$(mktemp -d /tmp/verify-plio.XXXXXXXX)
+scratch=$(mktemp -d /tmp/verify-plio-private.XXXXXXXX)
 helper="$scratch/Desktop"
 backup="$scratch/clipboard.plist"
 data=
-paste_pid=
+plio_pid=
 target_a=
 target_b=
 blank_pid=
@@ -53,7 +53,7 @@ cleanup() {
     {
         if [[ -z "$target_a" && -s "$scratch/A/pid" ]]; then target_a=$(cat "$scratch/A/pid"); fi
         if [[ -z "$target_b" && -s "$scratch/B/pid" ]]; then target_b=$(cat "$scratch/B/pid"); fi
-        stop "$paste_pid" || failed=1
+        stop "$plio_pid" || failed=1
         stop "$target_a" || failed=1
         stop "$target_b" || failed=1
         stop "$blank_pid" || failed=1
@@ -68,7 +68,7 @@ cleanup() {
         if [[ "$owns_board" == 1 ]]; then
             "$helper" restore "$backup" || failed=1
         fi
-        if [[ -s "$evidence/target-B.jsonl" && -f "$scratch/paste-verify-fixture.png" ]]; then
+        if [[ -s "$evidence/target-B.jsonl" && -f "$scratch/plio-verify-fixture.png" ]]; then
             cleanup_exports || failed=1
         fi
         if [[ "$failed" == 0 ]]; then
@@ -87,7 +87,7 @@ cleanup() {
 }
 
 cleanup_exports() {
-    /usr/bin/python3 - "$evidence/target-B.jsonl" "$scratch/paste-verify-fixture.png" <<'PY'
+    /usr/bin/python3 - "$evidence/target-B.jsonl" "$scratch/plio-verify-fixture.png" <<'PY'
 import json
 import sys
 import uuid
@@ -123,7 +123,7 @@ export TMPDIR="$scratch/tmp/"
 /usr/bin/codesign --verify --strict --verbose "$app" >"$evidence/signature.log" 2>&1
 {
     /usr/bin/git -C "$repo" rev-parse HEAD
-    /usr/bin/shasum -a 256 "$app/Contents/MacOS/PasteApp"
+    /usr/bin/shasum -a 256 "$app/Contents/MacOS/Plio"
     /usr/bin/sw_vers
 } >"$evidence/build.log"
 "$helper" doctor | tee "$evidence/preflight.log"
@@ -146,20 +146,20 @@ if [[ "$mode" == paste || "$mode" == fallback ]]; then
     if [[ "$mode" == fallback ]]; then
         # A dedicated unsigned-by-the-development-identity copy exercises denial without
         # changing the installed app's Accessibility grant or the driver's HID grant.
-        launch_app="$scratch/PasteDenied.app"
+        launch_app="$scratch/PlioDenied.app"
         /usr/bin/ditto "$app" "$launch_app"
-        /usr/bin/plutil -replace CFBundleIdentifier -string local.verify-paste.denied "$launch_app/Contents/Info.plist"
+        /usr/bin/plutil -replace CFBundleIdentifier -string local.verify-plio.denied "$launch_app/Contents/Info.plist"
         /usr/bin/codesign --force --sign - "$launch_app"
         /usr/bin/codesign --verify --strict "$launch_app"
         /usr/bin/codesign --display --verbose=2 "$launch_app" 2>"$evidence/denied-signature.log"
     fi
-    paste_pid=$("$helper" launch-paste "$launch_app" "$data")
-    /bin/ps -ww -o command= -p "$paste_pid" >"$evidence/paste-command.log"
+    plio_pid=$("$helper" launch-plio "$launch_app" "$data")
+    /bin/ps -ww -o command= -p "$plio_pid" >"$evidence/plio-command.log"
 else
-    "$app/Contents/MacOS/PasteApp" --data-dir "$data" >"$evidence/paste.log" 2>&1 &
-    paste_pid=$!
+    "$app/Contents/MacOS/Plio" --data-dir "$data" >"$evidence/plio.log" 2>&1 &
+    plio_pid=$!
 fi
-printf '%s\n' "$paste_pid" >"$evidence/paste.pid"
+printf '%s\n' "$plio_pid" >"$evidence/plio.pid"
 db="$data/paste.sqlite3"
 
 sql() {
@@ -174,7 +174,7 @@ expect_sql() {
             printf 'PASS %s => %s\n' "$query" "$actual" | tee -a "$evidence/history.log"
             return 0
         fi
-        kill -0 "$paste_pid" 2>/dev/null || break
+        kill -0 "$plio_pid" 2>/dev/null || break
         sleep 0.15
     done
     printf 'FAIL %s => %s (expected %s)\n' "$query" "$actual" "$expected" | tee -a "$evidence/history.log"
@@ -183,7 +183,7 @@ expect_sql() {
 
 expect_sql 'SELECT COUNT(*) FROM config' 1
 expect_sql 'SELECT COUNT(*) FROM items' 0
-"$helper" doctor "$paste_pid" | tee "$evidence/doctor.log"
+"$helper" doctor "$plio_pid" | tee "$evidence/doctor.log"
 "$helper" input-sources >"$evidence/input-sources.log"
 if [[ "$mode" == paste || "$mode" == fallback ]]; then
     original_input=$(sed -n 's/^current=//p' "$evidence/input-sources.log")
@@ -195,9 +195,9 @@ blank_pid=$!
 sleep 2
 {
     printf 'process\tpid\tphys_footprint_bytes\tRSS_KiB\n'
-    for role in Paste AppKit; do
-        pid="$paste_pid"
-        [[ "$role" == Paste ]] || pid="$blank_pid"
+    for role in Plio AppKit; do
+        pid="$plio_pid"
+        [[ "$role" == Plio ]] || pid="$blank_pid"
         bytes=$("$helper" memory "$pid")
         rss=$(/bin/ps -o rss= -p "$pid" | tr -d '[:space:]')
         [[ -n "$rss" ]]
@@ -216,7 +216,7 @@ for pair in 'A:CopySource' 'B:PasteTarget'; do
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.verify-paste.$role</string>
+<key>CFBundleIdentifier</key><string>local.verify-plio.$role</string>
 <key>CFBundleExecutable</key><string>Desktop</string>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundleDisplayName</key><string>$name</string>
@@ -267,20 +267,20 @@ PY
 }
 
 capture() {
-    local file="$scratch/paste-verify-fixture.txt" image="$scratch/paste-verify-fixture.png" row
-    target A copy 'paste verify alpha'
-    expect_sql "SELECT kind || '|' || source_app_name FROM items WHERE inline_text='paste verify alpha'" 'text|CopySource'
-    row=$(sql "SELECT id FROM items WHERE inline_text='paste verify alpha'")
-    target A copy 'paste verify beta'
-    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify beta'" 1
-    target B copy 'paste verify alpha'
+    local file="$scratch/plio-verify-fixture.txt" image="$scratch/plio-verify-fixture.png" row
+    target A copy 'plio verify alpha'
+    expect_sql "SELECT kind || '|' || source_app_name FROM items WHERE inline_text='plio verify alpha'" 'text|CopySource'
+    row=$(sql "SELECT id FROM items WHERE inline_text='plio verify alpha'")
+    target A copy 'plio verify beta'
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='plio verify beta'" 1
+    target B copy 'plio verify alpha'
     expect_sql "SELECT id || '|' || source_app_name FROM items ORDER BY updated_at DESC,id DESC LIMIT 1" "$row|PasteTarget"
-    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify alpha'" 1
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='plio verify alpha'" 1
     target B copy '#2794D1'
     expect_sql "SELECT count(*) FROM items WHERE kind='color'" 1
     target B plain 'https://example.org/'
     expect_sql "SELECT count(*) FROM items WHERE kind='link'" 1
-    printf 'independent Paste E2E file\n' >"$file"
+    printf 'independent Plio E2E file\n' >"$file"
     target B file "$file"
     expect_sql "SELECT count(*) FROM items WHERE kind='files'" 1
     /usr/bin/python3 - "$image" <<'PY'
@@ -304,12 +304,12 @@ PY
     /usr/bin/sqlite3 -readonly -json "$db" "SELECT id,meta_json FROM items WHERE kind='link'" >"$evidence/link-observation.json"
 }
 
-if [[ "$mode" != paste || "${PASTE_VERIFY_CASE:-}" != E2E-04-delete ]]; then
+if [[ "$mode" != paste || "${PLIO_VERIFY_CASE:-}" != E2E-04-delete ]]; then
     capture
 fi
-if [[ "$mode" == paste && "${PASTE_VERIFY_PINBOARDS:-0}" == 1 ]]; then
-    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
-    PASTE_VERIFY_IN_SESSION=1 source "$scripts/pinboards"
+if [[ "$mode" == paste && "${PLIO_VERIFY_PINBOARDS:-0}" == 1 ]]; then
+    PLIO_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    PLIO_VERIFY_IN_SESSION=1 source "$scripts/pinboards"
     run_case E2E-13 board_manage
     run_case E2E-14 board_drag_and_paste
     run_case E2E-15 board_navigation
@@ -317,8 +317,8 @@ if [[ "$mode" == paste && "${PASTE_VERIFY_PINBOARDS:-0}" == 1 ]]; then
     run_case E2E-17 board_lifetime
     run_case E2E-19 board_multiselect
     check_case_count 6
-elif [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
-    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+elif [[ "$mode" == paste && "${PLIO_VERIFY_JOURNEYS:-0}" == 1 ]]; then
+    PLIO_VERIFY_IN_SESSION=1 source "$scripts/journeys"
     run_case E2E-01-render render_cards
     run_case E2E-04-preview-delete preview_delete
     run_case E2E-04-delete soft_delete
@@ -335,21 +335,21 @@ elif [[ "$mode" == paste && "${PASTE_VERIFY_JOURNEYS:-0}" == 1 ]]; then
     check_case_count 13
 elif [[ "$mode" == paste ]]; then
     paste_route() {
-        local route="$1" decoy="paste verify newer $1"
+        local route="$1" decoy="plio verify newer $1"
         local history='SELECT id,inline_text,created_at,updated_at,source_app_id,source_app_name FROM items WHERE deleted_at IS NULL ORDER BY updated_at DESC,id DESC'
         local newest='SELECT inline_text FROM items ORDER BY updated_at DESC,id DESC LIMIT 1'
-        if "$helper" visible "$paste_pid" yes; then
+        if "$helper" visible "$plio_pid" yes; then
             "$helper" key 9 cmd shift
             sleep 0.25
-            "$helper" visible "$paste_pid" no
+            "$helper" visible "$plio_pid" no
         fi
-        target B copy 'paste verify rich entry'
-        expect_sql "$newest" 'paste verify rich entry'
+        target B copy 'plio verify rich entry'
+        expect_sql "$newest" 'plio verify rich entry'
         target B copy "$decoy"
         expect_sql "$newest" "$decoy"
         "$helper" input-select com.apple.keylayout.ABC
         target B focus
-        "$helper" show "$paste_pid" "$target_b" | tee -a "$evidence/hotkey.log"
+        "$helper" show "$plio_pid" "$target_b" | tee -a "$evidence/hotkey.log"
         sleep 0.35
         "$helper" frontmost >"$evidence/frontmost-before-$route.log"
         "$helper" board-types >"$evidence/board-before-$route.log"
@@ -362,10 +362,10 @@ elif [[ "$mode" == paste ]]; then
         esac
         sleep 0.65
         "$helper" frontmost >"$evidence/frontmost-after-$route.log"
-        "$helper" ax "$paste_pid" >"$evidence/ax-after-$route.log"
-        "$helper" windows "$paste_pid" >"$evidence/windows-after-$route.json"
+        "$helper" ax "$plio_pid" >"$evidence/ax-after-$route.log"
+        "$helper" windows "$plio_pid" >"$evidence/windows-after-$route.json"
         "$helper" board-types >"$evidence/board-after-$route.log"
-        "$helper" visible "$paste_pid" no
+        "$helper" visible "$plio_pid" no
         /usr/bin/sqlite3 -readonly -json "$db" "$history" >"$evidence/history-after-$route.json"
         /usr/bin/python3 - "$evidence" "$route" <<'PY'
 import json
@@ -378,14 +378,14 @@ focus = max(i for i, entry in enumerate(entries) if entry["event"] == "focus")
 pastes = [entry for entry in entries[focus + 1:] if entry["event"] == "paste"]
 assert len(pastes) == 1, (route, "真实 NSTextView paste 回调次数应为 1", pastes)
 e = pastes[0]
-assert e["text"] == "paste verify rich entry", (route, e)
+assert e["text"] == "plio verify rich entry", (route, e)
 assert e["bold"] == (route != "plain"), (route, e)
 assert ("public.rtf" in e["types"]) == (route != "plain"), (route, e)
 print(route, e)
 before = json.loads((directory / f"history-before-{route}.json").read_text())
 after = json.loads((directory / f"history-after-{route}.json").read_text())
 original, promoted = before[1], after[0]
-assert original["inline_text"] == "paste verify rich entry", original
+assert original["inline_text"] == "plio verify rich entry", original
 assert promoted["updated_at"] > original["updated_at"], (original, promoted)
 assert {**original, "updated_at": promoted["updated_at"]} == promoted, (original, promoted)
 assert [before[0], *before[2:]] == after[1:], (before, after)
@@ -396,13 +396,13 @@ PY
             return 1
         fi
     }
-    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    PLIO_VERIFY_IN_SESSION=1 source "$scripts/journeys"
     for route in enter plain quick; do
         run_case "E2E-03-$route" paste_route "$route"
     done
     for slot in 9 8 7 6 5 4 3 2 1; do
-        target B copy "paste verify slot $slot"
-        expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify slot $slot'" 1
+        target B copy "plio verify slot $slot"
+        expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify slot $slot'" 1
     done
     codes=(18 19 20 21 23 22 26 28 25)
     for slot in 1 2 3 4 5 6 7 8 9; do
@@ -426,23 +426,23 @@ PY
         }
     ' "$evidence/hotkey.log"
 elif [[ "$mode" == fallback ]]; then
-    PASTE_VERIFY_IN_SESSION=1 source "$scripts/journeys"
+    PLIO_VERIFY_IN_SESSION=1 source "$scripts/journeys"
     menu_item '打开设置…'
     snapshot_ax fallback-settings '权限'
-    "$helper" press "$paste_pid" AXButton '权限'
+    "$helper" press "$plio_pid" AXButton '权限'
     sleep 0.26
-    "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"
+    "$helper" ax "$plio_pid" >"$evidence/fallback-permission-status.log"
     grep -Fq 'AXButton | 授权…' "$evidence/fallback-permission-status.log"
-    "$helper" close-window "$paste_pid" 'Paste 设置'
-    target B copy 'paste verify permission fallback'
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify permission fallback'" 1
+    "$helper" close-window "$plio_pid" 'Plio 设置'
+    target B copy 'plio verify permission fallback'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify permission fallback'" 1
     target B focus
     "$helper" input-select com.apple.keylayout.ABC
     baseline=$(sql 'SELECT count(*) FROM items')
-    "$helper" show "$paste_pid" "$target_b" | tee "$evidence/hotkey.log"
+    "$helper" show "$plio_pid" "$target_b" | tee "$evidence/hotkey.log"
     sleep 0.35
-    "$helper" ax "$paste_pid" >"$evidence/ax-before-enter.log"
-    card_point=$("$helper" point "$paste_pid" AXStaticText 'paste verify permission fallback')
+    "$helper" ax "$plio_pid" >"$evidence/ax-before-enter.log"
+    card_point=$("$helper" point "$plio_pid" AXStaticText 'plio verify permission fallback')
     printf '%s\n' "$card_point" >"$evidence/selected-card-point.log"
     read -r card_x card_y <<< "$card_point"
     "$helper" click "$card_x" "$card_y"
@@ -450,35 +450,35 @@ elif [[ "$mode" == fallback ]]; then
     "$helper" watch-key 36 >"$evidence/clipboard-watch-fallback.log"
     sleep 0.15
     "$helper" ax "$target_b" >"$evidence/ax-target-after-enter.log"
-    "$helper" windows "$paste_pid" >"$evidence/windows-fallback.json"
-    "$helper" ax "$paste_pid" >"$evidence/ax-fallback.log"
+    "$helper" windows "$plio_pid" >"$evidence/windows-fallback.json"
+    "$helper" ax "$plio_pid" >"$evidence/ax-fallback.log"
     "$helper" board-types >"$evidence/board-fallback.log"
-    if "$helper" visible "$paste_pid" yes; then
-        "$helper" point "$paste_pid" AXStaticText 'paste verify permission fallback' > "$evidence/selected-card-point.log"
+    if "$helper" visible "$plio_pid" yes; then
+        "$helper" point "$plio_pid" AXStaticText 'plio verify permission fallback' > "$evidence/selected-card-point.log"
         read -r card_x card_y < "$evidence/selected-card-point.log"
         "$helper" click "$card_x" "$card_y"
         sleep 0.2
         "$helper" key 36
         sleep 0.3
-        "$helper" windows "$paste_pid" >"$evidence/windows-after-click-enter.json"
+        "$helper" windows "$plio_pid" >"$evidence/windows-after-click-enter.json"
         "$helper" board-types >"$evidence/board-after-click-enter.log"
-        "$helper" ax "$paste_pid" >"$evidence/ax-after-click-enter.log"
+        "$helper" ax "$plio_pid" >"$evidence/ax-after-click-enter.log"
     fi
     grep -Fq 'com.paste.app.self-origin' "$evidence/clipboard-watch-fallback.log" "$evidence/board-fallback.log"
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
     expect_sql 'SELECT count(*) FROM items' "$baseline"
     if grep -q '"event":"paste"' "$evidence/target-B.jsonl"; then
-        echo '收到自动粘贴，Paste 未处于未授权降级分支' >&2
+        echo '收到自动粘贴，Plio 未处于未授权降级分支' >&2
         exit 1
     fi
     grep -Fq '开启自动粘贴' "$evidence/ax-fallback.log"
-    "$helper" press "$paste_pid" AXButton '开启自动粘贴'
+    "$helper" press "$plio_pid" AXButton '开启自动粘贴'
     sleep 0.5
     "$helper" frontmost | tee "$evidence/fallback-settings-frontmost.log" | grep -Fq 'com.apple.systempreferences'
 elif [[ "$mode" == manual ]]; then
-    export PASTE_VERIFY_DESKTOP="$helper" PASTE_VERIFY_PID="$paste_pid" PASTE_VERIFY_TARGET="$target_b"
-    export PASTE_VERIFY_DB="$db" PASTE_VERIFY_EVIDENCE="$evidence"
-    echo '已装载五类卡片。退出此 shell 会触发清理。只在本次 Paste、CopySource、PasteTarget 内操作。'
+    export PLIO_VERIFY_DESKTOP="$helper" PLIO_VERIFY_PID="$plio_pid" PLIO_VERIFY_TARGET="$target_b"
+    export PLIO_VERIFY_DB="$db" PLIO_VERIFY_EVIDENCE="$evidence"
+    echo '已装载五类卡片。退出此 shell 会触发清理。只在本次 Plio、CopySource、PasteTarget 内操作。'
     /bin/bash --noprofile --norc -i
 fi
 awk 'NR == 2 { exit ($3 >= 35000000) }' "$evidence/memory.tsv"

@@ -1,12 +1,12 @@
-# Paste 功能验证地图
+# Plio 功能验证地图
 
 ## 基线前置条件
 
-从仓库根目录运行 [verify-paste](../SKILL.md)。每轮使用签名的 `dist/Paste.app`、独立空历史、独立临时目录和合成样本。桌面保持解锁。需要真实自动粘贴时应同时验证驱动投递权限和 Paste 的辅助功能授权。
+从仓库根目录运行 [verify-plio](../SKILL.md)。每轮使用签名的 `dist/Plio.app`、独立空历史、独立临时目录和合成样本。桌面保持解锁。需要真实自动粘贴时应同时验证驱动投递权限和 Plio 的辅助功能授权。
 
 ## 驱动约定
 
-默认使用 `.agents/skills/verify-paste/scripts/verify manual` 内准备的 CopySource 和 PasteTarget。手动键鼠操作只针对本次测试窗口。通过功能名、菜单项、可访问性标签或当前窗口坐标定位。截图前关闭个人窗口覆盖，使用应用专属的窗口截图。交互 shell 中可以运行 `sqlite3 -readonly -json "$PASTE_VERIFY_DB" 'SELECT id,kind,preview_text,source_app_name,updated_at,deleted_at FROM items ORDER BY updated_at DESC,id DESC'` 生成证据。
+默认使用 `.agents/skills/verify-plio/scripts/verify manual` 内准备的 CopySource 和 PasteTarget。手动键鼠操作只针对本次测试窗口。通过功能名、菜单项、可访问性标签或当前窗口坐标定位。截图前关闭个人窗口覆盖，使用应用专属的窗口截图。交互 shell 中可以运行 `sqlite3 -readonly -json "$PLIO_VERIFY_DB" 'SELECT id,kind,preview_text,source_app_name,updated_at,deleted_at FROM items ORDER BY updated_at DESC,id DESC'` 生成证据。
 
 ## 留证与跳过上报规范
 
@@ -25,5 +25,5 @@
 - [资源、清理与硬件体验](resources.md) E2E-12
 - [分组、手工排序、标题、清理与多选](pinboards.md) E2E-13 至 E2E-17、E2E-19
 - [搜索图片中的文字](image-text.md) E2E-18
-- [Paste Stack 逐条粘贴](paste-stack.md) E2E-20
+- [Plio Stack 逐条粘贴](paste-stack.md) E2E-20
 - [编辑卡片内容](edit-content.md) E2E-22

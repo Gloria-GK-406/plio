@@ -2,7 +2,7 @@
 
 ## E2E-18 本机识别和图片搜索
 
-使用 [verify-paste](../SKILL.md) 的隔离桌面、独立目录与合成素材。先确认没有其他 Paste 实例。样图可以使用 2560 × 1440 的 PNG，在白底上用清晰的黑字写入「审批记录」「预算」和「JUNIPER 7916」。记录原图的字节数和摘要。
+使用 [verify-plio](../SKILL.md) 的隔离桌面、独立目录与合成素材。先确认没有其他 Plio 实例。样图可以使用 2560 × 1440 的 PNG，在白底上用清晰的黑字写入「审批记录」「预算」和「JUNIPER 7916」。记录原图的字节数和摘要。
 
 ## 用户入口
 
@@ -23,7 +23,7 @@
 在验证会话的隔离库中执行以下查询。记录识别状态和原图信息即可，无需导出识别文字。
 
 ```sh
-sqlite3 -readonly "$PASTE_VERIFY_DB" "
+sqlite3 -readonly "$PLIO_VERIFY_DB" "
   SELECT coalesce(json_extract(settings,'$.image_text_search'),0) FROM config;
   SELECT id,preview_text,updated_at,image_text_state FROM items
     WHERE kind='image' AND deleted_at IS NULL ORDER BY updated_at DESC;

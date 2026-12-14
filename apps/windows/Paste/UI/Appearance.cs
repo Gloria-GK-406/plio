@@ -31,7 +31,7 @@ internal static class Appearance
     // WPF's URI loader picks the first (16 px) icon even on a scaled display.
     private static readonly Lazy<BitmapSource> logo = new(() =>
     {
-        using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/Paste;component/Assets/Paste.ico")).Stream;
+        using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/Plio;component/Assets/Paste.ico")).Stream;
         var decoder = new IconBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         return decoder.Frames.MaxBy(frame => frame.PixelWidth)!;
     });

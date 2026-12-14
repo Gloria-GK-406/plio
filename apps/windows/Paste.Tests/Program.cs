@@ -77,6 +77,9 @@ internal static partial class Program
             args.Contains("--preview-ui") || args.Contains("--stack-ui") ||
             args.Contains("--editor-ui") || args.Contains("--resize-ui")) { DesktopChecks(args); return; }
         using var folder = new Scratch();
+        using (var previous = new Engine(Path.Combine(folder.Path, "Paste")))
+            Check(App.DefaultDirectory(folder.Path) == Path.Combine(folder.Path, "Plio"),
+                "default directory stays Plio even when an old Paste database exists");
         using var engine = new Engine(folder.Path);
         engine.Save(new { link_previews = false });
         using var keys = new Hotkeys();

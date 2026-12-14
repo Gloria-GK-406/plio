@@ -8,7 +8,7 @@ private final class StackPanel: NSPanel {
 
     init(shared: Bool) {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        title = "Paste Stack"
+        title = "Plio Stack"
         setAccessibilityLabel(title)
         backgroundColor = .clear
         isOpaque = false

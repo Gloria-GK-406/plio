@@ -2,6 +2,6 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ThemeMode="System" ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
-        <ResourceDictionary Source="/Paste;component/UI/Styles.xaml"/>
+        <ResourceDictionary Source="/Plio;component/UI/Styles.xaml"/>
     </Application.Resources>
 </Application>

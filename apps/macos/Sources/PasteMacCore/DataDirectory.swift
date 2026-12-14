@@ -9,10 +9,10 @@ public enum DataDirectory {
             guard let value = arguments.dropFirst(index + 1).first, !value.isEmpty,
                   !value.hasPrefix("--") else { throw Failure.missingPath }
             path = value
-        } else if let value = environment["PASTE_DATA_DIR"], !value.isEmpty {
+        } else if let value = environment["PLIO_DATA_DIR"], !value.isEmpty {
             path = value
         } else {
-            return URL.applicationSupportDirectory.appendingPathComponent("Paste", isDirectory: true)
+            return URL.applicationSupportDirectory.appendingPathComponent("Plio", isDirectory: true)
         }
         return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
     }

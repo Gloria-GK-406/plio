@@ -10,6 +10,8 @@ public partial class App : Application
     private EventWaitHandle? signal, settingsSignal;
     private RegisteredWaitHandle? waiter, settingsWaiter;
 
+    internal static string DefaultDirectory(string root) => Path.Combine(root, "Plio");
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -19,8 +21,9 @@ public partial class App : Application
             if (index >= 0 && (index + 1 >= e.Args.Length || string.IsNullOrWhiteSpace(e.Args[index + 1])))
                 throw new ArgumentException("请在 --data-dir 后指定独立数据目录。");
             var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(index < 0
-                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Paste")
+                ? DefaultDirectory(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
                 : e.Args[index + 1]));
+            // Keep the same per-profile mutex as older builds sharing this directory.
             var id = "Local\\Paste-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(folder.ToUpperInvariant())));
             instance = new Mutex(false, id, out var primary);
             signal = new EventWaitHandle(false, EventResetMode.AutoReset, id + "-show");
@@ -47,8 +50,8 @@ public partial class App : Application
         }
         catch (Exception error)
         {
-            MessageBox.Show("无法启动 Paste。已有历史不会被重置。\n\n" + error.Message,
-                "Paste", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("无法启动 Plio。已有历史不会被重置。\n\n" + error.Message,
+                "Plio", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }

@@ -83,7 +83,7 @@ struct PasteStackIntegrationTests {
         #expect(coordinator.panel?.isVisible == false)
         let session = coordinator.stack.session
         #expect(session.entries.first?.card?.id == card.id)
-        #expect(SettingsViewModel.clearHistoryAlertMessage(for: nil).contains("Paste Stack"))
+        #expect(SettingsViewModel.clearHistoryAlertMessage(for: nil).contains("Plio Stack"))
         coordinator.clearHistory.run()
         #expect(session.phase == .closed)
         #expect(!coordinator.stack.armed)

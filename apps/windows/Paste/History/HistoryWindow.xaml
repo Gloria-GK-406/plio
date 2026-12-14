@@ -1,7 +1,7 @@
 <Window x:Class="Paste.HistoryWindow" x:ClassModifier="internal"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Paste"
-    Title="Paste · 剪贴板历史" Width="1180" Height="298"
+    Title="Plio · 剪贴板历史" Width="1180" Height="298"
     WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
     Background="{DynamicResource Base}" Foreground="{DynamicResource Ink}" FontFamily="{StaticResource UI}"
     TextOptions.TextFormattingMode="Display" UseLayoutRounding="True" SnapsToDevicePixels="True"

@@ -53,7 +53,7 @@ struct PasteStackWindowTests {
         let previous = NSApp.keyWindow
         let session = app.stack.session
         app.stack.add([card])
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         #expect(!panel.canBecomeKey && !panel.canBecomeMain && NSApp.keyWindow === previous)
         #expect(panel.sharingType == .none)
         #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
@@ -103,7 +103,7 @@ struct PasteStackWindowTests {
         func open(_ app: AppCoordinator) throws -> NSWindow {
             #expect(app.stack.session.entries.isEmpty)
             app.stack.add([card])
-            return try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+            return try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         }
 
         let last: CGRect
@@ -144,7 +144,7 @@ struct PasteStackWindowTests {
         else { Issue.record("缺少测试卡片"); return }
         let session = app.stack.session
         app.stack.add([card])
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         #expect(panel.sharingType == .readOnly)
         let full = panel.frame
         app.stack.copyHead()
@@ -215,7 +215,7 @@ extension PasteStackWindowTests {
         else { Issue.record("缺少长文本卡片"); return }
         #expect(card.previewText.count < text.count)
         app.stack.add([card])
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         func find(_ view: NSView) -> StackList? {
             if let list = view as? StackList { return list }
             return view.subviews.lazy.compactMap { find($0) }.first
@@ -244,7 +244,7 @@ extension PasteStackWindowTests {
         else { Issue.record("缺少测试卡片"); return }
         let session = app.stack.session
         session.start()
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         #expect(panel.frame.height == 104)
         app.stack.add(Array(repeating: card, count: 9))
         func find(_ view: NSView) -> StackDocument? {
@@ -286,7 +286,7 @@ extension PasteStackWindowTests {
         session.start()
         try await waitUntil { !panel.isVisible }
         #expect(session.phase == .running && session.entries.isEmpty)
-        let reopened = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let reopened = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         #expect(reopened.frame.height == 104)
     }
 }
@@ -305,7 +305,7 @@ extension PasteStackWindowTests {
         else { Issue.record("缺少测试卡片"); return }
         let session = app.stack.session
         session.add(Array(repeating: card, count: 10))
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         func find(_ view: NSView) -> StackList? {
             if let list = view as? StackList { return list }
             return view.subviews.lazy.compactMap { find($0) }.first
@@ -365,7 +365,7 @@ extension PasteStackWindowTests {
         else { Issue.record("缺少测试卡片"); return }
         let session = app.stack.session
         session.add(Array(repeating: card, count: 12))
-        let panel = try #require(NSApp.windows.first { $0.title == "Paste Stack" && $0.isVisible })
+        let panel = try #require(NSApp.windows.first { $0.title == "Plio Stack" && $0.isVisible })
         func find(_ view: NSView) -> StackList? {
             if let list = view as? StackList { return list }
             return view.subviews.lazy.compactMap { find($0) }.first

@@ -80,7 +80,7 @@ internal partial class HistoryWindow
     }
 
     private void ConfirmPanelClear() => ShowConfirmation("清空全部剪贴板历史？",
-        "清空剪贴板历史后无法撤销。本次 Paste Stack 将同时结束。已固定到分组的内容不会被删除。",
+        "清空剪贴板历史后无法撤销。本次 Plio Stack 将同时结束。已固定到分组的内容不会被删除。",
         "清空全部历史", () => _ = Host.ClearAsync(_ => true, keepPanel: true));
 
     private void ShowBatchBoards(Card[] selected)

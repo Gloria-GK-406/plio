@@ -35,7 +35,7 @@ struct SearchFilterIcon: View {
     }
 }
 
-// A regular SwiftUI popover activates Paste on the first click, invalidating
+// A regular SwiftUI popover activates Plio on the first click, invalidating
 // the original paste target. Keep the field editor in the nonactivating deck.
 struct FilterPanelAnchor: NSViewRepresentable {
     let model: PanelViewModel
