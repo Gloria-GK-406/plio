@@ -53,7 +53,7 @@ internal static partial class Program
         Pump();
     }
 
-    private static void InitializeDesktop(string[] args)
+    private static Application InitializeDesktop(string[] args)
     {
         if (Array.IndexOf(args, "--screenshots") is var indexOf && indexOf >= 0)
             evidence = Directory.CreateDirectory(args[indexOf + 1]).FullName;
@@ -71,11 +71,12 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         Appearance.Apply();
         Console.WriteLine($"UI    motion={Appearance.Motion}, contrast={SystemParameters.HighContrast}, dark={Appearance.Dark}");
+        return app;
     }
 
     private static void DesktopChecks(string[] args)
     {
-        InitializeDesktop(args);
+        var app = InitializeDesktop(args);
         if (args.Contains("--editor-ui")) { CardRenameChecks(); ContentEditorChecks(); SearchFocusChecks(); return; }
         if (args.Contains("--resize-ui")) { ResizeChecks(); return; }
         using var folder = new Scratch();
