@@ -2,7 +2,7 @@
 
 ## 入口与准备
 
-按[桌面验收说明](../SKILL.md)完成签名、独占和自检。在仓库根目录用 `.agents/skills/verify-paste/scripts/verify manual` 启动隔离会话。使用 CopySource（A）准备合成样本，PasteTarget（B）的空白编辑区接收粘贴。自动路径需要 Plio 有辅助功能权限。每个独立场景开始前结束上一队列，等每次复制入库或浮窗更新后再继续。
+按[桌面验收说明](../SKILL.md)完成签名、独占和自检。在仓库根目录用 `.agents/skills/verify-plio/scripts/verify manual` 启动隔离会话。使用 CopySource（A）准备合成样本，PasteTarget（B）的空白编辑区接收粘贴。自动路径需要 Plio 有辅助功能权限。每个独立场景开始前结束上一队列，等每次复制入库或浮窗更新后再继续。
 
 在前台应用按 `⇧⌘C` 打开空队列，再按 `⌘C` 收集选区，或按 `⇧⌘V` 打开历史，在选中卡片后用 `⇧⌘C`、右键菜单或「更多操作」中的「加入 Plio Stack」。记录浮窗中的条目顺序和前台应用。打开浮窗后，原编辑区应保留焦点。
 
@@ -24,7 +24,7 @@
 
 ## 留证与注意事项
 
-- 合成数据使用 [verify 的 target 函数](../scripts/verify)和 [Desktop 的目标协议](../scripts/Desktop.swift)。`copy` 选中并复制粗体文本，`plain` 只改剪贴板，`focus` 清空并聚焦编辑区，`file` 和 `image` 分别写入本轮文件 URL 和 PNG 字节。交互 shell 未导出 `target` 函数。手动发送动作时，以 `dirname "$PASTE_VERIFY_DESKTOP"` 为本轮工作目录，按上述协议将含 `action`、唯一 `id` 和字符串 `value` 的 JSON 原子写入 `A/command.json` 或 `B/command.json`，等对应目标日志出现同一 `id`。`verify fallback` 默认只自动执行原面板降级用例。
+- 合成数据使用 [verify 的 target 函数](../scripts/verify)和 [Desktop 的目标协议](../scripts/Desktop.swift)。`copy` 选中并复制粗体文本，`plain` 只改剪贴板，`focus` 清空并聚焦编辑区，`file` 和 `image` 分别写入本轮文件 URL 和 PNG 字节。交互 shell 未导出 `target` 函数。手动发送动作时，以 `dirname "$PLIO_VERIFY_DESKTOP"` 为本轮工作目录，按上述协议将含 `action`、唯一 `id` 和字符串 `value` 的 JSON 原子写入 `A/command.json` 或 `B/command.json`，等对应目标日志出现同一 `id`。`verify fallback` 默认只自动执行原面板降级用例。
 - 对照 `target-A.jsonl`、`target-B.jsonl`、浮窗可访问性树、前台 PID、剪贴板类型和隔离库只读查询。以 B 的 `paste` 回调核对次数、完整正文、格式及附件。单看浮窗或剪贴板标记无法确认交付。
 - 逐键复核时，在测试目标内记录本地 ⌘V 事件。每次自动投递都应紧邻出现 `localDown → paste → localUp`，按下和抬起来自本轮 Plio PID，目标为关键窗口，编辑区有焦点，粘贴可用。普通或手动按键单列。仓库默认目标会记录收件，但不记录这对本地按键事件。缺少按键观测时须注明三事件未核验。
 - 只改动合成文件。结束后恢复原输入源，退出交互 shell，核对 `cleanup.log` 中测试进程均已退出、`clipboard_restored=true` 和 `cleanup_failed=0`。

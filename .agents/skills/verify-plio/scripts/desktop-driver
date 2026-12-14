@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 scripts=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$scripts/../../../.." && pwd)
-app="$repo/dist/PasteVerifyDriver.app"
+app="$repo/dist/PlioVerifyDriver.app"
 command=${1:-}
 case "$command" in
     prepare|request|doctor|gate|capture|paste|fallback|journeys|pinboards) ;;
@@ -13,16 +13,16 @@ if [[ "$command" == prepare ]]; then
     mkdir -p "$repo/dist"
     work=$(mktemp -d "$repo/dist/.verify-driver.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
-    staged="$work/PasteVerifyDriver.app"
+    staged="$work/PlioVerifyDriver.app"
     mkdir -p "$staged/Contents/MacOS" "$work/modules"
     /usr/bin/swiftc -swift-version 5 -module-cache-path "$work/modules" "$scripts/Desktop.swift"         -o "$staged/Contents/MacOS/Desktop"
     cat >"$staged/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.verify-paste.driver</string>
+<key>CFBundleIdentifier</key><string>local.verify-plio.driver</string>
 <key>CFBundleExecutable</key><string>Desktop</string>
-<key>CFBundleName</key><string>Paste Verify Driver</string>
+<key>CFBundleName</key><string>Plio Verify Driver</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
@@ -37,16 +37,16 @@ PLIST
     exit 0
 fi
 /usr/bin/codesign --verify --strict "$app"
-out=$(mktemp -d /tmp/verify-paste-driver.XXXXXXXX)
+out=$(mktemp -d /tmp/verify-plio-driver.XXXXXXXX)
 printf 'driver_evidence=%s\n' "$out"
 environment=()
 if [[ "$command" == journeys || "$command" == pinboards ]]; then
     if [[ "$command" == pinboards ]]; then
-        environment=(--env PASTE_VERIFY_PINBOARDS=1)
+        environment=(--env PLIO_VERIFY_PINBOARDS=1)
     else
-        environment=(--env PASTE_VERIFY_JOURNEYS=1)
+        environment=(--env PLIO_VERIFY_JOURNEYS=1)
     fi
-    if [[ -n "${2:-}" ]]; then environment+=(--env "PASTE_VERIFY_CASE=$2"); fi
+    if [[ -n "${2:-}" ]]; then environment+=(--env "PLIO_VERIFY_CASE=$2"); fi
     command=paste
 fi
 /usr/bin/open -g -n -W ${environment[@]+"${environment[@]}"} --stdout "$out/driver.log" --stderr "$out/driver.stderr" -a "$app" --args gui-run "$command" "$out/status"

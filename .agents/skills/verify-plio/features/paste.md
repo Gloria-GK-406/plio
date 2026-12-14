@@ -18,7 +18,7 @@
 
 前置条件：完成 `capture` 基线。真实自动粘贴需要驱动和 Plio 均已授权。
 
-- E2E-03 运行 `.agents/skills/verify-paste/scripts/verify paste`，比较每次 `hotkey.log` 的 WindowServer 首次可见时延及目标前台 PID，逐条核对 `target-B.jsonl` 的 NSTextView 收件、普通和纯文本表示、`board-after-*.log` 自标记、自动收起和稳定历史数量。再用 `verify manual`，输入 `text` 选择类型建议，输入 `PasteTarget` 选择来源建议，继续键入 `alpha` 并检查结果和两种胶囊。核对建议菜单与搜索框左侧对齐。方向键选择建议，回车添加令牌，退格依次删除查询字符和末尾令牌。在目标编辑区生成至少九项不同内容，逐次打开面板并验证 `⌘1` 至 `⌘9` 的每个真实收件值及面板关闭。
+- E2E-03 运行 `.agents/skills/verify-plio/scripts/verify paste`，比较每次 `hotkey.log` 的 WindowServer 首次可见时延及目标前台 PID，逐条核对 `target-B.jsonl` 的 NSTextView 收件、普通和纯文本表示、`board-after-*.log` 自标记、自动收起和稳定历史数量。再用 `verify manual`，输入 `text` 选择类型建议，输入 `PasteTarget` 选择来源建议，继续键入 `alpha` 并检查结果和两种胶囊。核对建议菜单与搜索框左侧对齐。方向键选择建议，回车添加令牌，退格依次删除查询字符和末尾令牌。在目标编辑区生成至少九项不同内容，逐次打开面板并验证 `⌘1` 至 `⌘9` 的每个真实收件值及面板关闭。
 - E2E-04 打开面板双击指定卡片，核对目标中的文本和收起。重新打开面板，依次将文本、图片和文件卡片拖到 PasteTarget 窗口的蓝色接收区。检查 `target-B.jsonl` 中的 `drop` 事件、内容字节及路径，图片导出带扩展名且位于 `blobs/` 外，真实文件为预期路径，每次投放后面板关闭。
 - E2E-06 用系统拼音输入源进入搜索，录下输入与未提交的候选，确认选词按键没有提前粘贴。提交中文后打开预览，依次按 Esc，确认只关闭预览、清搜索收回放大镜、关闭面板。记录目标未意外收到粘贴。
 - E2E-07 冷启动后先记录空历史画面。装载样本后输入不会命中的关键词，再添加及移除令牌，核对无结果状态中令牌仍可编辑且结果可以恢复。
@@ -29,7 +29,7 @@
 
 用 `verify manual` 装载五类样本。先记录本机 `io.github.mangatal.plio` 的 `PastePanelHeight` 是否存在及原值。独立历史目录仍共享这个偏好，结束后恢复原值，原先没有时只移除本次新增的键。
 
-1. 唤起面板，在上沿直边左、中、右悬停，检查上下双向光标。在距顶约 5 pt 处上下拖动，比较 `"$PASTE_VERIFY_DESKTOP" windows "$PASTE_VERIFY_PID"` 的窗口记录。宽度、X 和 Y 加高度均应不变。
+1. 唤起面板，在上沿直边左、中、右悬停，检查上下双向光标。在距顶约 5 pt 处上下拖动，比较 `"$PLIO_VERIFY_DESKTOP" windows "$PLIO_VERIFY_PID"` 的窗口记录。宽度、X 和 Y 加高度均应不变。
 2. 拖到下限 236 pt，再拉到上限 396 pt。小屏上界受屏高 60% 限制。卡片边长为高度减 76 pt。面板经过 284、324、364 pt 时观察分档。紧凑档标题单行、图片铺满、颜色只显示 HEX，标准档恢复色带和摘要，更大两档放大标题、图标和正文。
 3. 调至 324 pt 后松手，退出本轮验证并重新运行 `verify manual`。确认新进程仍打开在 324 pt。双击上沿后关闭再打开，应保持 298 pt，卡片为 222 pt 方形。
 4. 搜索 `alpha`，从 324 pt 缩至 284 pt。核对查询与选中结果，拖入 PasteTarget，在 `target-B.jsonl` 检查收到的文本。

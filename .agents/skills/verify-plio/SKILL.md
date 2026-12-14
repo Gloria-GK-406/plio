@@ -1,5 +1,5 @@
 ---
-name: verify-paste
+name: verify-plio
 description: 驱动 macOS 原生 Plio.app 的真实桌面验收，包括剪贴板捕获、面板搜索和粘贴、拖拽、设置以及空载资源检查。用于发布验收和桌面回归。
 ---
 
@@ -17,10 +17,10 @@ description: 驱动 macOS 原生 Plio.app 的真实桌面验收，包括剪贴�
 ```
 
 ```sh
-.agents/skills/verify-paste/scripts/verify capture
-.agents/skills/verify-paste/scripts/verify paste
-.agents/skills/verify-paste/scripts/verify fallback
-.agents/skills/verify-paste/scripts/verify manual
+.agents/skills/verify-plio/scripts/verify capture
+.agents/skills/verify-plio/scripts/verify paste
+.agents/skills/verify-plio/scripts/verify fallback
+.agents/skills/verify-plio/scripts/verify manual
 ```
 
 运行方式分别从独立空目录冷启动 `dist/Plio.app/Contents/MacOS/Plio --data-dir "$(mktemp -d)"`，为本次实例设置独立 `TMPDIR`。就绪要求是受验证的应用 PID 已注册到当前桌面，隔离 SQLite 配置表已初始化且历史为空。测试数据随后通过独立前台测试 App 和真实系统剪贴板进入 Plio。应用未授权时仍可运行 `capture`。
@@ -28,21 +28,21 @@ description: 驱动 macOS 原生 Plio.app 的真实桌面验收，包括剪贴�
 ## 自检（Doctor）
 
 ```sh
-.agents/skills/verify-paste/scripts/verify doctor
+.agents/skills/verify-plio/scripts/verify doctor
 ```
 
 这一模式只观察环境与构建包。检查签名、检出 SHA 与可执行文件摘要，持续约一秒采样 `CGSessionCopyCurrentDictionary()`、锁屏字段、最前方应用、`AXIsProcessTrusted()`、`CGPreflightPostEventAccess()` 和 Plio PID。缺少有效桌面会话、锁屏、登录窗口在前台或出现外部 Plio 实例时停止驱动。各运行模式启动后都会再运行 Doctor，并核对实例 PID。
 
-辅助功能报告属于启动该命令的进程。真实键盘、指针要求驱动的 `CGPreflightPostEventAccess=true`。终端宿主无法取得这一权限时，用 Launch Services 启动带独立标识的图形驱动。首次构建后执行 `request`，在系统设置中授权 `dist/PasteVerifyDriver.app`，随后执行 `doctor`。
+辅助功能报告属于启动该命令的进程。真实键盘、指针要求驱动的 `CGPreflightPostEventAccess=true`。终端宿主无法取得这一权限时，用 Launch Services 启动带独立标识的图形驱动。首次构建后执行 `request`，在系统设置中授权 `dist/PlioVerifyDriver.app`，随后执行 `doctor`。
 
 ```sh
-.agents/skills/verify-paste/scripts/desktop-driver prepare
-.agents/skills/verify-paste/scripts/desktop-driver request
-.agents/skills/verify-paste/scripts/desktop-driver doctor
-.agents/skills/verify-paste/scripts/desktop-driver gate
-.agents/skills/verify-paste/scripts/desktop-driver fallback
-.agents/skills/verify-paste/scripts/desktop-driver paste
-.agents/skills/verify-paste/scripts/desktop-driver journeys
+.agents/skills/verify-plio/scripts/desktop-driver prepare
+.agents/skills/verify-plio/scripts/desktop-driver request
+.agents/skills/verify-plio/scripts/desktop-driver doctor
+.agents/skills/verify-plio/scripts/desktop-driver gate
+.agents/skills/verify-plio/scripts/desktop-driver fallback
+.agents/skills/verify-plio/scripts/desktop-driver paste
+.agents/skills/verify-plio/scripts/desktop-driver journeys
 ```
 
 `gate` 从图形驱动执行仓库原样 `./scripts/check.sh --native-drop`。门禁和桌面命令依次运行。真实自动粘贴要求 Plio 有辅助功能权限。独立权限降级用例将同一个构建包复制到临时目录，换用专属 bundle ID 并重新签名，通过 Launch Services 启动。开发版保留原辅助功能授权。若这个测试身份已获授权，需先核对 Doctor 和权限页状态。所有场景均使用独立 `--data-dir` 和 `TMPDIR`。
@@ -57,7 +57,7 @@ description: 驱动 macOS 原生 Plio.app 的真实桌面验收，包括剪贴�
 
 ## 留证（Evidence）
 
-每次运行打印独立的 `evidence=/tmp/verify-paste.…`。其中包含构建摘要、签名、Doctor、动作日志、隔离数据库的结果、空载内存、Plio 输出和清理记录。测试源日志只包含合成样本。截图或录屏只保存本次验证的应用窗口，记录动作、结果和对应 E2E ID。使用目标视图、真实剪贴板、副作用和只读数据库查询互相印证。
+每次运行打印独立的 `evidence=/tmp/verify-plio.…`。其中包含构建摘要、签名、Doctor、动作日志、隔离数据库的结果、空载内存、Plio 输出和清理记录。测试源日志只包含合成样本。截图或录屏只保存本次验证的应用窗口，记录动作、结果和对应 E2E ID。使用目标视图、真实剪贴板、副作用和只读数据库查询互相印证。
 
 空载阈值按十进制 MB 判断，`proc_pid_rusage(RUSAGE_INFO_V0).ri_phys_footprint < 35,000,000` 字节。报告同时列原始 `ps -o rss=` KiB 及同机空白 AppKit 进程的两项基线。热键延迟从投递 HID 按下事件至 WindowServer 首次报告可见主面板，按键保持期间也持续采样。观测到面板后单独核对目标仍在前台。该值包含 WindowServer 采样误差。
 
@@ -68,6 +68,6 @@ Shell 的 EXIT、HUP、INT、TERM trap 负责清理。恢复运行前的键盘�
 ## 辅助脚本（Helpers）
 
 - [scripts/verify](scripts/verify) 是可执行入口，参数为 `doctor`、`capture`、`paste`、`fallback` 或 `manual`。
-- [scripts/Desktop.swift](scripts/Desktop.swift) 是入口自动编译的 AppKit/Quartz 原生驱动源码。运行 `manual` 时可从交互 shell 调用 `"$PASTE_VERIFY_DESKTOP" windows "$PASTE_VERIFY_PID"` 查看窗口、`"$PASTE_VERIFY_DESKTOP" key 53` 发送 Esc，或用 `"$PASTE_VERIFY_DESKTOP" board-types` 观察类型。剪贴板备份由入口统一管理。
+- [scripts/Desktop.swift](scripts/Desktop.swift) 是入口自动编译的 AppKit/Quartz 原生驱动源码。运行 `manual` 时可从交互 shell 调用 `"$PLIO_VERIFY_DESKTOP" windows "$PLIO_VERIFY_PID"` 查看窗口、`"$PLIO_VERIFY_DESKTOP" key 53` 发送 Esc，或用 `"$PLIO_VERIFY_DESKTOP" board-types` 观察类型。剪贴板备份由入口统一管理。
 - [scripts/desktop-driver](scripts/desktop-driver) 构建并使用单独授权的图形驱动，调用见 Doctor。
 - [scripts/journeys](scripts/journeys) 随 `desktop-driver journeys` 和 `desktop-driver paste` 调用，在入口已建好的隔离会话内运行。

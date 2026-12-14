@@ -63,10 +63,10 @@ struct BoardItem: Codable, Equatable {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let locked = (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
         let app = NSWorkspace.shared.frontmostApplication
-        let bundleIDs = ["io.github.mangatal.plio", "com.paste.app", "local.verify-paste.denied"]
+        let bundleIDs = ["io.github.mangatal.plio", "com.paste.app", "local.verify-plio.denied"]
         let instances = bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
             .filter { !$0.isTerminated }.map(\.processIdentifier)
-        print("session=\(session != nil) locked=\(session == nil ? "unknown" : locked ? "1" : "0") frontmost=\(app?.bundleIdentifier ?? "unknown") AXIsProcessTrusted=\(AXIsProcessTrusted()) CGPreflightPostEventAccess=\(CGPreflightPostEventAccess()) paste_pids=\(instances)")
+        print("session=\(session != nil) locked=\(session == nil ? "unknown" : locked ? "1" : "0") frontmost=\(app?.bundleIdentifier ?? "unknown") AXIsProcessTrusted=\(AXIsProcessTrusted()) CGPreflightPostEventAccess=\(CGPreflightPostEventAccess()) plio_pids=\(instances)")
         guard session != nil, !locked, let app, app.bundleIdentifier != "com.apple.loginwindow" else {
             throw VerificationFailure("无法确认桌面已解锁且可驱动")
         }
@@ -388,7 +388,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
                 process.arguments = ["--native-drop"]
             } else {
                 guard ["capture", "paste", "fallback"].contains(args[1]) else { throw VerificationFailure("无效的桌面验收模式") }
-                process.executableURL = repo.appendingPathComponent(".agents/skills/verify-paste/scripts/verify")
+                process.executableURL = repo.appendingPathComponent(".agents/skills/verify-plio/scripts/verify")
                 process.arguments = [args[1]]
             }
             process.standardOutput = FileHandle.standardOutput
@@ -415,7 +415,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         print("changeCount=\(NSPasteboard.general.changeCount)")
         print("boardTypes=\(NSPasteboard.general.types?.map(\.rawValue) ?? [])")
         print((NSPasteboard.general.pasteboardItems ?? []).map { $0.types.map(\.rawValue) })
-    case "launch-target", "launch-paste":
+    case "launch-target", "launch-plio":
         let config = NSWorkspace.OpenConfiguration()
         config.activates = command == "launch-target"
         config.arguments = command == "launch-target" ? ["target", args[2], args[3]] : ["--data-dir", args[2]]

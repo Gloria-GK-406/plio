@@ -73,9 +73,15 @@ Windows 上默认历史快捷键被占用时，Plio 会依次尝试 `Ctrl+Alt+V`
 
 ## 构建与运行
 
-从原 Paste 开发版升级时，请先退出旧应用。如果开启过登录自启，请先在旧版关闭，再在 Plio 中重新开启。macOS 可能需要重新授予辅助功能权限。
+Plio 默认使用 `~/Library/Application Support/Plio`（macOS）或 `%LOCALAPPDATA%\Plio`（Windows）。两端都可用 `--data-dir` 指定其他目录。macOS 也支持环境变量 `PLIO_DATA_DIR`，命令行参数优先。
 
-全新安装使用 `~/Library/Application Support/Plio`（macOS）或 `%LOCALAPPDATA%\Plio`（Windows）。如果还没有 Plio 目录，且同级 Paste 目录中已有 `paste.sqlite3`（macOS 还需 `device_id`），Plio 会继续使用原目录，保留历史、分组和数据库中的设置。两个目录都存在时优先使用 Plio，不会合并数据。
+### 从 Paste 开发版迁移
+
+Plio 不会查找或合并旧目录。需要保留旧记录时，在每台设备上分别操作。
+
+1. 如果启用了登录自启，先关闭它。退出旧版和 Plio，备份原数据。确认同级 `Paste` 目录中的 `paste.sqlite3` 确实属于本项目。
+2. 在首次启动前，将 `paste.sqlite3`、同名的 `-wal` 和 `-shm` 文件（如有）、`blobs/`、`blobs.lock` 和 `stack-position.json`（如有）一起复制到空的 `Plio` 目录。macOS 还需复制 `device_id` 和已有的 `app-icons/`，Windows 可一并复制 `appearance.json` 和 `icons/`。同名应用的文件留在原处。如果新目录已有数据，请勿覆盖，可用 `--data-dir` 分别打开两个目录核对。
+3. 打开 Plio，检查历史、图片和分组后按需重新启用登录自启。macOS 可能需要重新授予辅助功能权限。
 
 ### Windows
 

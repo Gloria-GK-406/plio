@@ -10,13 +10,7 @@ public partial class App : Application
     private EventWaitHandle? signal, settingsSignal;
     private RegisteredWaitHandle? waiter, settingsWaiter;
 
-    internal static string DefaultDirectory(string root)
-    {
-        var current = Path.Combine(root, "Plio");
-        var legacy = Path.Combine(root, "Paste");
-        return !Directory.Exists(current) && File.Exists(Path.Combine(legacy, "paste.sqlite3"))
-            ? legacy : current;
-    }
+    internal static string DefaultDirectory(string root) => Path.Combine(root, "Plio");
 
     protected override void OnStartup(StartupEventArgs e)
     {

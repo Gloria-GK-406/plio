@@ -168,22 +168,15 @@ extension LiveCardArrivalTests {
 
 @Test func dataDirectoryAndShortcuts() throws {
     let args = ["Plio", "--data-dir", "/tmp/arg"]
-    #expect(try DataDirectory.resolve(arguments: args, environment: ["PASTE_DATA_DIR": "/tmp/env"]).path == "/tmp/arg")
-    #expect(try DataDirectory.resolve(arguments: [], environment: ["PASTE_DATA_DIR": "/tmp/env"]).path == "/tmp/env")
-    #expect(try DataDirectory.resolve(arguments: [], environment: ["PLIO_DATA_DIR": "/tmp/new", "PASTE_DATA_DIR": "/tmp/env"]).path == "/tmp/new")
+    let environment = ["PLIO_DATA_DIR": "/tmp/env"]
+    #expect(try DataDirectory.resolve(arguments: args, environment: environment).path == "/tmp/arg")
+    #expect(try DataDirectory.resolve(arguments: [], environment: environment).path == "/tmp/env")
+    let defaultURL = URL.applicationSupportDirectory.appendingPathComponent("Plio", isDirectory: true)
+    #expect(try DataDirectory.resolve(arguments: [], environment: [:]) == defaultURL)
+    #expect(try DataDirectory.resolve(arguments: [], environment: ["PASTE_DATA_DIR": "/tmp/legacy"]) == defaultURL)
     #expect(throws: (any Error).self) { try DataDirectory.resolve(arguments: ["Plio", "--data-dir"], environment: [:]) }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let current = dir.appendingPathComponent("Plio", isDirectory: true)
-    let legacy = dir.appendingPathComponent("Paste", isDirectory: true)
-    #expect(DataDirectory.defaultDirectory(in: dir) == current)
-    try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
-    try Data().write(to: legacy.appendingPathComponent("paste.sqlite3"))
-    #expect(DataDirectory.defaultDirectory(in: dir) == current)
-    _ = try DataDirectory.deviceID(in: legacy)
-    #expect(DataDirectory.defaultDirectory(in: dir) == legacy)
-    try FileManager.default.createDirectory(at: current, withIntermediateDirectories: false)
-    #expect(DataDirectory.defaultDirectory(in: dir) == current)
     let id = try DataDirectory.deviceID(in: dir)
     #expect(UUID(uuidString: id) != nil)
     #expect(try DataDirectory.deviceID(in: dir) == id)

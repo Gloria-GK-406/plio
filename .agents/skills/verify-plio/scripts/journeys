@@ -1,20 +1,20 @@
 #!/bin/bash
 # Loaded by verify while it owns the isolated Plio, targets, and clipboard backup.
-case ${PASTE_VERIFY_IN_SESSION:-} in
+case ${PLIO_VERIFY_IN_SESSION:-} in
     1) ;;
     *) echo '从 scripts/verify paste 运行。' >&2; exit 2 ;;
 esac
 
 show_for_target() {
     local label="$1"
-    if "$helper" visible "$paste_pid" yes; then
+    if "$helper" visible "$plio_pid" yes; then
         "$helper" key 9 cmd shift
         sleep 0.22
-        "$helper" visible "$paste_pid" no
+        "$helper" visible "$plio_pid" no
     fi
     target B focus
     "$helper" input-select "${2:-com.apple.keylayout.ABC}"
-    "$helper" show "$paste_pid" "$target_b" | tee "$evidence/$label-hotkey.log"
+    "$helper" show "$plio_pid" "$target_b" | tee "$evidence/$label-hotkey.log"
     sleep 0.26
     "$helper" frontmost | grep -F "pid=$target_b"
 }
@@ -35,7 +35,7 @@ click_element() {
 snapshot_ax() {
     local label="$1" expected="${2:-}" attempt
     for attempt in {1..12}; do
-        "$helper" ax "$paste_pid" >"$evidence/$label.ax.txt"
+        "$helper" ax "$plio_pid" >"$evidence/$label.ax.txt"
         if [[ -s "$evidence/$label.ax.txt" ]] && grep -Fq "$expected" "$evidence/$label.ax.txt"; then return 0; fi
         sleep 0.15
     done
@@ -45,7 +45,7 @@ snapshot_ax() {
 
 snapshot_panel() {
     local label="$1" wid
-    "$helper" windows "$paste_pid" >"$evidence/$label.windows.json"
+    "$helper" windows "$plio_pid" >"$evidence/$label.windows.json"
     "$helper" frontmost >"$evidence/$label.frontmost.log"
     snapshot_ax "$label"
     wid=$(/usr/bin/python3 - "$evidence/$label.windows.json" <<'PY'
@@ -66,7 +66,7 @@ PY
 run_case() {
     local name="$1" status
     shift
-    if [[ -n "${PASTE_VERIFY_CASE:-}" && "$name" != "$PASTE_VERIFY_CASE" ]]; then return 0; fi
+    if [[ -n "${PLIO_VERIFY_CASE:-}" && "$name" != "$PLIO_VERIFY_CASE" ]]; then return 0; fi
     set +e
     (set -e; "$@") >"$evidence/$name.log" 2>&1
     status=$?
@@ -76,7 +76,7 @@ run_case() {
 
 check_case_count() {
     local expected="$1"
-    [[ -z "${PASTE_VERIFY_CASE:-}" ]] || expected=1
+    [[ -z "${PLIO_VERIFY_CASE:-}" ]] || expected=1
     awk -v expected="$expected" '$2 != 0 { fail=1 } END { exit (NR != expected || fail) }' "$evidence/journeys.tsv"
 }
 
@@ -98,8 +98,8 @@ SOURCES
 
 preview_delete() {
     show_for_target preview
-    click_element "$paste_pid" AXStaticText 'paste verify alpha'
-    "$helper" visible "$paste_pid" yes
+    click_element "$plio_pid" AXStaticText 'plio verify alpha'
+    "$helper" visible "$plio_pid" yes
     "$helper" frontmost >"$evidence/frontmost-before-preview.log"
     "$helper" key 49
     sleep 0.35
@@ -115,7 +115,7 @@ PY
     "$helper" key 53
     sleep 0.25
     snapshot_ax after-preview-escape
-    "$helper" windows "$paste_pid" >"$evidence/after-preview-escape.windows.json"
+    "$helper" windows "$plio_pid" >"$evidence/after-preview-escape.windows.json"
     /usr/bin/python3 - "$evidence/after-preview-escape.windows.json" <<'PY'
 import json
 import sys
@@ -123,9 +123,9 @@ from pathlib import Path
 windows = json.loads(Path(sys.argv[1]).read_text())
 assert not any(w["kCGWindowBounds"]["Height"] >= 430 for w in windows), windows
 PY
-    "$helper" visible "$paste_pid" yes
+    "$helper" visible "$plio_pid" yes
     "$helper" key 51
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify alpha' AND deleted_at IS NOT NULL" 1
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify alpha' AND deleted_at IS NOT NULL" 1
 }
 
 no_results() {
@@ -163,16 +163,16 @@ no_results() {
     # Backspace removes the query first, then the last token. The type token stays active.
     for _ in 1 2 3 4 5; do "$helper" key 51; done
     sleep 0.25
-    snapshot_ax restored-results 'paste verify beta'
+    snapshot_ax restored-results 'plio verify beta'
     grep -Eq '^[[:space:]]+AXButton \| 关闭$' "$evidence/restored-results.ax.txt"
     "$helper" key 53
     sleep 0.25
     snapshot_ax after-search-escape
     grep -Fq 'AXButton | 搜索全部记录，当前为剪贴板历史' "$evidence/after-search-escape.ax.txt"
-    "$helper" visible "$paste_pid" yes
+    "$helper" visible "$plio_pid" yes
     "$helper" key 53
     sleep 0.25
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
     filter_picker
 }
 
@@ -180,12 +180,12 @@ filter_picker() {
     local code text button_y choice_y
     show_for_target filter-check
     for code in 11 14 17 0; do "$helper" key "$code"; done
-    snapshot_ax filter-global 'paste verify beta'
-    click_element "$paste_pid" AXButton 搜索筛选
+    snapshot_ax filter-global 'plio verify beta'
+    click_element "$plio_pid" AXButton 搜索筛选
     snapshot_ax filter-open 'AXButton | 应用 PasteTarget'
     # In screen coordinates the last application row must be above the search field.
-    read -r _ button_y < <("$helper" point "$paste_pid" AXButton 搜索筛选)
-    read -r _ choice_y < <("$helper" point "$paste_pid" AXButton '应用 PasteTarget')
+    read -r _ button_y < <("$helper" point "$plio_pid" AXButton 搜索筛选)
+    read -r _ choice_y < <("$helper" point "$plio_pid" AXButton '应用 PasteTarget')
     awk -v button="$button_y" -v choice="$choice_y" 'BEGIN { exit !(choice < button) }'
     if grep -Fq 'AXButton | 类型 文本' "$evidence/filter-open.ax.txt"; then
         text=文本
@@ -193,12 +193,12 @@ filter_picker() {
         grep -Fq 'AXButton | 类型 Text' "$evidence/filter-open.ax.txt"
         text=Text
     fi
-    click_element "$paste_pid" AXButton '应用 PasteTarget'
+    click_element "$plio_pid" AXButton '应用 PasteTarget'
     snapshot_ax filter-app '没有找到匹配记录'
-    click_element "$paste_pid" AXButton '应用 CopySource'
-    snapshot_ax filter-union 'paste verify beta'
+    click_element "$plio_pid" AXButton '应用 CopySource'
+    snapshot_ax filter-union 'plio verify beta'
     "$helper" frontmost | grep -F "pid=$target_b"
-    click_element "$paste_pid" AXButton "类型 $text"
+    click_element "$plio_pid" AXButton "类型 $text"
     snapshot_ax filter-type "AXStaticText | $text"
     "$helper" key 53
     sleep 0.25
@@ -209,26 +209,26 @@ filter_picker() {
     snapshot_ax filter-exit 'AXButton | 搜索全部记录，当前为剪贴板历史'
     "$helper" key 53
     sleep 0.25
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
 }
 
 drag_card() {
     local kind="$1" label source end x1 y1 x2 y2
     case "$kind" in
-        text) target B copy 'paste verify external drop'; label='paste verify external drop' ;;
-        image) target B image "$scratch/paste-verify-fixture.png"; label='48 × 36 · PNG' ;;
-        files) target B file "$scratch/paste-verify-fixture.txt"; label='paste-verify-fixture.txt' ;;
+        text) target B copy 'plio verify external drop'; label='plio verify external drop' ;;
+        image) target B image "$scratch/plio-verify-fixture.png"; label='48 × 36 · PNG' ;;
+        files) target B file "$scratch/plio-verify-fixture.txt"; label='plio-verify-fixture.txt' ;;
     esac
     expect_sql 'SELECT kind FROM items WHERE deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 1' "$kind"
     show_for_target "drag-$kind"
-    source=$("$helper" point "$paste_pid" AXStaticText "$label")
+    source=$("$helper" point "$plio_pid" AXStaticText "$label")
     end=$("$helper" point "$target_b" AXStaticText 'Text / Image / File drop target')
     read -r x1 y1 <<<"$source"
     read -r x2 y2 <<<"$end"
     echo "drag $kind from $x1,$y1 to $x2,$y2"
     "$helper" drag "$x1" "$y1" "$x2" "$y2"
     sleep 0.45
-    "$helper" windows "$paste_pid" >"$evidence/drag-$kind.windows.json"
+    "$helper" windows "$plio_pid" >"$evidence/drag-$kind.windows.json"
     /usr/bin/python3 - "$evidence/target-B.jsonl" "$scratch" "$data" "$kind" <<'PY'
 import base64
 import json
@@ -242,76 +242,76 @@ drops = [entry for entry in entries[focus + 1:] if entry["event"] == "drop"]
 assert len(drops) == 1 and len(drops[0]["items"]) == 1, (kind, drops)
 item = drops[0]["items"][0]
 if kind == "text":
-    assert item["text"] == "paste verify external drop"
+    assert item["text"] == "plio verify external drop"
 elif kind == "image":
-    expected = (Path(scratch) / "paste-verify-fixture.png").read_bytes()
+    expected = (Path(scratch) / "plio-verify-fixture.png").read_bytes()
     assert base64.b64decode(item["pngBytes"]) == expected
     path = Path(item["filePath"]).resolve()
     assert path.suffix == ".png" and not path.is_relative_to(Path(data).resolve() / "blobs"), path
     assert base64.b64decode(item["fileBytes"]) == expected
 else:
-    expected = Path(scratch) / "paste-verify-fixture.txt"
+    expected = Path(scratch) / "plio-verify-fixture.txt"
     assert Path(item["filePath"]).resolve() == expected.resolve()
     assert base64.b64decode(item["fileBytes"]) == expected.read_bytes()
 print(drops[0])
 PY
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
 }
 
 menu_item() {
     local title="$1" status='Plio · 正在记录'
     if [[ "$title" == '恢复记录' ]]; then status='Plio · 已暂停记录'; fi
-    click_element "$paste_pid" AXMenuBarItem "$status" right
-    "$helper" press "$paste_pid" AXMenuItem "$title"
+    click_element "$plio_pid" AXMenuBarItem "$status" right
+    "$helper" press "$plio_pid" AXMenuItem "$title"
     sleep 0.35
 }
 
 pause_menu() {
-    if "$helper" visible "$paste_pid" yes; then
+    if "$helper" visible "$plio_pid" yes; then
         "$helper" key 9 cmd shift
         sleep 0.2
     fi
     menu_item '直到手动恢复'
     snapshot_ax paused-menu
     grep -Fq 'Plio · 已暂停记录' "$evidence/paused-menu.ax.txt"
-    target B copy 'paste verify paused specimen'
+    target B copy 'plio verify paused specimen'
     sleep 0.35
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify paused specimen'" 0
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify paused specimen'" 0
     show_for_target paused-panel
     snapshot_panel paused-panel
     grep -Fq '已暂停记录 · 点击恢复' "$evidence/paused-panel.ax.txt"
     menu_item '恢复记录'
     snapshot_ax resumed-panel
     grep -Fq 'Plio · 正在记录' "$evidence/resumed-panel.ax.txt"
-    target B copy 'paste verify resumed specimen'
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify resumed specimen'" 1
+    target B copy 'plio verify resumed specimen'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify resumed specimen'" 1
 }
 
 settings_clear() {
     menu_item '打开设置…'
     snapshot_ax settings-general '提示音'
-    "$helper" press "$paste_pid" AXCheckBox '提示音'
+    "$helper" press "$plio_pid" AXCheckBox '提示音'
     expect_sql "SELECT json_extract(settings,'$.sound_enabled') FROM config" 1
-    click_element "$paste_pid" AXButton '隐私'
+    click_element "$plio_pid" AXButton '隐私'
     snapshot_ax settings-privacy
-    "$helper" press "$paste_pid" AXCheckBox '生成链接预览'
+    "$helper" press "$plio_pid" AXCheckBox '生成链接预览'
     expect_sql "SELECT json_extract(settings,'$.link_previews') FROM config" 0
-    "$helper" close-window "$paste_pid" 'Plio 设置'
+    "$helper" close-window "$plio_pid" 'Plio 设置'
     disabled_network
     menu_item '打开设置…'
     snapshot_ax settings-reopened 'AXButton | 通用'
-    click_element "$paste_pid" AXButton '通用'
+    click_element "$plio_pid" AXButton '通用'
     # This button can be below the visible part of the General scroll view.
     snapshot_ax settings-before-clear '条历史记录 · 已占用'
-    "$helper" press "$paste_pid" AXButton '清空全部历史…'
+    "$helper" press "$plio_pid" AXButton '清空全部历史…'
     snapshot_ax clear-confirmation 清空全部剪贴板历史
     grep -Fq '清空全部剪贴板历史？' "$evidence/clear-confirmation.ax.txt"
     grep -Fq '已固定到分组的内容不会被删除' "$evidence/clear-confirmation.ax.txt"
-    click_element "$paste_pid" AXButton '取消'
+    click_element "$plio_pid" AXButton '取消'
     [[ $(sql 'SELECT count(*) FROM items') -gt 0 ]]
-    "$helper" press "$paste_pid" AXButton '清空全部历史…'
+    "$helper" press "$plio_pid" AXButton '清空全部历史…'
     snapshot_ax clear-confirmed '清空全部剪贴板历史？'
-    "$helper" press "$paste_pid" AXButton '清空全部历史'
+    "$helper" press "$plio_pid" AXButton '清空全部历史'
     expect_sql 'SELECT count(*) FROM items WHERE deleted_at IS NULL' 0
     show_for_target empty
     snapshot_panel empty
@@ -383,7 +383,7 @@ ime_composition() {
     "$helper" key 36
     sleep 0.32
     snapshot_panel ime-after-enter
-    "$helper" visible "$paste_pid" yes
+    "$helper" visible "$plio_pid" yes
     if grep -Fq '"event":"paste"' "$evidence/target-B.jsonl"; then
         echo '目标 App 在组字用例收到了粘贴'
         return 1
@@ -391,12 +391,12 @@ ime_composition() {
 }
 
 quick_slot() {
-    local slot="$1" code="$2" expected="paste verify slot $slot"
+    local slot="$1" code="$2" expected="plio verify slot $slot"
     show_for_target "quick-slot-$slot"
     snapshot_ax "quick-slot-$slot-before"
     "$helper" key "$code" cmd
     sleep 0.42
-    "$helper" windows "$paste_pid" >"$evidence/quick-slot-$slot-after.windows.json"
+    "$helper" windows "$plio_pid" >"$evidence/quick-slot-$slot-after.windows.json"
     /usr/bin/python3 - "$evidence/target-B.jsonl" "$expected" <<'PY'
 import json
 import sys
@@ -409,15 +409,15 @@ values = [e["text"] for e in entries[focus + 1:] if e["event"] == "paste"]
 assert values == [expected], (expected, values)
 print(values[0])
 PY
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
 }
 
 double_click() {
-    target B copy 'paste verify double click'
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify double click'" 1
+    target B copy 'plio verify double click'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify double click'" 1
     show_for_target double-click
-    click_element "$paste_pid" AXStaticText 'paste verify double click' double
-    "$helper" visible "$paste_pid" no
+    click_element "$plio_pid" AXStaticText 'plio verify double click' double
+    "$helper" visible "$plio_pid" no
     /usr/bin/python3 - "$evidence/target-B.jsonl" <<'PY'
 import json
 import sys
@@ -426,15 +426,15 @@ from pathlib import Path
 entries = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 focus = max(i for i, e in enumerate(entries) if e["event"] == "focus")
 values = [e["text"] for e in entries[focus + 1:] if e["event"] == "paste"]
-assert values == ["paste verify double click"], values
+assert values == ["plio verify double click"], values
 print(values[0])
 PY
 }
 
 
 disabled_network() {
-    local observer url='https://example.org/?paste-e2e-network-disabled'
-    /usr/bin/nettop -n -P -d -p "$paste_pid" -L 7 -s 1 -J bytes_in,bytes_out >"$evidence/network-disabled.csv" 2>"$evidence/network-disabled.stderr" &
+    local observer url='https://example.org/?plio-e2e-network-disabled'
+    /usr/bin/nettop -n -P -d -p "$plio_pid" -L 7 -s 1 -J bytes_in,bytes_out >"$evidence/network-disabled.csv" 2>"$evidence/network-disabled.stderr" &
     observer=$!
     printf '%s\n' "$observer" >"$evidence/nettop.pid"
     sleep 1.1
@@ -447,34 +447,34 @@ disabled_network() {
 }
 
 soft_delete() {
-    target B copy 'paste verify soft delete'
-    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify soft delete' AND deleted_at IS NULL" 1
+    target B copy 'plio verify soft delete'
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='plio verify soft delete' AND deleted_at IS NULL" 1
     show_for_target soft-delete
-    click_element "$paste_pid" AXStaticText 'paste verify soft delete'
+    click_element "$plio_pid" AXStaticText 'plio verify soft delete'
     "$helper" key 51
-    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify soft delete' AND deleted_at IS NOT NULL" 1
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='plio verify soft delete' AND deleted_at IS NOT NULL" 1
     snapshot_ax soft-delete-after
 }
 
 paste_preferences() {
     menu_item '打开设置…'
     snapshot_ax preferences-window 'AXButton | 通用'
-    click_element "$paste_pid" AXButton '通用'
-    "$helper" press "$paste_pid" AXRadioButton '复制到剪贴板'
+    click_element "$plio_pid" AXButton '通用'
+    "$helper" press "$plio_pid" AXRadioButton '复制到剪贴板'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
-    "$helper" increment "$paste_pid" AXSlider '保留时长'
+    "$helper" increment "$plio_pid" AXSlider '保留时长'
     expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
-    click_element "$paste_pid" AXButton '快捷键'
+    click_element "$plio_pid" AXButton '快捷键'
     snapshot_ax shortcut-settings '纯文本模式'
     grep -Fq 'Shift' "$evidence/shortcut-settings.ax.txt"
-    click_element "$paste_pid" AXButton '权限'
+    click_element "$plio_pid" AXButton '权限'
     snapshot_ax granted-settings '辅助功能'
-    "$helper" close-window "$paste_pid" 'Plio 设置'
-    target B plain 'paste verify copy-only'
-    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify copy-only'" 1
+    "$helper" close-window "$plio_pid" 'Plio 设置'
+    target B plain 'plio verify copy-only'
+    expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='plio verify copy-only'" 1
     show_for_target copy-only
     "$helper" watch-key 36 >"$evidence/copy-only-board.log"
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
     grep -Fq 'com.paste.app.self-origin' "$evidence/copy-only-board.log"
     /usr/bin/python3 - "$evidence/target-B.jsonl" <<'NORECEIPT'
 import json, sys
@@ -484,12 +484,12 @@ assert "paste" not in events[len(events) - events[::-1].index("focus"):]
 NORECEIPT
     menu_item '打开设置…'
     snapshot_ax preferences-reopened 'AXButton | 通用'
-    click_element "$paste_pid" AXButton '通用'
+    click_element "$plio_pid" AXButton '通用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" copy_to_clipboard
     expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
-    "$helper" press "$paste_pid" AXRadioButton '粘贴到当前应用'
+    "$helper" press "$plio_pid" AXRadioButton '粘贴到当前应用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" paste_to_active_app
-    "$helper" close-window "$paste_pid" 'Plio 设置'
+    "$helper" close-window "$plio_pid" 'Plio 设置'
     # Collect the copy-only evidence even when automatic paste is unavailable.
     grep -Fq '已授权' "$evidence/granted-settings.ax.txt"
 }

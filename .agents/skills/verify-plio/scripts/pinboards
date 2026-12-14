@@ -1,6 +1,6 @@
 #!/bin/bash
 # Loaded only by verify while it owns the isolated Plio, targets and clipboard.
-[[ ${PASTE_VERIFY_IN_SESSION:-} == 1 ]] || exit 2
+[[ ${PLIO_VERIFY_IN_SESSION:-} == 1 ]] || exit 2
 context_step=0
 
 board_keys() {
@@ -9,29 +9,29 @@ board_keys() {
     sleep 0.2
 }
 
-board_click() { click_element "$paste_pid" AXButton "$1"; }
+board_click() { click_element "$plio_pid" AXButton "$1"; }
 
 context_action() {
     context_step=$((context_step + 1))
     local label="${name:-board}-$context_step-$3"
     snapshot_ax "$label-before" "$2"
     sleep 0.22
-    click_element "$paste_pid" "$1" "$2" right
+    click_element "$plio_pid" "$1" "$2" right
     snapshot_ax "$label" "AXMenuItem | $3"
-    "$helper" press "$paste_pid" AXMenuItem "$3"
+    "$helper" press "$plio_pid" AXMenuItem "$3"
     sleep 0.32
 }
 
 board_drag() {
     local from to x1 y1 x2 y2
-    from=$("$helper" point "$paste_pid" "$1" "$2")
-    to=$("$helper" point "$paste_pid" "$3" "$4")
+    from=$("$helper" point "$plio_pid" "$1" "$2")
+    to=$("$helper" point "$plio_pid" "$3" "$4")
     read -r x1 y1 <<<"$from"
     read -r x2 y2 <<<"$to"
     echo "drag $2 ($x1,$y1) -> $4 ($x2,$y2)"
     "$helper" drag "$x1" "$y1" "$x2" "$y2"
     sleep 0.32
-    "$helper" visible "$paste_pid" yes
+    "$helper" visible "$plio_pid" yes
 }
 
 board_manage() {
@@ -48,16 +48,16 @@ board_manage() {
     expect_sql 'SELECT name FROM pinboards' ab
     expect_sql "SELECT color IN ('red','orange','yellow','green','teal','blue','purple','pink','gray') FROM pinboards" 1
     snapshot_ax board-active 'AXButton | 搜索全部记录，当前为ab'
-    click_element "$paste_pid" AXButton ab right
+    click_element "$plio_pid" AXButton ab right
     snapshot_ax board-palette 'AXMenuItem | 重命名'
     for color in 红色 橙色 黄色 绿色 青色 蓝色 紫色 粉色 灰色; do
         grep -Fq "$color" "$evidence/board-palette.ax.txt"
     done
-    click_element "$paste_pid" AXMenuItem 灰色
+    click_element "$plio_pid" AXMenuItem 灰色
     expect_sql 'SELECT color FROM pinboards' gray
-    click_element "$paste_pid" AXButton ab right
+    click_element "$plio_pid" AXButton ab right
     snapshot_ax board-palette-gray 'AXMenuItem | 蓝色'
-    click_element "$paste_pid" AXMenuItem 蓝色
+    click_element "$plio_pid" AXMenuItem 蓝色
     expect_sql 'SELECT color FROM pinboards' blue
     context_action AXButton ab 重命名
     snapshot_ax board-edit 'AXButton | 保存'
@@ -67,7 +67,7 @@ board_manage() {
     expect_sql 'SELECT name||color FROM pinboards' cdblue
     board_click 新建分组
     board_keys 14 3
-    xy=$("$helper" point "$paste_pid" AXButton 新建分组)
+    xy=$("$helper" point "$plio_pid" AXButton 新建分组)
     read -r x y <<< "$xy"
     "$helper" click "$(awk -v x="$x" 'BEGIN {print x + 48}')" "$y"
     expect_sql "$order" cd,ef
@@ -79,7 +79,7 @@ board_manage() {
     expect_sql "$order" cd
     snapshot_ax board-neighbor 'AXButton | 搜索全部记录，当前为cd'
     board_click 剪贴板历史
-    context_action AXStaticText 'paste verify alpha' cd
+    context_action AXStaticText 'plio verify alpha' cd
     expect_sql 'SELECT count(*) FROM pinboard_items' 1
     context_action AXButton cd 删除分组
     snapshot_ax board-confirm '删除分组？'
@@ -88,7 +88,7 @@ board_manage() {
     context_action AXButton cd 删除分组
     board_click 删除
     expect_sql 'SELECT count(*) FROM pinboards' 0
-    expect_sql "SELECT count(*) FROM items WHERE inline_text='paste verify alpha' AND history_removed_at IS NULL AND deleted_at IS NULL" 1
+    expect_sql "SELECT count(*) FROM items WHERE inline_text='plio verify alpha' AND history_removed_at IS NULL AND deleted_at IS NULL" 1
 }
 
 # This checks the payload and group order in both permission states.
@@ -96,9 +96,9 @@ board_manage() {
 board_paste() {
     local label="$1" expected="$2"
     "$helper" watch-key 36 >"$evidence/$label-board.log"
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
     grep -Fq 'com.paste.app.self-origin' "$evidence/$label-board.log"
-    "$helper" ax "$paste_pid" >"$evidence/$label-hud.ax.txt"
+    "$helper" ax "$plio_pid" >"$evidence/$label-hud.ax.txt"
     if grep -Fq 'AXButton | 开启自动粘贴' "$evidence/$label-hud.ax.txt"; then
         echo "Untrusted Plio copied the card. Selecting Paste in the target app."
         "$helper" frontmost | grep -F "pid=$target_b"
@@ -108,7 +108,7 @@ board_paste() {
         sleep 0.6
         # Do not open the next context menu while the previous toast is being ordered out.
         for _ in {1..24}; do
-            "$helper" ax "$paste_pid" >"$evidence/$label-after-hud.ax.txt"
+            "$helper" ax "$plio_pid" >"$evidence/$label-after-hud.ax.txt"
             if ! grep -Fq 'AXButton | 开启自动粘贴' "$evidence/$label-after-hud.ax.txt"; then break; fi
             sleep 0.18
         done
@@ -137,7 +137,7 @@ board_members() {
 }
 
 board_drag_and_paste() {
-    local one='paste verify alpha' two='paste verify beta'
+    local one='plio verify alpha' two='plio verify beta'
     show_for_target board-drag
     context_action AXStaticText "$one" 新建分组并固定…
     snapshot_ax board-create-pinned '未命名'
@@ -156,7 +156,7 @@ board_drag_and_paste() {
     board_drag AXStaticText "$one" AXStaticText "$two"
     snapshot_ax board-after-reorder "$two"
     board_members pr "$one,$two"
-    click_element "$paste_pid" AXStaticText "$two"
+    click_element "$plio_pid" AXStaticText "$two"
     board_paste pinboard-reordered "$two"
     board_members pr "$one,$two"
 }
@@ -164,9 +164,9 @@ board_drag_and_paste() {
 board_navigation() {
     local first
     show_for_target board-navigation
-    context_action AXStaticText 'paste verify alpha' 新建分组并固定…
+    context_action AXStaticText 'plio verify alpha' 新建分组并固定…
     board_keys 13 40 36
-    board_members wk 'paste verify alpha'
+    board_members wk 'plio verify alpha'
     first=$(sql 'SELECT name FROM pinboards ORDER BY position LIMIT 1')
     "$helper" key 48 ctrl
     snapshot_ax board-wrap 'AXButton | 搜索全部记录，当前为剪贴板历史'
@@ -179,13 +179,13 @@ board_navigation() {
     sleep 0.3
     board_keys 11 14 17 0
     # Direct typing from a group also starts with the global, deduplicated set.
-    snapshot_ax board-all 'paste verify beta'
+    snapshot_ax board-all 'plio verify beta'
     grep -Fq 'AXTextField | beta' "$evidence/board-all.ax.txt"
     if grep -Eq 'AXMenuButton \| (wk|全部记录|剪贴板历史)' "$evidence/board-all.ax.txt"; then return 1; fi
     board_click '筛选分组 wk'
     snapshot_ax board-restricted '在「wk」中未找到匹配记录'
     board_click '筛选分组 wk'
-    snapshot_ax board-unrestricted 'paste verify beta'
+    snapshot_ax board-unrestricted 'plio verify beta'
     grep -Fq 'AXTextField | beta' "$evidence/board-unrestricted.ax.txt"
     board_click 返回剪贴板历史
     snapshot_ax board-history 'AXButton | 搜索全部记录，当前为剪贴板历史'
@@ -195,15 +195,15 @@ board_navigation() {
     snapshot_ax board-suggestion 'AXButton | wk'
     board_keys 125 36
     snapshot_ax board-filtered 'AXStaticText | wk'
-    grep -Fq 'paste verify alpha' "$evidence/board-filtered.ax.txt"
-    if grep -Fq 'paste verify beta' "$evidence/board-filtered.ax.txt"; then return 1; fi
+    grep -Fq 'plio verify alpha' "$evidence/board-filtered.ax.txt"
+    if grep -Fq 'plio verify beta' "$evidence/board-filtered.ax.txt"; then return 1; fi
     board_click '筛选分组 wk'
-    snapshot_ax board-dedup 'paste verify beta'
-    [[ $(grep -Fc 'AXStaticText | paste verify alpha' "$evidence/board-dedup.ax.txt") == 1 ]] || return 1
+    snapshot_ax board-dedup 'plio verify beta'
+    [[ $(grep -Fc 'AXStaticText | plio verify alpha' "$evidence/board-dedup.ax.txt") == 1 ]] || return 1
 }
 
 board_title() {
-    local body='paste verify unchanged' title_sql title
+    local body='plio verify unchanged' title_sql title
     title_sql="SELECT custom_title FROM items WHERE inline_text='$body'"
     target B copy "$body"
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$body'" 1
@@ -236,7 +236,7 @@ board_title() {
     title=$(sql "$title_sql")
     [[ "$title" == 你好qvz ]] || return 1
     snapshot_ax board-title-saved "AXStaticText | $title"
-    click_element "$paste_pid" AXStaticText "$body"
+    click_element "$plio_pid" AXStaticText "$body"
     board_keys 49
     snapshot_ax board-title-preview "AXStaticText | $title"
     [[ $(grep -Fc "AXStaticText | $title" "$evidence/board-title-preview.ax.txt") == 2 ]] || return 1
@@ -262,25 +262,25 @@ clear_pinboard_history() {
     menu_item 清空全部历史…
     snapshot_ax "$1" '清空全部剪贴板历史？'
     grep -Fq '已固定到分组的内容不会被删除' "$evidence/$1.ax.txt"
-    "$helper" press "$paste_pid" AXButton 清空全部历史
+    "$helper" press "$plio_pid" AXButton 清空全部历史
     expect_sql 'SELECT count(*) FROM items WHERE history_removed_at IS NULL' 0
 }
 
 board_lifetime() {
-    local body='paste verify lifetime' img='48 × 36 · PNG' hash file extra='paste verify in two groups'
+    local body='plio verify lifetime' img='48 × 36 · PNG' hash file extra='plio verify in two groups'
     local memberships="SELECT count(*) FROM pinboard_items p JOIN items i ON i.id=p.item_id"
     # A source's copy receipt can arrive before the clipboard monitor has sampled it.
     for text in "$body" "$extra"; do
         target B copy "$text"
         expect_sql "SELECT count(*) FROM items WHERE inline_text='$text' AND history_removed_at IS NULL AND deleted_at IS NULL" 1
     done
-    target B image "$scratch/paste-verify-fixture.png"
+    target B image "$scratch/plio-verify-fixture.png"
     # The capture baseline already contains this PNG. Wait for the recopy to move it to the front.
     expect_sql 'SELECT kind FROM items WHERE deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 1' image
     expect_sql "SELECT count(*) FROM items WHERE kind='image'" 1
     hash=$(sql "SELECT payload_blob_hash FROM items WHERE kind='image'")
     file="$data/blobs/${hash:0:2}/$hash"
-    cmp "$file" "$scratch/paste-verify-fixture.png"
+    cmp "$file" "$scratch/plio-verify-fixture.png"
     show_for_target board-lifetime
     board_click 新建分组
     board_keys 34 31 36
@@ -296,23 +296,23 @@ board_lifetime() {
     done
     context_action AXStaticText "$img" io
     expect_sql "$memberships WHERE i.kind='image'" 1
-    click_element "$paste_pid" AXStaticText "$body"
+    click_element "$plio_pid" AXStaticText "$body"
     board_keys 51
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$body' AND history_removed_at IS NOT NULL AND deleted_at IS NULL" 1
     board_click io
-    click_element "$paste_pid" AXStaticText "$body"
+    click_element "$plio_pid" AXStaticText "$body"
     board_keys 51
     expect_sql "$memberships WHERE i.inline_text='$body'" 1
     clear_pinboard_history board-history-clear
-    cmp "$file" "$scratch/paste-verify-fixture.png"
+    cmp "$file" "$scratch/plio-verify-fixture.png"
     show_for_target board-after-clear
     snapshot_ax board-no-history '复制任何内容，这里就会自动记录'
     board_click kj
-    click_element "$paste_pid" AXStaticText "$body"
+    click_element "$plio_pid" AXStaticText "$body"
     board_paste board-pinned-text "$body"
     show_for_target board-png
     board_click io
-    click_element "$paste_pid" AXStaticText "$img"
+    click_element "$plio_pid" AXStaticText "$img"
     board_keys 49
     snapshot_ax board-image-preview "$img"
     board_keys 53
@@ -322,7 +322,7 @@ board_lifetime() {
     context_action AXStaticText "$extra" 彻底删除
     expect_sql "$memberships WHERE i.inline_text='$extra'" 0
     expect_sql "SELECT count(*) FROM items WHERE inline_text='$extra' AND deleted_at IS NOT NULL" 1
-    click_element "$paste_pid" AXStaticText "$img"
+    click_element "$plio_pid" AXStaticText "$img"
     board_keys 51
     expect_sql "$memberships WHERE i.kind='image'" 0
     expect_sql "SELECT count(*) FROM items WHERE kind='image' AND deleted_at IS NOT NULL" 1
@@ -341,8 +341,8 @@ board_multiselect() {
     done
     expect_sql "SELECT count(*) FROM items WHERE inline_text LIKE 'paste multi %' AND deleted_at IS NULL" 3
     show_for_target batch
-    click_element "$paste_pid" AXStaticText "$one"
-    click_element "$paste_pid" AXStaticText "$three" cmd
+    click_element "$plio_pid" AXStaticText "$one"
+    click_element "$plio_pid" AXStaticText "$three" cmd
     context_action AXStaticText "$one" 合并预览…
     snapshot_ax batch-preview 'AXButton | 复制'
     grep -A1 -F "AXStaticText | $one" "$evidence/batch-preview.ax.txt" | grep -Fxq "$three"
@@ -350,8 +350,8 @@ board_multiselect() {
     board_keys 53
     board_paste merged "$one"$'\n'"$three"
     show_for_target batch-create
-    click_element "$paste_pid" AXStaticText "$three"
-    click_element "$paste_pid" AXStaticText "$one" shift
+    click_element "$plio_pid" AXStaticText "$three"
+    click_element "$plio_pid" AXStaticText "$one" shift
     context_action AXStaticText "$two" 新建分组并固定…
     snapshot_ax batch-new '未命名'
     board_keys 46 32 36
@@ -365,26 +365,26 @@ board_multiselect() {
     board_keys 53
     "$helper" key 53
     sleep 0.22
-    "$helper" visible "$paste_pid" yes
-    click_element "$paste_pid" AXStaticText "$one"
+    "$helper" visible "$plio_pid" yes
+    click_element "$plio_pid" AXStaticText "$one"
     "$helper" key 123 shift
     sleep 0.24
     context_action AXStaticText "$two" 从分组移出
     board_members mu "$three"
     board_click 剪贴板历史
-    click_element "$paste_pid" AXStaticText "$one"
-    click_element "$paste_pid" AXStaticText "$three" cmd
+    click_element "$plio_pid" AXStaticText "$one"
+    click_element "$plio_pid" AXStaticText "$three" cmd
     board_drag AXStaticText "$one" AXButton mu
     board_members mu "$one,$three"
     board_click 新建分组
     board_keys 45 16 36
     snapshot_ax batch-new-destination 'AXButton | 搜索全部记录，当前为ny'
     board_click 剪贴板历史
-    click_element "$paste_pid" AXStaticText "$one"
-    click_element "$paste_pid" AXStaticText "$two" cmd
-    click_element "$paste_pid" AXMenuButton 更多操作
+    click_element "$plio_pid" AXStaticText "$one"
+    click_element "$plio_pid" AXStaticText "$two" cmd
+    click_element "$plio_pid" AXMenuButton 更多操作
     snapshot_ax batch-more 'AXMenuItem | 批量分组…'
-    "$helper" press "$paste_pid" AXMenuItem 批量分组…
+    "$helper" press "$plio_pid" AXMenuItem 批量分组…
     snapshot_ax batch-mixed '分组 mu | 部分加入'
     grep -Fq '分组 ny | 未加入' "$evidence/batch-mixed.ax.txt"
     board_click '分组 mu'
@@ -395,7 +395,7 @@ board_multiselect() {
     board_members mu "$two,$one,$three"
     board_members ny "$one,$two"
     "$helper" watch-key 8 cmd >"$evidence/multi-copy.log"
-    "$helper" visible "$paste_pid" no
+    "$helper" visible "$plio_pid" no
     grep -Fq 'com.paste.app.self-origin' "$evidence/multi-copy.log"
     expect_sql "SELECT count(*) FROM items WHERE inline_text LIKE 'paste multi %' AND deleted_at IS NULL" 3
 }
