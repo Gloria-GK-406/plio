@@ -91,6 +91,9 @@ jobs:
           rustup component add rustfmt clippy
       - name: Test and verify the self-contained EXE
         run: ./scripts/check-windows.ps1
+        env:
+          # Match the test host's software renderer on the non-interactive runner.
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --disable-gpu
       - name: Stage the tested binary
         if: inputs.version != ''
         run: Move-Item -LiteralPath dist/windows/Plio.exe -Destination "dist/Plio-$env:PLIO_VERSION-Windows-x64.exe"

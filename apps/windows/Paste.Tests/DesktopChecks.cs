@@ -74,6 +74,15 @@ internal static partial class Program
         if (args.Contains("--editor-ui")) { CardRenameChecks(); ContentEditorChecks(); SearchFocusChecks(); return; }
         if (args.Contains("--resize-ui")) { ResizeChecks(); return; }
         using var folder = new Scratch();
+        var bundle = Array.IndexOf(args, "--bundle");
+        if (bundle >= 0)
+        {
+            // Test browser initialization directly before the packaged app can
+            // turn a startup exception into its normal link-summary fallback.
+            using var profile = new Scratch();
+            WebChecks(profile.Path);
+            BundleChecks(args[bundle + 1]);
+        }
         var engine = new Engine(folder.Path);
         engine.Save(new { link_previews = false });
         using var host = new DesktopHost(engine);
@@ -90,7 +99,7 @@ internal static partial class Program
             PreviewChecks(host);
             LinkPreviewChecks(host);
             LinkPresentationChecks(host);
-            WebChecks(host);
+            if (bundle < 0) WebChecks(folder.Path);
             return;
         }
         if (!args.Contains("--motion-frames") && !args.Contains("--stack-ui"))
@@ -213,7 +222,7 @@ internal static partial class Program
         PreviewChecks(host);
         LinkPreviewChecks(host);
         LinkPresentationChecks(host);
-        WebChecks(host);
+        if (bundle < 0) WebChecks(folder.Path);
         ClearChecks(host);
         panel.Close();
         stack.Close();

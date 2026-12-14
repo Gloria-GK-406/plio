@@ -20,7 +20,8 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     override func clearHistory() {
         database.withLock {
             holding.withLock { $0 = true }
-            _ = release.wait(timeout: .now() + 3)
+            // Only the test releases the lock. Keep a watchdog for a main-thread deadlock.
+            _ = release.wait(timeout: .now() + 30)
             holding.withLock { $0 = false }
         }
     }
@@ -131,7 +132,7 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     let poll = Task { try await monitor.poll() }
     // Polling can start multiple reads before AppKit finishes activation.
     // Wait for our own window, even when other tests also open settings.
-    try await waitUntil {
+    try await waitUntil(timeout: .seconds(12)) {
         engine.blockedReads.withLock { $0 >= 2 } &&
             NSApp.windows.contains { $0.delegate === window && $0.title == "Plio 设置" && $0.isVisible }
     }

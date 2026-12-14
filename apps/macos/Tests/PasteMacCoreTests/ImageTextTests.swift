@@ -3,6 +3,7 @@ import PasteCoreBridge
 import Synchronization
 @testable import PasteMacCore
 import Testing
+import Vision
 
 private actor InterruptedImageTextBatch {
     private var interrupted = false
@@ -263,7 +264,24 @@ private func screenshot(width: Int = 1600, height: Int = 500, fontSize: CGFloat 
     #expect(ImageTextRecognition.sliceCount(width: 800, height: 10_000) == 5)
 }
 
-@MainActor @Test func visionKeepsFullTitlesAcrossWideScreenshot() async throws {
+// Some hosted macOS VMs cannot execute even a standalone Vision request.
+// Probe the system API, independently of Plio's recognition and indexing code.
+private let requiresVision = ConditionTrait.enabled("Hosted runner cannot run Vision OCR") {
+    guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else { return true }
+    let sample = try await screenshot()
+    var request = RecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = [Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "en-US")]
+    do {
+        _ = try await request.perform(on: sample)
+        return true
+    } catch {
+        print("Standalone Vision OCR unavailable: \(error)")
+        return false
+    }
+}
+
+@MainActor @Test(requiresVision) func visionKeepsFullTitlesAcrossWideScreenshot() async throws {
     let store = try TestStore()
     defer { try? store.remove() }
     let url = store.dir.appendingPathComponent("wide.png")
@@ -273,7 +291,7 @@ private func screenshot(width: Int = 1600, height: Int = 500, fontSize: CGFloat 
     #expect(recognized.localizedCaseInsensitiveContains("quarterly report"))
 }
 
-@MainActor @Test func visionReadsSmallBodyTextAtBothEndsOfScrollingScreenshot() async throws {
+@MainActor @Test(requiresVision) func visionReadsSmallBodyTextAtBothEndsOfScrollingScreenshot() async throws {
     let store = try TestStore()
     defer { try? store.remove() }
     let url = store.dir.appendingPathComponent("scrolling.png")
@@ -283,7 +301,7 @@ private func screenshot(width: Int = 1600, height: Int = 500, fontSize: CGFloat 
     #expect(recognized.localizedCaseInsensitiveContains("quarterly"))
 }
 
-@MainActor @Test func residentAppObservesExternalImageTextSettingsWithoutAnotherClipboardWrite() async throws {
+@MainActor @Test(requiresVision) func residentAppObservesExternalImageTextSettingsWithoutAnotherClipboardWrite() async throws {
     _ = NSApplication.shared
     let store = try TestStore()
     defer { try? store.remove() }
@@ -306,7 +324,7 @@ private func screenshot(width: Int = 1600, height: Int = 500, fontSize: CGFloat 
     #expect(try store.engine.queryCards(filter: .init()).items.count == 1)
 }
 
-@MainActor @Test func visionBackfillsBilingualScreenshotAndRefreshesCurrentSearch() async throws {
+@MainActor @Test(requiresVision) func visionBackfillsBilingualScreenshotAndRefreshesCurrentSearch() async throws {
     _ = NSApplication.shared
     let store = try TestStore()
     defer { try? store.remove() }

@@ -89,7 +89,6 @@ internal static partial class Program
         Console.WriteLine("PASS  persistent history, filters, pins and clear");
         ModelChecks(engine);
         Console.WriteLine("PASS  selection, Stack and preferences");
-        if (Array.IndexOf(args, "--bundle") is var index && index >= 0) BundleChecks(args[index + 1]);
         DesktopChecks(args);
         if (!args.Contains("--motion-frames"))
             Console.WriteLine("PASS  WPF windows, search, preview, Stack and settings");

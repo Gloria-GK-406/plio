@@ -134,6 +134,7 @@ macOS 在仓库根目录运行静态检查、Rust/Swift 自动化测试与 `.app
 Rust 测试阶段默认最多运行 300 秒，可通过 `PASTE_RUST_TEST_TIMEOUT_SECONDS` 调整。
 万条记录的搜索测试校验结果数量、分页和数据库大小。每组查询的耗时中位数仅供参考，可在同一台机器上运行 `cargo test --locked -p paste-core --test search_latency -- --nocapture` 查看。
 GitHub Actions 使用 `./scripts/check.sh --ci`，强制临时签名并跳过[需要交互式桌面的测试](scripts/macos-desktop-tests.txt)。默认本地检查保留这些测试。
+在 GitHub Actions 上，四个依赖真实 OCR 的用例会先用样图直接调用系统 Vision。仅当系统请求抛出错误时才跳过相应用例，并记录错误。其他索引、搜索和取消测试照常运行。本机默认运行全部 Vision 用例。
 在已解锁桌面执行 `./scripts/check.sh --native-drop`，可额外验证拖到其他应用、拖入分组、组内双向排序和标签排序。测试期间请勿移动指针。也可按模块单独运行以下命令。
 
 ```sh

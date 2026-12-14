@@ -311,12 +311,15 @@ struct PinboardConsistencyTests {
                 $0.animation = nil
             })
         window.contentView = view
-        defer { window.contentView = nil }
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
         try await waitUntil {
             view.layoutSubtreeIfNeeded()
             guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id] else { return false }
             return abs(viewport.maxX - frame.maxX) < 1
         }
+        // Let the scroller commit its backing store after the geometry callback.
+        pumpMainRunLoop(window: window)
 
         // Compare the two ends of the same outline so the test works with
         // different display profiles, backing scales and Reduce Motion.

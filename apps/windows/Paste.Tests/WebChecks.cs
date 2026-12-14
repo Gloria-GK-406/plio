@@ -7,7 +7,7 @@ namespace Paste.Tests;
 
 internal static partial class Program
 {
-    private static void WebChecks(DesktopHost host)
+    private static void WebChecks(string directory)
     {
         try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
         catch (WebView2RuntimeNotFoundException)
@@ -16,7 +16,7 @@ internal static partial class Program
             return;
         }
 
-        var browser = WebPreview.Create(host.Engine.DirectoryPath);
+        var browser = WebPreview.Create(directory);
         browser.CreationProperties.AdditionalBrowserArguments = "--disable-background-networking";
         var target = new System.Windows.Controls.Border { Margin = new Thickness(18, 32, 18, 26) };
         var owner = new Window
@@ -31,7 +31,7 @@ internal static partial class Program
         try
         {
             var startup = browser.EnsureCoreWebView2Async();
-            Until(() => startup.IsCompleted, "WebView2 initialization", 20000);
+            Until(() => startup.IsCompleted, "WebView2 initialization", PreviewSite.TimeoutMs);
             startup.GetAwaiter().GetResult();
             var web = browser.CoreWebView2;
             var environment = web.Environment;

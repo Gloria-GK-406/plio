@@ -209,7 +209,7 @@ extension EditingPageTests {
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         try await waitUntil { view.layoutSubtreeIfNeeded(); return reads > 0 }
-        func inkWidth(_ side: CGFloat) async throws -> Int {
+        func ink(_ side: CGFloat) async throws -> (width: Int, coverage: CGFloat) {
             view.rootView = cardView(side: side)
             try await Task.sleep(for: .milliseconds(90))
             view.layoutSubtreeIfNeeded()
@@ -218,22 +218,29 @@ extension EditingPageTests {
             let scale = CGFloat(pixels.pixelsWide) / view.bounds.width
             let y = Int((DeckCardLayout(side: side).headerHeight + 12) * scale)
             let columns = Int(10 * scale)..<Int(180 * scale)
-            return columns.count { x in
-                (y..<(y + Int(24 * scale))).contains { row in
-                    (pixels.colorAt(x: x, y: row)?.usingColorSpace(.sRGB)?.redComponent ?? 1) < 0.5
+            var coverage: CGFloat = 0
+            var width = 0
+            for x in columns {
+                var darkest: CGFloat = 1
+                for row in y..<(y + Int(24 * scale)) {
+                    let red = pixels.colorAt(x: x, y: row)?.usingColorSpace(.sRGB)?.redComponent ?? 1
+                    coverage += 1 - red
+                    darkest = min(darkest, red)
                 }
+                if darkest < 0.5 { width += 1 }
             }
+            return (width, coverage)
         }
-        let initial = try await inkWidth(222)
+        let initial = try await ink(222)
         let before = reads
-        let adjacent = try await inkWidth(223)
+        let adjacent = try await ink(223)
         #expect(reads == before)
-        let large = try await inkWidth(300)
-        let restored = try await inkWidth(222)
-        #expect(initial > 50)
-        #expect(initial == adjacent)
-        #expect(large > initial + 5)
-        #expect(restored == initial)
+        let large = try await ink(300)
+        let restored = try await ink(222)
+        #expect(initial.width > 50)
+        #expect(initial.width == adjacent.width)
+        #expect(large.width > initial.width + 5)
+        #expect(restored.width == initial.width)
         // A formatting-only edit can change neither the body nor its sort key.
         let previousReads = reads
         rich.contentRevision += 1
@@ -241,9 +248,10 @@ extension EditingPageTests {
             reads += 1
             return .text(text: sample, rich: nil)
         }
-        let plain = try await inkWidth(222)
+        let plain = try await ink(222)
         #expect(reads > previousReads)
-        #expect(plain < initial)
+        // At 1x the regular and bold glyphs can occupy the same pixel columns.
+        #expect(plain.coverage < initial.coverage)
     }
 
     @Test(arguments: [true, false])

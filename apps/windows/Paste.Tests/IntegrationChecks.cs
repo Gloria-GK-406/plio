@@ -333,7 +333,7 @@ internal static partial class Program
 
     [DllImport("user32")] private static extern bool PostMessageW(nint hwnd, uint message, nint w, nint l);
 
-    private static void BundlePreview(PrivateDesktop.Child app, PreviewSite site)
+    private static void BundlePreview(PrivateDesktop.Child app, PreviewSite site, string data)
     {
         try { Console.WriteLine($"WEB   packaged preview runtime {CoreWebView2Environment.GetAvailableBrowserVersionString()}"); }
         catch (WebView2RuntimeNotFoundException) { Console.WriteLine("SKIP  packaged web preview (no runtime)"); return; }
@@ -354,8 +354,16 @@ internal static partial class Program
         }
         KeyPair(0x20);
         Until(() => WindowsOf(app).Contains("链接"), "packaged link bubble visible");
-        Until(() => site.Requested.Task.IsCompleted || app.HasExited,
-            "packaged WebView2 loads redirected page", PreviewSite.TimeoutMs);
+        try
+        {
+            Until(() => site.Requested.Task.IsCompleted || app.HasExited,
+                "packaged WebView2 loads redirected page", PreviewSite.TimeoutMs);
+        }
+        catch (InvalidOperationException)
+        {
+            Console.WriteLine($"WEB   packaged browser profile created={Directory.Exists(Path.Combine(data, "WebPreview"))}");
+            throw;
+        }
         Check(!app.HasExited && site.Requested.Task.IsCompletedSuccessfully,
             "packaged app remains running and requests the redirected page resource");
         site.Finish.TrySetResult();
@@ -373,6 +381,11 @@ internal static partial class Program
         File.Copy(executable, isolatedExe);
         var data = Path.Combine(dir.Path, "本地数据 Profile");
         var database = Path.Combine(data, "paste.sqlite3");
+        // This smoke test verifies navigation, not the WPF animation clock on a hidden desktop.
+        Directory.CreateDirectory(data);
+        var save = new WindowPreferences(Animations: false).SaveAsync(data);
+        Until(() => save.IsCompleted, "packaged preview preferences ready");
+        save.GetAwaiter().GetResult();
         PrivateDesktop.Child Launch(string option)
         {
             var variables = new[] { "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64" }.ToDictionary(key => key, Environment.GetEnvironmentVariable);
@@ -397,6 +410,7 @@ internal static partial class Program
             Check(!process.HasExited, "packaged process started");
             using var engine = new Engine(data);
             Until(() => engine.State().Settings.IgnoredAppsInitialized, "packaged preferences ready", 10000);
+            Check(engine.State().Settings.LinkPreviews, "packaged profile enables link previews");
             Pump(800);
             var values = new Dictionary<uint, byte[]> { [ClipboardFormats.Unicode] = ClipboardFormats.Text("打包检查 OK") };
             ClipboardFormats.Write(sender.Handle, Native.GetClipboardSequenceNumber(), values);
@@ -419,7 +433,7 @@ internal static partial class Program
                     Console.WriteLine("Package windows " + string.Join(" | ", WindowsOf(process)));
                     throw;
                 }
-                if (option == "--show") BundlePreview(process, site);
+                if (option == "--show") BundlePreview(process, site, data);
             }
             Check(WindowsOf(process).Contains("hidden Plio · 剪贴板历史"), "opening settings dismisses history");
             Console.WriteLine("PASS  packaged capture, single instance, history and settings activation");
