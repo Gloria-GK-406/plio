@@ -10,10 +10,13 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Paste.ico</ApplicationIcon>
-    <Version>0.1.0</Version>
+    <Version>0.0.0</Version>
+    <Version Condition="'$(PLIO_VERSION)' != ''">$(PLIO_VERSION)</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyName>Plio</AssemblyName>
     <RootNamespace>Paste</RootNamespace>
     <Product>Plio</Product>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Description>Plio 剪贴板历史</Description>
     <WorkspaceRoot>$(MSBuildThisFileDirectory)..\..\..</WorkspaceRoot>
     <CargoOutput Condition="'$(CARGO_TARGET_DIR)' == ''">$(WorkspaceRoot)\target</CargoOutput>
@@ -26,6 +29,7 @@
     <Content Include="$(CargoOutput)\$(CargoProfile)\paste_windows.dll" Link="paste_windows.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Resource Include="Assets\Paste.ico" />
     <EmbeddedResource Include="Assets\*.wav" />
+    <EmbeddedResource Include="$(WorkspaceRoot)\LICENSE" LogicalName="Plio.LICENSE" />
     <InternalsVisibleTo Include="Paste.Tests" />
   </ItemGroup>
   <ItemGroup>

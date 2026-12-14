@@ -15,7 +15,7 @@ Windows 上默认历史快捷键被占用时，Plio 会依次尝试 `Ctrl+Alt+V`
 
 历史面板打开且没有多选时，无论翻到了哪一页、选中了哪张卡片，复制内容或将截图存到剪贴板后，面板都会滑回最左侧并选中最新内容，按回车即可粘贴。重复复制也会选中置顶的卡片。搜索时只跟随符合当前筛选的内容，预览时会等到关闭预览后再切换。开启系统的「减少动态效果」后，面板会直接定位到新卡片。
 
-在「设置 → 隐私」开启「生成链接预览」后，复制公网链接时，Plio 会联网获取网页标题、站点图标和网页声明的分享图。历史卡片优先显示分享图，没有可用的分享图时居中显示站点图标。Plio Stack 在每条链接左侧显示站点图标。粘贴时仍使用原始网址。
+「设置 → 隐私」中的「生成链接预览」默认开启。复制公网链接时，Plio 会联网获取网页标题、站点图标和网页声明的分享图。历史卡片优先显示分享图，没有可用的分享图时居中显示站点图标。Plio Stack 在每条链接左侧显示站点图标。粘贴时仍使用原始网址。
 
 ## 编辑卡片内容
 
@@ -106,7 +106,7 @@ open dist/Plio.app
 
 若每次构建后都需要重新授权，运行 `codesign -d -r- dist/Plio.app`。固定开发签名的 `designated` 行应包含 `io.github.mangatal.plio` 和同一个 `certificate leaf` 指纹。若只显示 `cdhash`，请检查登录钥匙串中是否有可用的签名身份，并确认打开的是刚构建的应用。
 
-制作 GitHub Release 安装包时，用 `./scripts/build-macos-app.sh --adhoc` 显式生成临时签名版本。发布包升级后，用户可能需要重新授予辅助功能权限。
+GitHub Release 的 macOS 包使用临时签名，未经 Apple 公证。升级后可能需要重新授予辅助功能权限。Windows 包未签名，系统可能提示发布者未知。
 
 Plio 直接创建或打开 v7 数据库。遇到其他版本或已有内容但没有版本号的数据库时，应用会保留原库并提示退出，不会自动迁移或清空数据。
 
@@ -128,6 +128,7 @@ macOS 在仓库根目录运行静态检查、Rust/Swift 自动化测试与 `.app
 ```
 
 Rust 测试阶段默认最多运行 300 秒，可通过 `PASTE_RUST_TEST_TIMEOUT_SECONDS` 调整。
+GitHub Actions 使用 `./scripts/check.sh --ci`，强制临时签名并跳过[需要交互式桌面的测试](scripts/macos-desktop-tests.txt)。默认本地检查保留这些测试。
 在已解锁桌面执行 `./scripts/check.sh --native-drop`，可额外验证拖到其他应用、拖入分组、组内双向排序和标签排序。测试期间请勿移动指针。也可按模块单独运行以下命令。
 
 ```sh
@@ -139,5 +140,36 @@ cargo test --workspace
 (cd apps/macos && swift build && swift test --no-parallel)
 codesign --verify --strict --verbose dist/Plio.app  # 打包后执行
 ```
+
+## 发布版本
+
+发布说明由维护者在 [CHANGELOG.md](CHANGELOG.md) 中编写。每个有用户可见变更的 PR 都要在 `## Unreleased` 下补充条目，用三级标题按新功能、体验优化或问题修复分组。一个 PR 可以记录多个功能，压缩合并不会丢失这些条目。
+
+1. 准备正式版时，对照已合并的 PR 和提交记录检查遗漏。将待发布条目移至对应的二级标题下，例如 `## 1.0.0`。标题只写版本号，顶部保留 `## Unreleased`。
+2. 在仓库根目录运行 `python3 -B scripts/generate-changelog.py v1.0.0` 预览。把更新日志随代码一起提交，确认目标提交的[双端 CI](.github/workflows/ci.yml) 已通过。
+3. 在该提交上创建并推送带注释的 Tag，触发[发布工作流](.github/workflows/release.yml)。
+
+```sh
+git tag -a v1.0.0 -m "Plio v1.0.0"
+git push origin refs/tags/v1.0.0
+```
+
+推送即启动发布，无需手动创建 Release。正式版使用 `vX.Y.Z`，预发布版使用 `vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`，序号从 1 开始。预发布版和较旧版本不会取代最新正式版。版本号从 Tag 写入两端，未指定版本的本地构建使用 `0.0.0`。
+
+- 工作流用 GitHub 自带的 `GITHUB_TOKEN`，仅发布任务需要 `contents: write`。公开仓库可使用 GitHub 标准托管运行器，私有仓库运行前请确认 Actions 配额。
+- 同一提交的 macOS 和 Windows 测试、打包及更新说明生成全部成功后，工作流才创建草稿，上传 Apple 芯片 DMG、Windows x64 独立 EXE 和 `SHA256SUMS.txt`。核对远端文件摘要及 Tag 指向后自动发布。
+- 正式版只读取对应版本的正文。预发布版优先读取专属条目（如 `## 1.1.0-rc.1`），没有该标题时使用 `## Unreleased`。找不到所需章节、正文为空或标题重复时，工作流会在打包前停止。提交标题不会写入发布说明。
+- 工作流自动附加安装说明、签名提示和校验方法。有上一个可对比版本时，附上完整变更链接。正式版只与较低的正式版对比，预发布版也可与之前的预发布版对比。
+- 临时失败时，在 Actions 中重跑原工作流。中间产物保留 3 天，过期后重跑全部任务。工作流仅续传同一 Tag、同一提交创建的自动草稿，不替换已发布版本或人工草稿。需要改代码时，请用新 Tag 发布。
+
+本地可离线验证发布逻辑。
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+```
+
+## 开源许可
+
+Plio 采用 [MIT 许可证](LICENSE)。第三方依赖遵循各自的许可证。
 
 Created in [T3 Code](https://t3.codes).

@@ -14,6 +14,12 @@
 - **改动 Rust FFI 后**：必须先运行 `./scripts/build-macos-ffi.sh` 重新生成 `apps/macos/Generated/` 与 `libpaste_ffi.a`，再编译或测试 `apps/macos`
 - **真实桌面指针拖拽测试**：`PASTE_NATIVE_DROP_TEST=1 swift test --package-path apps/macos --filter NativeDropTests`（需桌面未锁屏，锁屏会立即快速失败）
 
+## 更新日志
+
+- 每个包含用户可见变更的 PR 都要同步更新根目录 `CHANGELOG.md` 的 `## Unreleased`。用简体中文描述用户能做什么、哪些行为发生了变化，平台特有的改动标注 macOS 或 Windows。
+- 按需使用 `### 新功能`、`### 体验优化`、`### 问题修复` 等三级标题。合并重复条目，保留同一 PR 中的不同功能。纯内部重构、测试和文档改动可省略。
+- 仅在准备发布时将待发布条目整理到对应的二级版本标题（如 `## 1.1.0`），顶部保留 `## Unreleased`。核对 PR 和提交记录以检查遗漏，不要直接复制提交标题作为发布文案。发布前运行 `python3 -B scripts/generate-changelog.py v1.1.0` 预览，使用实际 Tag 替换示例。
+
 ## 跨层架构不变量
 
 1. **SQLite 写锁外执行慢 I/O**：文件存在性探测（`stat`/`try_exists`）、图片解码与链接网络抓取严禁在持有数据库锁期间执行。
