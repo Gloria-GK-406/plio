@@ -178,8 +178,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        if let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !short.isEmpty {
-            return "v\(short)"
+        if let version = Bundle.main.infoDictionary?["PlioVersion"] as? String, version != "0.0.0" {
+            return "v\(version)"
         }
         return "macOS"
     }

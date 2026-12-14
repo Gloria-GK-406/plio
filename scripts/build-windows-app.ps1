@@ -34,6 +34,12 @@ try {
     # Only replace the last successful build once the self-contained EXE exists.
     $built = Join-Path $stage 'Plio.exe'
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw 'No executable was published.' }
+    if ($env:PLIO_VERSION) {
+        $actual = [Diagnostics.FileVersionInfo]::GetVersionInfo($built).ProductVersion
+        if ($actual -cne $env:PLIO_VERSION) {
+            throw "Packaged EXE version $actual does not match $env:PLIO_VERSION."
+        }
+    }
     if (Test-Path -LiteralPath $final -PathType Leaf) {
         [IO.File]::Replace($built, $final, (Join-Path $stage 'previous.exe'))
     } else {

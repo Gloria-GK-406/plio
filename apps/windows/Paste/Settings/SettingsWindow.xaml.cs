@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Windows.Automation;
 using Microsoft.Win32;
 
@@ -20,7 +21,8 @@ internal partial class SettingsWindow : Window
         this.host = host;
         InitializeComponent();
         Logo.Source = Appearance.Logo;
-        Version.Text = "Plio  " + typeof(App).Assembly.GetName().Version?.ToString(3) + "  ·  Windows";
+        var version = typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        Version.Text = version is null or "0.0.0" ? "Plio  ·  Windows" : $"Plio  {version}  ·  Windows";
         string[] glyphs = ["\uE713", "\uE765", "\uE72E"];
         for (int i = 0; i < sections.Length; i++)
         {

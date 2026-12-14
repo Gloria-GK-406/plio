@@ -2,6 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+version=${PLIO_VERSION:-0.0.0}
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]]; then
+    echo "Invalid PLIO_VERSION: $version" >&2
+    exit 2
+fi
+
 identity='Paste Local Development'
 case "${1:-}" in
     '') ;;
@@ -26,6 +32,7 @@ bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 install -m 755 "$products/Plio" "$bundle/MacOS/Plio"
 install -m 644 apps/macos/Sources/PasteMacCore/Sounds/{Copy,Paste}.aiff "$bundle/Resources/"
+install -m 644 LICENSE "$bundle/Resources/LICENSE"
 if ! xcrun actool "$PWD/assets/Paste.icon" \
     --compile "$bundle/Resources" \
     --output-format human-readable-text \
@@ -41,7 +48,7 @@ if ! xcrun actool "$PWD/assets/Paste.icon" \
     cat "$tmp/actool.log" >&2
     exit 1
 fi
-cat > "$bundle/Info.plist" <<'PLIST'
+cat > "$bundle/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -50,8 +57,9 @@ cat > "$bundle/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Plio</string>
     <key>CFBundleDisplayName</key><string>Plio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
+    <key>CFBundleVersion</key><string>${version%%-*}</string>
+    <key>PlioVersion</key><string>$version</string>
     <key>CFBundleIconFile</key><string>Paste</string>
     <key>CFBundleIconName</key><string>Paste</string>
     <key>LSUIElement</key><true/>

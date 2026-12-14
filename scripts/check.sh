@@ -5,12 +5,14 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 skip_bundle=0
 run_native_drop=0
+ci=0
 for arg in "$@"; do
     case "$arg" in
         --skip-bundle) skip_bundle=1 ;;
         --native-drop) run_native_drop=1 ;;
+        --ci) ci=1 ;;
         -h|--help)
-            echo "Usage: ./scripts/check.sh [--skip-bundle] [--native-drop]"
+            echo "Usage: ./scripts/check.sh [--skip-bundle] [--native-drop] [--ci]"
             exit 0
             ;;
         *)
@@ -22,7 +24,7 @@ done
 
 echo "==> 1/5 Rust fmt & clippy"
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 echo "==> 2/5 Rust tests"
 /usr/bin/python3 - "${PASTE_RUST_TEST_TIMEOUT_SECONDS:-300}" <<'PY'
@@ -41,7 +43,7 @@ except ValueError:
 
 # Cargo launches separate test binaries. Stop the whole process group on timeout.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-with subprocess.Popen(["cargo", "test", "--workspace"], start_new_session=True) as tests:
+with subprocess.Popen(["cargo", "test", "--workspace", "--locked"], start_new_session=True) as tests:
     try:
         status = tests.wait(timeout=timeout)
         sys.exit(status if status >= 0 else 128 - status)
@@ -61,7 +63,15 @@ echo "==> 3/5 Build macOS UniFFI bindings"
 
 echo "==> 4/5 Swift build & tests"
 # AppKit fixtures share the process's event loop and keyboard focus.
-(cd apps/macos && swift build && swift test --no-parallel)
+swift_tests=(--no-parallel)
+if [ "$ci" -eq 1 ]; then
+    # Keep these tests in the default local suite. CI has no reliable foreground session.
+    desktop=$(grep -E '^[[:alnum:]_]+$' scripts/macos-desktop-tests.txt | paste -sd '|' -)
+    test -n "$desktop"
+    echo "Desktop-only Swift tests: $desktop"
+    swift_tests+=(--skip "/($desktop)\\(")
+fi
+(cd apps/macos && swift build && swift test "${swift_tests[@]}")
 
 if [ "$run_native_drop" -eq 1 ]; then
     echo "==> 4b/5 Native desktop drag-drop test"
@@ -72,7 +82,11 @@ fi
 
 if [ "$skip_bundle" -eq 0 ]; then
     echo "==> 5/5 Build & strictly verify dist/Plio.app"
-    ./scripts/build-macos-app.sh
+    if [ "$ci" -eq 1 ]; then
+        ./scripts/build-macos-app.sh --adhoc
+    else
+        ./scripts/build-macos-app.sh
+    fi
     codesign --verify --strict --verbose dist/Plio.app
 else
     echo "==> 5/5 Skipped dist/Plio.app bundle (--skip-bundle)"

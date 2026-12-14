@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      version:
+        description: Validated version without the v prefix
+        type: string
+        required: true
+      commit:
+        description: Commit resolved from the release tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # Exercise prerelease packaging on PRs without publishing a tag.
+  PLIO_VERSION: ${{ inputs.version || '0.0.0-beta.1' }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-tests:
+    if: ${{ !inputs.version }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+
+  build-macos:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          rustup default stable
+          rustup component add rustfmt clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Test, build and verify Plio.app
+        run: ./scripts/check.sh --ci
+        env:
+          PASTE_RUST_TEST_TIMEOUT_SECONDS: '900'
+      - run: ./scripts/build-macos-dmg.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version != ''
+        with:
+          name: plio-macos
+          path: dist/Plio-${{ inputs.version }}-macOS-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.nuget/packages
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'apps/windows/**/*.csproj') }}
+      - name: Select stable Rust
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add rustfmt clippy
+      - name: Test and verify the self-contained EXE
+        run: ./scripts/check-windows.ps1
+      - name: Stage the tested binary
+        if: inputs.version != ''
+        run: Move-Item -LiteralPath dist/windows/Plio.exe -Destination "dist/Plio-$env:PLIO_VERSION-Windows-x64.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version != ''
+        with:
+          name: plio-windows
+          path: dist/Plio-${{ inputs.version }}-Windows-x64.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
