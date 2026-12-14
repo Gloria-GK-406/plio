@@ -138,9 +138,13 @@ struct PasteStackCaptureTests {
         board.clearContents()
         let version = board.changeCount
         monitor.sampleStack()
-        try await Task.sleep(for: .milliseconds(25))
+        // Simulate the next empty poll explicitly. A suspended runner can wake
+        // after the producer's entire grace period even for a short sleep.
+        monitor.sampleStack()
+        #expect(monitor.lastChange != version)
         board.setString("late value", forType: .string)
         #expect(board.changeCount == version)
+        monitor.sampleStack()
         try await waitUntil { stack.entries.first?.card?.previewText == "late value" }
         #expect(stack.entries.count == 1)
         let hidden = NSPasteboardItem()

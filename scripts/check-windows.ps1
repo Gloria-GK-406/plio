@@ -10,7 +10,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'cargo fmt failed.' }
     cargo clippy --workspace --all-targets --locked -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
-    # Exercise the shipped profile, including the 10,000-item latency budget.
+    # Exercise search and the rest of the Rust workspace in the shipped profile.
     cargo test --workspace --release --locked
     if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
     dotnet build $tests -c Release -warnaserror

@@ -24,6 +24,8 @@ internal static partial class Program
     // finish until the test releases it. No external website or user session.
     private sealed class PreviewSite : IDisposable
     {
+        // Allow a cold WebView2 start and the app's own 20-second navigation timeout.
+        public const int TimeoutMs = 30_000;
         private readonly TcpListener server = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource stop = new();
         public readonly TaskCompletionSource Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -55,6 +57,8 @@ internal static partial class Program
                 using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, true);
                 var path = (await reader.ReadLineAsync(cancel))?.Split(' ').ElementAtOrDefault(1);
                 while (await reader.ReadLineAsync(cancel) is { Length: > 0 }) { }
+                if (path is "/start" or "/page" or "/slow" or "/broken")
+                    Console.WriteLine($"WEB   local preview request {path}");
                 if (path == "/slow")
                 {
                     Requested.TrySetResult();
@@ -116,8 +120,7 @@ internal static partial class Program
 
     private static void LinkPreviewChecks(DesktopHost host)
     {
-        try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-        catch (WebView2RuntimeNotFoundException) { Console.WriteLine("SKIP  link preview (no runtime)"); return; }
+        if (!WebViewAvailable("link preview")) return;
         using var site = new PreviewSite();
         var engine = host.Engine;
         var link = engine.Capture(Sample(engine, site.Url)).Card!;
@@ -169,13 +172,13 @@ internal static partial class Program
             var loading = FindVisual<Border>(preview, "PreviewWebLoading");
             Check(loading != null && FindVisual<ScrollViewer>(preview) == null,
                 "the first link frame shows only a loading indicator, without a summary");
-            Until(() => Browser(preview)?.CoreWebView2?.DocumentTitle == "Paste Web", "redirected page", 18000);
+            Until(() => Browser(preview)?.CoreWebView2?.DocumentTitle == "Paste Web", "redirected page", PreviewSite.TimeoutMs);
             var web = Browser(preview)!;
             var core = web.CoreWebView2;
             environment = core.Environment;
             environment.BrowserProcessExited += (_, _) => exited = true;
             Until(() => site.Requested.Task.IsCompleted && web.IsVisible && web.ActualWidth > 300,
-                "show document while resource still pending");
+                "show document while resource still pending", PreviewSite.TimeoutMs);
             Pump(240);
             Check(!WebViewportClipped(web) && !loading!.IsLoaded && FindVisual<Border>(preview, "PreviewWebLoading") == null,
                 "committed document removes the loading indicator before late resources finish");
@@ -188,18 +191,27 @@ internal static partial class Program
             Check((string)button.Content == LinkDisplay.BrowserTitle("http"), "button follows default HTTP browser");
             Console.WriteLine($"WEB   {button.Content}, {web.ActualWidth} x {web.ActualHeight}");
             var snapshot = CapturePage(core);
+            var strip = (ScrollViewer)panel.Deck.Template.FindName("CardScroll", panel.Deck);
+            // At a screen edge only the arrow follows the card. Center the
+            // travel interval so this test exercises movement of both HWNDs.
+            const double travel = 85;
+            var work = System.Windows.Forms.Screen.FromHandle(Native.Handle(panel)).WorkingArea;
+            var dpi = VisualTreeHelper.GetDpi(panel).DpiScaleX;
+            var center = work.Left + work.Width / 2d;
+            var offset = Math.Max(0, Math.Round(strip.HorizontalOffset + (CheckTip(panel, preview).X - center) / dpi - travel / 2));
+            strip.ScrollToHorizontalOffset(offset);
+            Until(() => Math.Abs(strip.HorizontalOffset - offset) <= .5, "position link away from screen edges");
             PreviewScene(panel, preview, "preview-web", snapshot, web);
             var start = CheckTip(panel, preview);
             var initial = web.PointToScreen(new());
             var relative = initial - preview.PointToScreen(new());
-            var strip = (ScrollViewer)panel.Deck.Template.FindName("CardScroll", panel.Deck);
-            strip.ScrollToHorizontalOffset(85);
-            Until(() => Math.Abs(strip.HorizontalOffset - 85) <= .5, "horizontal scroll with live web view");
+            strip.ScrollToHorizontalOffset(offset + travel);
+            Until(() => Math.Abs(strip.HorizontalOffset - offset - travel) <= .5, "horizontal scroll with live web view");
             var moved = CheckTip(panel, preview);
             var current = web.PointToScreen(new());
             Check((current - initial).Length > 20 && ((current - initial) - (moved - start)).Length < 2 &&
                   (current - preview.PointToScreen(new()) - relative).Length < 2,
-                "web page and pointer follow the card together");
+                $"web page and pointer follow the card together (page {initial} -> {current}, tip {start} -> {moved}, work area {work})");
             if (Appearance.Motion)
             {
                 RaiseKey(panel, Key.Escape);
@@ -236,7 +248,7 @@ internal static partial class Program
                 "passive dismissal releases the web viewport and its window");
             WaitForBrowser();
             preview = Open(broken);
-            Until(() => Browser(preview)?.CoreWebView2 != null, "start broken page", 18000);
+            Until(() => Browser(preview)?.CoreWebView2 != null, "start broken page", PreviewSite.TimeoutMs);
             environment = Browser(preview)!.CoreWebView2.Environment;
             environment.BrowserProcessExited += (_, _) => exited = true;
             loading = FindVisual<Border>(preview, "PreviewWebLoading")!;

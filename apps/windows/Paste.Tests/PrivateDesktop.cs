@@ -99,7 +99,25 @@ internal static class PrivateDesktop
     public static Child Start(string exe, params string[] args)
     {
         Verify(Desktop, empty: false);
-        var startup = new Startup { Size = Marshal.SizeOf<Startup>(), Desktop = Name(GetProcessWindowStation()) + "\\" + Desktop };
+        return StartOn(Name(GetProcessWindowStation()) + "\\" + Desktop, exe, args);
+    }
+
+    internal static bool HostedRunner =>
+        Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+        Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted";
+
+    // Only the paused, pre-seeded browser fixture can launch on the disposable VM's desktop.
+    internal static Child StartHostedPreview(string exe, string data)
+    {
+        if (!HostedRunner) throw new InvalidOperationException("Hosted runner required for browser fixture");
+        using (var engine = new Engine(data))
+            if (!engine.State().Paused) throw new InvalidOperationException("Browser fixture must not capture clipboard changes");
+        return StartOn(null, exe, "--show", "--data-dir", data);
+    }
+
+    private static Child StartOn(string? desktop, string exe, params string[] args)
+    {
+        var startup = new Startup { Size = Marshal.SizeOf<Startup>(), Desktop = desktop };
         var command = new StringBuilder($"\"{exe}\"");
         foreach (var arg in args) command.Append($" \"{arg.Replace("\"", "")}\"");
         if (!CreateProcessW(exe, command, 0, 0, false, 0x08000000, 0, null, ref startup, out var child))

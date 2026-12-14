@@ -88,8 +88,12 @@ private func resizePanel(_ window: NSWindow, by delta: CGFloat, clicks: Int = 1,
     for side in [160, 207, 208, 247, 248, 287, 288, 320, 222] {
         let size = CGFloat(side)
         mounted.window.setContentSize(CGSize(width: 800, height: size + 76))
-        try await Task.sleep(for: .milliseconds(60))
-        pumpMainRunLoop(seconds: 0.02, window: mounted.window)
+        // Resizing and re-centering land in separate scroll view layout passes.
+        try await waitUntil {
+            mounted.window.contentView?.layoutSubtreeIfNeeded()
+            guard let frame = model.dragCoordinator.cardFrames[id] else { return false }
+            return frame.width == size && abs(frame.midX - 400) < 2
+        }
         let frame = try #require(model.dragCoordinator.cardFrames[id])
         #expect(frame.size == CGSize(width: size, height: size))
         #expect(abs(frame.midX - 400) < 2)

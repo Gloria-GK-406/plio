@@ -53,7 +53,7 @@ internal static partial class Program
         Pump();
     }
 
-    private static void DesktopChecks(string[] args)
+    private static Application InitializeDesktop(string[] args)
     {
         if (Array.IndexOf(args, "--screenshots") is var indexOf && indexOf >= 0)
             evidence = Directory.CreateDirectory(args[indexOf + 1]).FullName;
@@ -71,9 +71,26 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         Appearance.Apply();
         Console.WriteLine($"UI    motion={Appearance.Motion}, contrast={SystemParameters.HighContrast}, dark={Appearance.Dark}");
+        return app;
+    }
+
+    private static void DesktopChecks(string[] args)
+    {
+        var app = InitializeDesktop(args);
         if (args.Contains("--editor-ui")) { CardRenameChecks(); ContentEditorChecks(); SearchFocusChecks(); return; }
         if (args.Contains("--resize-ui")) { ResizeChecks(); return; }
         using var folder = new Scratch();
+        var bundle = Array.IndexOf(args, "--bundle");
+        bool webChecked = bundle >= 0 && PrivateDesktop.HostedRunner;
+        if (bundle >= 0)
+        {
+            if (!webChecked)
+            {
+                using var profile = new Scratch();
+                WebChecks(profile.Path);
+            }
+            BundleChecks(args[bundle + 1], webChecked ? BundleMode.ClipboardOnly : BundleMode.Full);
+        }
         var engine = new Engine(folder.Path);
         engine.Save(new { link_previews = false });
         using var host = new DesktopHost(engine);
@@ -88,9 +105,9 @@ internal static partial class Program
         if (args.Contains("--preview-ui"))
         {
             PreviewChecks(host);
-            LinkPreviewChecks(host);
+            if (!webChecked) LinkPreviewChecks(host);
             LinkPresentationChecks(host);
-            WebChecks(host);
+            if (bundle < 0) WebChecks(folder.Path);
             return;
         }
         if (!args.Contains("--motion-frames") && !args.Contains("--stack-ui"))
@@ -211,9 +228,9 @@ internal static partial class Program
         NavigationChecks(host);
         SearchOverflowChecks(host);
         PreviewChecks(host);
-        LinkPreviewChecks(host);
+        if (!webChecked) LinkPreviewChecks(host);
         LinkPresentationChecks(host);
-        WebChecks(host);
+        if (bundle < 0) WebChecks(folder.Path);
         ClearChecks(host);
         panel.Close();
         stack.Close();

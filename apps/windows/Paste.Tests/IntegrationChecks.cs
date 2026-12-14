@@ -8,7 +8,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Microsoft.Web.WebView2.Core;
 
 namespace Paste.Tests;
 
@@ -333,10 +332,9 @@ internal static partial class Program
 
     [DllImport("user32")] private static extern bool PostMessageW(nint hwnd, uint message, nint w, nint l);
 
-    private static void BundlePreview(PrivateDesktop.Child app, PreviewSite site)
+    private static void BundlePreview(PrivateDesktop.Child app, PreviewSite site, string data)
     {
-        try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-        catch (WebView2RuntimeNotFoundException) { Console.WriteLine("SKIP  packaged web preview (no runtime)"); return; }
+        if (!WebViewAvailable("packaged preview")) return;
         nint panel = 0;
         EnumThreadWindows(app.ThreadId, (window, _) =>
         {
@@ -345,31 +343,48 @@ internal static partial class Program
             if (title.ToString() == "Plio · 剪贴板历史") panel = window;
             return panel == 0;
         }, 0);
-        Check(panel != 0, "packaged history belongs to the isolated child");
+        Check(panel != 0, "packaged history belongs to the test child");
         Pump(600);
         void KeyPair(int vk)
         {
             Check(PostMessageW(panel, 0x100, vk, 1) && PostMessageW(panel, 0x101, vk, unchecked((int)0xc0000001)),
-                "deliver key pair to isolated package");
+                "deliver key pair to test package");
         }
         KeyPair(0x20);
         Until(() => WindowsOf(app).Contains("链接"), "packaged link bubble visible");
-        Until(() => site.Requested.Task.IsCompleted, "packaged WebView2 loads redirected page", 13000);
+        try
+        {
+            Until(() => site.Requested.Task.IsCompleted || app.HasExited,
+                "packaged WebView2 loads redirected page", PreviewSite.TimeoutMs);
+        }
+        catch (InvalidOperationException)
+        {
+            Console.WriteLine($"WEB   packaged browser profile created={Directory.Exists(Path.Combine(data, "WebPreview"))}");
+            throw;
+        }
+        Check(!app.HasExited && site.Requested.Task.IsCompletedSuccessfully,
+            "packaged app remains running and requests the redirected page resource");
         site.Finish.TrySetResult();
         Pump(250);
         KeyPair(0x1b);
         Until(() => !WindowsOf(app).Contains("链接"), "packaged preview dismissed");
-        Console.WriteLine("PASS  packaged Space previews a clipboard link in the isolated production process");
+        Console.WriteLine("PASS  Space previews a link in the packaged app");
     }
 
-    private static void BundleChecks(string executable)
+    private enum BundleMode { Full, ClipboardOnly, PreviewOnly }
+
+    private static void BundleChecks(string executable, BundleMode mode)
     {
         using var dir = new Scratch();
-        using var sender = new Hotkeys();
         var isolatedExe = Path.Combine(Directory.CreateDirectory(Path.Combine(dir.Path, "独立程序 x64")).FullName, "Plio.exe");
         File.Copy(executable, isolatedExe);
         var data = Path.Combine(dir.Path, "本地数据 Profile");
         var database = Path.Combine(data, "paste.sqlite3");
+        // This smoke test verifies navigation, not the WPF animation clock on a hidden desktop.
+        Directory.CreateDirectory(data);
+        var save = new WindowPreferences(Animations: false).SaveAsync(data);
+        Until(() => save.IsCompleted, "packaged preview preferences ready");
+        save.GetAwaiter().GetResult();
         PrivateDesktop.Child Launch(string option)
         {
             var variables = new[] { "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64" }.ToDictionary(key => key, Environment.GetEnvironmentVariable);
@@ -379,6 +394,7 @@ internal static partial class Program
                 Environment.SetEnvironmentVariable("PATH", Environment.SystemDirectory);
                 Environment.SetEnvironmentVariable("DOTNET_ROOT", null);
                 Environment.SetEnvironmentVariable("DOTNET_ROOT_X64", null);
+                if (mode == BundleMode.PreviewOnly) return PrivateDesktop.StartHostedPreview(isolatedExe, data);
                 return PrivateDesktop.Start(isolatedExe, option, "--data-dir", data);
             }
             finally
@@ -386,14 +402,30 @@ internal static partial class Program
                 foreach (var (key, value) in variables) Environment.SetEnvironmentVariable(key, value);
             }
         }
-        using var process = Launch("--background");
+        using var site = new PreviewSite();
+        if (mode == BundleMode.PreviewOnly)
+        {
+            using var seed = new Engine(data);
+            Check(seed.Capture(Sample(seed, site.Url)).Card?.Kind == "link", "seed packaged preview link");
+            var state = seed.Pause(long.MaxValue);
+            Check(state.Paused && state.Settings.LinkPreviews, "pause collection before launching preview");
+        }
+        using var process = Launch(mode == BundleMode.PreviewOnly ? "--show" : "--background");
         try
         {
+            if (mode == BundleMode.PreviewOnly)
+            {
+                Until(() => WindowsOf(process).Contains("Plio · 剪贴板历史"), "packaged preview history", 25000);
+                BundlePreview(process, site, data);
+                return;
+            }
+            using var sender = new Hotkeys();
             Until(() => process.HasExited || File.Exists(database) && new FileInfo(database).Length > 0,
                 "packaged app opens the database", 25000);
             Check(!process.HasExited, "packaged process started");
             using var engine = new Engine(data);
             Until(() => engine.State().Settings.IgnoredAppsInitialized, "packaged preferences ready", 10000);
+            Check(engine.State().Settings.LinkPreviews, "packaged profile enables link previews");
             Pump(800);
             var values = new Dictionary<uint, byte[]> { [ClipboardFormats.Unicode] = ClipboardFormats.Text("打包检查 OK") };
             ClipboardFormats.Write(sender.Handle, Native.GetClipboardSequenceNumber(), values);
@@ -401,7 +433,6 @@ internal static partial class Program
                 "packaged process received WM_CLIPBOARDUPDATE", 12000);
             Check(!process.HasExited, "packaged app remains running");
             Check(!WindowsOf(process).Contains("Plio · 剪贴板历史"), "background launch stays hidden");
-            using var site = new PreviewSite();
             values[ClipboardFormats.Unicode] = ClipboardFormats.Text(site.Url);
             ClipboardFormats.Write(sender.Handle, Native.GetClipboardSequenceNumber(), values);
             Until(() => engine.Query(new()).Items.FirstOrDefault()?.PreviewText == site.Url, "packaged app receives test URL");
@@ -416,7 +447,7 @@ internal static partial class Program
                     Console.WriteLine("Package windows " + string.Join(" | ", WindowsOf(process)));
                     throw;
                 }
-                if (option == "--show") BundlePreview(process, site);
+                if (option == "--show" && mode == BundleMode.Full) BundlePreview(process, site, data);
             }
             Check(WindowsOf(process).Contains("hidden Plio · 剪贴板历史"), "opening settings dismisses history");
             Console.WriteLine("PASS  packaged capture, single instance, history and settings activation");

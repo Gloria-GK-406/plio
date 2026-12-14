@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -46,7 +47,35 @@ internal static partial class Program
             Thread.Sleep(300);
             return 0;
         }
-        if (args is not ["--isolated", _, _, ..]) return PrivateDesktop.Launch(args);
+        var bundle = Array.IndexOf(args, "--bundle");
+        if (args is ["--hosted-webview", ..])
+        {
+            if (!PrivateDesktop.HostedRunner || bundle < 0) throw new InvalidOperationException("Hosted bundle required");
+            try { HostedWebChecks(args[bundle + 1], args); return 0; }
+            catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+        }
+        if (args is not ["--isolated", _, _, ..])
+        {
+            // WebView2's browser process must see the same desktop as its parent HWND.
+            // Keep WPF in a separate process so the launcher can still switch stations.
+            if (PrivateDesktop.HostedRunner && bundle >= 0)
+            {
+                var start = new ProcessStartInfo(Environment.ProcessPath!)
+                {
+                    UseShellExecute = false,
+                    ArgumentList = { "--hosted-webview" }
+                };
+                foreach (var arg in args) start.ArgumentList.Add(arg);
+                using var web = Process.Start(start) ?? throw new InvalidOperationException("Cannot start WebView2 checks");
+                if (!web.WaitForExit(180_000))
+                {
+                    web.Kill(entireProcessTree: true);
+                    throw new TimeoutException("Hosted WebView2 checks did not exit");
+                }
+                if (web.ExitCode != 0) return web.ExitCode;
+            }
+            return PrivateDesktop.Launch(args);
+        }
         PrivateDesktop.Verify(args[1], empty: false);
         using var log = new StreamWriter(args[2]) { AutoFlush = true };
         Console.SetOut(log);
@@ -89,7 +118,6 @@ internal static partial class Program
         Console.WriteLine("PASS  persistent history, filters, pins and clear");
         ModelChecks(engine);
         Console.WriteLine("PASS  selection, Stack and preferences");
-        if (Array.IndexOf(args, "--bundle") is var index && index >= 0) BundleChecks(args[index + 1]);
         DesktopChecks(args);
         if (!args.Contains("--motion-frames"))
             Console.WriteLine("PASS  WPF windows, search, preview, Stack and settings");

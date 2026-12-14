@@ -7,16 +7,39 @@ namespace Paste.Tests;
 
 internal static partial class Program
 {
-    private static void WebChecks(DesktopHost host)
+    private static void HostedWebChecks(string executable, string[] args)
     {
-        try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-        catch (WebView2RuntimeNotFoundException)
-        {
-            Console.WriteLine("SKIP  browser preview (no WebView2 runtime installed)");
-            return;
-        }
+        InitializeDesktop(args);
+        Console.WriteLine("WEB   checking browser on the hosted runner's default desktop");
+        using (var profile = new Scratch()) WebChecks(profile.Path);
+        BundleChecks(executable, BundleMode.PreviewOnly);
+        using var folder = new Scratch();
+        using var host = new DesktopHost(new Engine(folder.Path));
+        // Without host.Start(), clipboard notifications never reach CaptureMonitor.
+        // The tracking test scrolls the card strip, which needs more than one viewport of history.
+        for (int i = 0; i < 8; i++) host.Engine.Capture(Sample(host.Engine, $"记录 {i}"));
+        LinkPreviewChecks(host);
+        Console.WriteLine("PASS  hosted WebView2 checks");
+    }
 
-        var browser = WebPreview.Create(host.Engine.DirectoryPath);
+    private static bool WebViewAvailable(string check)
+    {
+        try
+        {
+            Console.WriteLine($"WEB   {check} runtime {CoreWebView2Environment.GetAvailableBrowserVersionString()}");
+            return true;
+        }
+        catch (WebView2RuntimeNotFoundException) when (!PrivateDesktop.HostedRunner)
+        {
+            Console.WriteLine($"SKIP  {check} (no WebView2 runtime installed)");
+            return false;
+        }
+    }
+
+    private static void WebChecks(string directory)
+    {
+        if (!WebViewAvailable("browser preview")) return;
+        var browser = WebPreview.Create(directory);
         browser.CreationProperties.AdditionalBrowserArguments = "--disable-background-networking";
         var target = new System.Windows.Controls.Border { Margin = new Thickness(18, 32, 18, 26) };
         var owner = new Window
@@ -30,8 +53,9 @@ internal static partial class Program
         bool started = false, exited = false;
         try
         {
+            Until(() => browser.IsLoaded && Native.Handle(window) != 0, "WebView2 parent window ready", PreviewSite.TimeoutMs);
             var startup = browser.EnsureCoreWebView2Async();
-            Until(() => startup.IsCompleted, "WebView2 initialization", 20000);
+            Until(() => startup.IsCompleted, "WebView2 initialization", PreviewSite.TimeoutMs);
             startup.GetAwaiter().GetResult();
             var web = browser.CoreWebView2;
             var environment = web.Environment;

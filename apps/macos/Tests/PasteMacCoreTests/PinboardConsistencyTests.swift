@@ -275,15 +275,29 @@ struct PinboardConsistencyTests {
         #expect(model.deckTransitionDirection == -1)
     }
 
-    enum DropTabPosition: CaseIterable, Sendable { case only, last, middle }
+    enum DropTabPosition: CaseIterable, Sendable {
+        case only, wide, last, middle
+        var scrolls: Bool { self == .last || self == .middle }
+    }
 
     @Test(.serialized, arguments: DropTabPosition.allCases)
-    func rightmostVisiblePinboardKeepsItsDropOutline(position: DropTabPosition) async throws {
+    func rightmostPinboardDropLayout(position: DropTabPosition) async throws {
+        try await checkDropTab(position, verifyPixels: !position.scrolls)
+    }
+
+    // Capturing a scrolled SwiftUI surface needs a composited desktop. The
+    // layout checks and both short and full-width outline samples run in CI.
+    @Test(.serialized, arguments: [DropTabPosition.last, .middle])
+    func scrolledPinboardKeepsItsDropOutline(position: DropTabPosition) async throws {
+        try await checkDropTab(position, verifyPixels: true)
+    }
+
+    private func checkDropTab(_ position: DropTabPosition, verifyPixels: Bool) async throws {
         _ = NSApplication.shared
         let model = panel()
         let target = Pinboard(id: "target", name: position == .only ? "测试" : "较长的分组名称用于横向滚动",
                               color: .red, position: 2, itemCount: 0)
-        if position == .only { source.boards = [] }
+        if !position.scrolls { source.boards = [] }
         source.boards.append(target)
         if position == .middle {
             source.boards.append(Pinboard(id: "next", name: "下一个", color: .blue, position: 3, itemCount: 0))
@@ -297,7 +311,7 @@ struct PinboardConsistencyTests {
         }
         let drag = model.dragCoordinator
         drag.triggerDropPulse(pinboardID: target.id)
-        let rect = CGRect(x: 0, y: 0, width: 360, height: 48)
+        let rect = CGRect(x: 0, y: 0, width: position == .wide ? 480 : 360, height: 48)
         let window = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless],
                              backing: .buffered, defer: false)
         let view = NSHostingView(rootView: PinboardTabBarView(model: model)
@@ -311,29 +325,55 @@ struct PinboardConsistencyTests {
                 $0.animation = nil
             })
         window.contentView = view
-        defer { window.contentView = nil }
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
         try await waitUntil {
             view.layoutSubtreeIfNeeded()
             guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id] else { return false }
             return abs(viewport.maxX - frame.maxX) < 1
         }
-
-        // Compare the two ends of the same outline so the test works with
-        // different display profiles, backing scales and Reduce Motion.
+        let viewport = try #require(drag.pinboardViewport)
         let frame = try #require(drag.pinboardFrames[target.id])
-        let pixels = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: pixels)
-        let scale = CGFloat(pixels.pixelsWide) / view.bounds.width
+        #expect(viewport.insetBy(dx: -1, dy: -1).contains(frame))
+        #expect(drag.recentlyDroppedPinboardID == target.id)
+        if position.scrolls {
+            let leading = try #require(drag.pinboardFrames[first.id])
+            #expect(leading.minX < viewport.minX)
+        }
+        guard verifyPixels else { return }
+
+        // Draw the model layers at the final scroll offset. The window's cached
+        // bitmap can still contain the unscrolled strip on a virtual display.
+        let layer = try #require(view.layer)
+        let scale: CGFloat = 2
+        let pixels = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
+            pixelsHigh: Int(view.bounds.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let context = try #require(NSGraphicsContext(bitmapImageRep: pixels)).cgContext
+        context.scaleBy(x: scale, y: scale)
         func peakRed(from start: CGFloat, to end: CGFloat) -> CGFloat {
             let range = Int(start * scale)..<Int(end * scale)
             return range.compactMap { x in
                 pixels.colorAt(x: x, y: pixels.pixelsHigh / 2)?.usingColorSpace(.sRGB)
             }.map { $0.redComponent - $0.greenComponent }.max() ?? 0
         }
-        let left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
-        let right = peakRed(from: frame.maxX - 2, to: frame.maxX + 12)
-        #expect(left > 0.1)
-        #expect(right >= left * 0.8)
+        // Wait for the reference edge to be painted, then compare both edges
+        // from that same frame. A clipped right edge must still fail the test.
+        var left: CGFloat = 0
+        var right: CGFloat = 0
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            context.clear(view.bounds)
+            layer.render(in: context)
+            left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
+            right = peakRed(from: frame.maxX - 2, to: frame.maxX + 12)
+            return left > 0.1
+        }
+        #expect(right >= left * 0.8, "outline red contrast left=\(left) right=\(right)")
     }
 
     @Test func leavingSearchKeepsTheSelectedTabVisibleInAnOverflowingStrip() async throws {
