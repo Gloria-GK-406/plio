@@ -335,7 +335,7 @@ internal static partial class Program
 
     private static void BundlePreview(PrivateDesktop.Child app, PreviewSite site)
     {
-        try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+        try { Console.WriteLine($"WEB   packaged preview runtime {CoreWebView2Environment.GetAvailableBrowserVersionString()}"); }
         catch (WebView2RuntimeNotFoundException) { Console.WriteLine("SKIP  packaged web preview (no runtime)"); return; }
         nint panel = 0;
         EnumThreadWindows(app.ThreadId, (window, _) =>
@@ -354,7 +354,10 @@ internal static partial class Program
         }
         KeyPair(0x20);
         Until(() => WindowsOf(app).Contains("链接"), "packaged link bubble visible");
-        Until(() => site.Requested.Task.IsCompleted, "packaged WebView2 loads redirected page", 13000);
+        Until(() => site.Requested.Task.IsCompleted || app.HasExited,
+            "packaged WebView2 loads redirected page", PreviewSite.TimeoutMs);
+        Check(!app.HasExited && site.Requested.Task.IsCompletedSuccessfully,
+            "packaged app remains running and requests the redirected page resource");
         site.Finish.TrySetResult();
         Pump(250);
         KeyPair(0x1b);
