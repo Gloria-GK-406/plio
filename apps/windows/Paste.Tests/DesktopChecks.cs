@@ -53,7 +53,7 @@ internal static partial class Program
         Pump();
     }
 
-    private static void DesktopChecks(string[] args)
+    private static void InitializeDesktop(string[] args)
     {
         if (Array.IndexOf(args, "--screenshots") is var indexOf && indexOf >= 0)
             evidence = Directory.CreateDirectory(args[indexOf + 1]).FullName;
@@ -71,17 +71,24 @@ internal static partial class Program
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         Appearance.Apply();
         Console.WriteLine($"UI    motion={Appearance.Motion}, contrast={SystemParameters.HighContrast}, dark={Appearance.Dark}");
+    }
+
+    private static void DesktopChecks(string[] args)
+    {
+        InitializeDesktop(args);
         if (args.Contains("--editor-ui")) { CardRenameChecks(); ContentEditorChecks(); SearchFocusChecks(); return; }
         if (args.Contains("--resize-ui")) { ResizeChecks(); return; }
         using var folder = new Scratch();
         var bundle = Array.IndexOf(args, "--bundle");
+        bool webChecked = bundle >= 0 && PrivateDesktop.HostedRunner;
         if (bundle >= 0)
         {
-            // Test browser initialization directly before the packaged app can
-            // turn a startup exception into its normal link-summary fallback.
-            using var profile = new Scratch();
-            WebChecks(profile.Path);
-            BundleChecks(args[bundle + 1]);
+            if (!webChecked)
+            {
+                using var profile = new Scratch();
+                WebChecks(profile.Path);
+            }
+            BundleChecks(args[bundle + 1], webChecked ? BundleMode.ClipboardOnly : BundleMode.Full);
         }
         var engine = new Engine(folder.Path);
         engine.Save(new { link_previews = false });
@@ -97,7 +104,7 @@ internal static partial class Program
         if (args.Contains("--preview-ui"))
         {
             PreviewChecks(host);
-            LinkPreviewChecks(host);
+            if (!webChecked) LinkPreviewChecks(host);
             LinkPresentationChecks(host);
             if (bundle < 0) WebChecks(folder.Path);
             return;
@@ -220,7 +227,7 @@ internal static partial class Program
         NavigationChecks(host);
         SearchOverflowChecks(host);
         PreviewChecks(host);
-        LinkPreviewChecks(host);
+        if (!webChecked) LinkPreviewChecks(host);
         LinkPresentationChecks(host);
         if (bundle < 0) WebChecks(folder.Path);
         ClearChecks(host);

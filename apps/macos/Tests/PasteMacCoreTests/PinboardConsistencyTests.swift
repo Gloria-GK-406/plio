@@ -313,30 +313,40 @@ struct PinboardConsistencyTests {
         window.contentView = view
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
-        try await waitUntil {
-            view.layoutSubtreeIfNeeded()
-            guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id] else { return false }
-            return abs(viewport.maxX - frame.maxX) < 1
-        }
-        // Let the scroller commit its backing store after the geometry callback.
-        pumpMainRunLoop(window: window)
-
-        // Compare the two ends of the same outline so the test works with
-        // different display profiles, backing scales and Reduce Motion.
-        let frame = try #require(drag.pinboardFrames[target.id])
-        let pixels = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: pixels)
-        let scale = CGFloat(pixels.pixelsWide) / view.bounds.width
+        // Draw the model layers at the final scroll offset. The window's cached
+        // bitmap can still contain the unscrolled strip on a virtual display.
+        let layer = try #require(view.layer)
+        let scale: CGFloat = 2
+        let pixels = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
+            pixelsHigh: Int(view.bounds.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let context = try #require(NSGraphicsContext(bitmapImageRep: pixels)).cgContext
+        context.scaleBy(x: scale, y: scale)
         func peakRed(from start: CGFloat, to end: CGFloat) -> CGFloat {
             let range = Int(start * scale)..<Int(end * scale)
             return range.compactMap { x in
                 pixels.colorAt(x: x, y: pixels.pixelsHigh / 2)?.usingColorSpace(.sRGB)
             }.map { $0.redComponent - $0.greenComponent }.max() ?? 0
         }
-        let left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
-        let right = peakRed(from: frame.maxX - 2, to: frame.maxX + 12)
-        #expect(left > 0.1)
-        #expect(right >= left * 0.8)
+        // Wait for the reference edge to be painted, then compare both edges
+        // from that same frame. A clipped right edge must still fail the test.
+        var left: CGFloat = 0
+        var right: CGFloat = 0
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id],
+                  abs(viewport.maxX - frame.maxX) < 1 else { return false }
+            context.clear(view.bounds)
+            layer.render(in: context)
+            left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
+            right = peakRed(from: frame.maxX - 2, to: frame.maxX + 12)
+            return left > 0.1
+        }
+        #expect(right >= left * 0.8, "outline red contrast left=\(left) right=\(right)")
     }
 
     @Test func leavingSearchKeepsTheSelectedTabVisibleInAnOverflowingStrip() async throws {

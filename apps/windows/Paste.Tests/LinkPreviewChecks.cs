@@ -120,8 +120,7 @@ internal static partial class Program
 
     private static void LinkPreviewChecks(DesktopHost host)
     {
-        try { _ = CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-        catch (WebView2RuntimeNotFoundException) { Console.WriteLine("SKIP  link preview (no runtime)"); return; }
+        if (!WebViewAvailable("link preview")) return;
         using var site = new PreviewSite();
         var engine = host.Engine;
         var link = engine.Capture(Sample(engine, site.Url)).Card!;
