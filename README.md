@@ -119,6 +119,10 @@ swift run --package-path apps/macos Plio --data-dir "$(mktemp -d)"
 
 ## 测试
 
+日常开发先在本地检查。所有对 `main` 的改动（包括管理员的改动）都要通过 PR 合并。合并前必须通过 [CI](.github/workflows/ci.yml) 的三项检查，分别是发布脚本测试（`release-tests`）、macOS 构建与测试（`build-macos`）和 Windows 构建与测试（`build-windows`）。无需其他人审批，禁止强推或删除 `main`。
+
+创建、重新打开或推送新提交到以 `main` 为目标的 PR 时会触发检查。合并后不会在 `main` 上重复运行。推送版本 Tag 时，发布工作流会对该版本重新测试和打包。
+
 Windows 在 PowerShell 中运行 `.\scripts\check-windows.ps1`。脚本会在隔离的 Windows 窗口站和临时数据目录中验证剪贴板、界面与打包产物。加 `-SkipBundle` 可跳过发布和单文件进程检查。
 
 macOS 在仓库根目录运行静态检查、Rust/Swift 自动化测试与 `.app` 严格签名校验。
@@ -146,7 +150,7 @@ codesign --verify --strict --verbose dist/Plio.app  # 打包后执行
 发布说明由维护者在 [CHANGELOG.md](CHANGELOG.md) 中编写。每个有用户可见变更的 PR 都要在 `## Unreleased` 下补充条目，用三级标题按新功能、体验优化或问题修复分组。一个 PR 可以记录多个功能，压缩合并不会丢失这些条目。
 
 1. 准备正式版时，对照已合并的 PR 和提交记录检查遗漏。将待发布条目移至对应的二级标题下，例如 `## 1.0.0`。标题只写版本号，顶部保留 `## Unreleased`。
-2. 在仓库根目录运行 `python3 -B scripts/generate-changelog.py v1.0.0` 预览。把更新日志随代码一起提交，确认目标提交的[双端 CI](.github/workflows/ci.yml) 已通过。
+2. 在仓库根目录运行 `python3 -B scripts/generate-changelog.py v1.0.0` 预览。把更新日志随代码一起提交，等[三项检查](#测试)通过并合并 PR 后，选定 `main` 上的发布提交。
 3. 在该提交上创建并推送带注释的 Tag，触发[发布工作流](.github/workflows/release.yml)。
 
 ```sh
@@ -162,7 +166,7 @@ git push origin refs/tags/v1.0.0
 - 工作流自动附加安装说明、签名提示和校验方法。有上一个可对比版本时，附上完整变更链接。正式版只与较低的正式版对比，预发布版也可与之前的预发布版对比。
 - 临时失败时，在 Actions 中重跑原工作流。中间产物保留 3 天，过期后重跑全部任务。工作流仅续传同一 Tag、同一提交创建的自动草稿，不替换已发布版本或人工草稿。需要改代码时，请用新 Tag 发布。
 
-本地可离线验证发布逻辑。
+发布工作流在双端构建前会离线测试版本解析、更新日志提取、校验失败重试和防止重复发布等逻辑。本地也能运行同一组测试，不会创建 Tag 或上传文件。
 
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
