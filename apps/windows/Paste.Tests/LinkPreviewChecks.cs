@@ -191,18 +191,27 @@ internal static partial class Program
             Check((string)button.Content == LinkDisplay.BrowserTitle("http"), "button follows default HTTP browser");
             Console.WriteLine($"WEB   {button.Content}, {web.ActualWidth} x {web.ActualHeight}");
             var snapshot = CapturePage(core);
+            var strip = (ScrollViewer)panel.Deck.Template.FindName("CardScroll", panel.Deck);
+            // At a screen edge only the arrow follows the card. Center the
+            // travel interval so this test exercises movement of both HWNDs.
+            const double travel = 85;
+            var work = System.Windows.Forms.Screen.FromHandle(Native.Handle(panel)).WorkingArea;
+            var dpi = VisualTreeHelper.GetDpi(panel).DpiScaleX;
+            var center = work.Left + work.Width / 2d;
+            var offset = Math.Max(0, Math.Round(strip.HorizontalOffset + (CheckTip(panel, preview).X - center) / dpi - travel / 2));
+            strip.ScrollToHorizontalOffset(offset);
+            Until(() => Math.Abs(strip.HorizontalOffset - offset) <= .5, "position link away from screen edges");
             PreviewScene(panel, preview, "preview-web", snapshot, web);
             var start = CheckTip(panel, preview);
             var initial = web.PointToScreen(new());
             var relative = initial - preview.PointToScreen(new());
-            var strip = (ScrollViewer)panel.Deck.Template.FindName("CardScroll", panel.Deck);
-            strip.ScrollToHorizontalOffset(85);
-            Until(() => Math.Abs(strip.HorizontalOffset - 85) <= .5, "horizontal scroll with live web view");
+            strip.ScrollToHorizontalOffset(offset + travel);
+            Until(() => Math.Abs(strip.HorizontalOffset - offset - travel) <= .5, "horizontal scroll with live web view");
             var moved = CheckTip(panel, preview);
             var current = web.PointToScreen(new());
             Check((current - initial).Length > 20 && ((current - initial) - (moved - start)).Length < 2 &&
                   (current - preview.PointToScreen(new()) - relative).Length < 2,
-                "web page and pointer follow the card together");
+                $"web page and pointer follow the card together (page {initial} -> {current}, tip {start} -> {moved}, work area {work})");
             if (Appearance.Motion)
             {
                 RaiseKey(panel, Key.Escape);

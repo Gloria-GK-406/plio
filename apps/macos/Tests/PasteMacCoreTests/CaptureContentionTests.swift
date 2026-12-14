@@ -130,12 +130,19 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     window.show()
     #expect(model.shortcutDraft == "⇧⌘V")
     let poll = Task { try await monitor.poll() }
-    // Polling can start multiple reads before AppKit finishes activation.
-    // Wait for our own window, even when other tests also open settings.
-    try await waitUntil(timeout: .seconds(12)) {
+    // The clear, poll and settings reads can occupy every cooperative worker.
+    // Wake the test on the main queue so releasing the lock needs no free worker.
+    func ready() -> Bool {
         engine.blockedReads.withLock { $0 >= 2 } &&
             NSApp.windows.contains { $0.delegate === window && $0.title == "Plio 设置" && $0.isVisible }
     }
+    let deadline = ContinuousClock.now + .seconds(12)
+    while !ready(), ContinuousClock.now < deadline {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(15)) { continuation.resume() }
+        }
+    }
+    try #require(ready(), "等待后台读取阻塞且设置窗口可见")
     #expect(engine.holding.withLock { $0 })
     #expect(engine.mainThreadReads.withLock { $0 } == 0)
     engine.release.signal()

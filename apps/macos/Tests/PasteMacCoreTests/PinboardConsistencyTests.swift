@@ -275,15 +275,29 @@ struct PinboardConsistencyTests {
         #expect(model.deckTransitionDirection == -1)
     }
 
-    enum DropTabPosition: CaseIterable, Sendable { case only, last, middle }
+    enum DropTabPosition: CaseIterable, Sendable {
+        case only, wide, last, middle
+        var scrolls: Bool { self == .last || self == .middle }
+    }
 
     @Test(.serialized, arguments: DropTabPosition.allCases)
-    func rightmostVisiblePinboardKeepsItsDropOutline(position: DropTabPosition) async throws {
+    func rightmostPinboardDropLayout(position: DropTabPosition) async throws {
+        try await checkDropTab(position, verifyPixels: !position.scrolls)
+    }
+
+    // Capturing a scrolled SwiftUI surface needs a composited desktop. The
+    // layout checks and both short and full-width outline samples run in CI.
+    @Test(.serialized, arguments: [DropTabPosition.last, .middle])
+    func scrolledPinboardKeepsItsDropOutline(position: DropTabPosition) async throws {
+        try await checkDropTab(position, verifyPixels: true)
+    }
+
+    private func checkDropTab(_ position: DropTabPosition, verifyPixels: Bool) async throws {
         _ = NSApplication.shared
         let model = panel()
         let target = Pinboard(id: "target", name: position == .only ? "测试" : "较长的分组名称用于横向滚动",
                               color: .red, position: 2, itemCount: 0)
-        if position == .only { source.boards = [] }
+        if !position.scrolls { source.boards = [] }
         source.boards.append(target)
         if position == .middle {
             source.boards.append(Pinboard(id: "next", name: "下一个", color: .blue, position: 3, itemCount: 0))
@@ -297,7 +311,7 @@ struct PinboardConsistencyTests {
         }
         let drag = model.dragCoordinator
         drag.triggerDropPulse(pinboardID: target.id)
-        let rect = CGRect(x: 0, y: 0, width: 360, height: 48)
+        let rect = CGRect(x: 0, y: 0, width: position == .wide ? 480 : 360, height: 48)
         let window = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless],
                              backing: .buffered, defer: false)
         let view = NSHostingView(rootView: PinboardTabBarView(model: model)
@@ -313,6 +327,21 @@ struct PinboardConsistencyTests {
         window.contentView = view
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
+        try await waitUntil {
+            view.layoutSubtreeIfNeeded()
+            guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id] else { return false }
+            return abs(viewport.maxX - frame.maxX) < 1
+        }
+        let viewport = try #require(drag.pinboardViewport)
+        let frame = try #require(drag.pinboardFrames[target.id])
+        #expect(viewport.insetBy(dx: -1, dy: -1).contains(frame))
+        #expect(drag.recentlyDroppedPinboardID == target.id)
+        if position.scrolls {
+            let leading = try #require(drag.pinboardFrames[first.id])
+            #expect(leading.minX < viewport.minX)
+        }
+        guard verifyPixels else { return }
+
         // Draw the model layers at the final scroll offset. The window's cached
         // bitmap can still contain the unscrolled strip on a virtual display.
         let layer = try #require(view.layer)
@@ -338,8 +367,6 @@ struct PinboardConsistencyTests {
             view.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
             CATransaction.flush()
-            guard let viewport = drag.pinboardViewport, let frame = drag.pinboardFrames[target.id],
-                  abs(viewport.maxX - frame.maxX) < 1 else { return false }
             context.clear(view.bounds)
             layer.render(in: context)
             left = peakRed(from: frame.minX - 12, to: frame.minX + 2)
