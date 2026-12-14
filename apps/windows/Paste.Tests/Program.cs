@@ -77,6 +77,13 @@ internal static partial class Program
             args.Contains("--preview-ui") || args.Contains("--stack-ui") ||
             args.Contains("--editor-ui") || args.Contains("--resize-ui")) { DesktopChecks(args); return; }
         using var folder = new Scratch();
+        var legacy = Directory.CreateDirectory(Path.Combine(folder.Path, "Paste")).FullName;
+        var current = Path.Combine(folder.Path, "Plio");
+        Check(App.DefaultDirectory(folder.Path) == current, "fresh installations use Plio");
+        using (var previous = new Engine(legacy))
+            Check(App.DefaultDirectory(folder.Path) == legacy, "reuse the existing profile after rename");
+        Directory.CreateDirectory(current);
+        Check(App.DefaultDirectory(folder.Path) == current, "existing Plio directory takes precedence");
         using var engine = new Engine(folder.Path);
         engine.Save(new { link_previews = false });
         using var keys = new Hotkeys();

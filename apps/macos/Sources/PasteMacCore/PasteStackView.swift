@@ -77,7 +77,7 @@ struct PasteStackView: View {
                 Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
                     .frame(width: 30, height: 30).contentShape(Circle())
             }
-            .buttonStyle(.borderless).help("结束并清空队列").accessibilityLabel("结束 Paste Stack")
+            .buttonStyle(.borderless).help("结束并清空队列").accessibilityLabel("结束 Plio Stack")
         }
         .frame(height: StackLayout.header)
     }

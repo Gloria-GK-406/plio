@@ -251,7 +251,7 @@ internal static partial class Program
         {
             host.ShowPanel();
             host.ToggleStack();
-            guarded = message.Contains("Paste Stack") && host.Clearing && host.Stack.Running &&
+            guarded = message.Contains("Plio Stack") && host.Clearing && host.Stack.Running &&
                 host.Panel?.IsVisible != true && !host.AutomaticStack;
             return false;
         });
@@ -342,7 +342,7 @@ internal static partial class Program
         {
             var title = new StringBuilder(100);
             GetWindowTextW(window, title, title.Capacity);
-            if (title.ToString() == "Paste · 剪贴板历史") panel = window;
+            if (title.ToString() == "Plio · 剪贴板历史") panel = window;
             return panel == 0;
         }, 0);
         Check(panel != 0, "packaged history belongs to the isolated child");
@@ -366,7 +366,7 @@ internal static partial class Program
     {
         using var dir = new Scratch();
         using var sender = new Hotkeys();
-        var isolatedExe = Path.Combine(Directory.CreateDirectory(Path.Combine(dir.Path, "独立程序 x64")).FullName, "Paste.exe");
+        var isolatedExe = Path.Combine(Directory.CreateDirectory(Path.Combine(dir.Path, "独立程序 x64")).FullName, "Plio.exe");
         File.Copy(executable, isolatedExe);
         var data = Path.Combine(dir.Path, "本地数据 Profile");
         var database = Path.Combine(data, "paste.sqlite3");
@@ -400,12 +400,12 @@ internal static partial class Program
             Until(() => engine.Query(new()).Items.Any(item => item.PreviewText == "打包检查 OK"),
                 "packaged process received WM_CLIPBOARDUPDATE", 12000);
             Check(!process.HasExited, "packaged app remains running");
-            Check(!WindowsOf(process).Contains("Paste · 剪贴板历史"), "background launch stays hidden");
+            Check(!WindowsOf(process).Contains("Plio · 剪贴板历史"), "background launch stays hidden");
             using var site = new PreviewSite();
             values[ClipboardFormats.Unicode] = ClipboardFormats.Text(site.Url);
             ClipboardFormats.Write(sender.Handle, Native.GetClipboardSequenceNumber(), values);
             Until(() => engine.Query(new()).Items.FirstOrDefault()?.PreviewText == site.Url, "packaged app receives test URL");
-            foreach (var (option, title) in new[] { ("--show", "Paste · 剪贴板历史"), ("--settings", "Paste 设置") })
+            foreach (var (option, title) in new[] { ("--show", "Plio · 剪贴板历史"), ("--settings", "Plio 设置") })
             {
                 using var request = Launch(option);
                 Until(() => request.HasExited, "second launch exits", 12000);
@@ -418,7 +418,7 @@ internal static partial class Program
                 }
                 if (option == "--show") BundlePreview(process, site);
             }
-            Check(WindowsOf(process).Contains("hidden Paste · 剪贴板历史"), "opening settings dismisses history");
+            Check(WindowsOf(process).Contains("hidden Plio · 剪贴板历史"), "opening settings dismisses history");
             Console.WriteLine("PASS  packaged capture, single instance, history and settings activation");
         }
         finally

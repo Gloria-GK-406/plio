@@ -131,7 +131,7 @@ internal static partial class Program
         CheckSpacing(menu, menu, icons: true);
         Check(menu.Items.OfType<MenuItem>().All(i => i.Icon is Viewbox { Width: 16 }), "each tray action has its own vector icon");
         Check(Command(menu, "打开剪贴板历史").InputGestureText == host.HistoryKeys &&
-              Command(menu, "启动 Paste Stack").InputGestureText == host.StackKeys, "tray displays active shortcuts");
+              Command(menu, "启动 Plio Stack").InputGestureText == host.StackKeys, "tray displays active shortcuts");
         var pause = Command(menu, "暂停记录");
         var child = OpenChild(pause);
         PictureMenu(menu, child, "tray-expanded");
@@ -197,7 +197,7 @@ internal static partial class Program
         }
         static string[] Titles(ContextMenu menu) =>
             menu.Items.Cast<object>().Select(i => i is MenuItem option ? (string)option.Header : "|").ToArray();
-        var controls = new[] { "暂停记录", "设置…", "|", "清空历史记录", "|", "退出 Paste" };
+        var controls = new[] { "暂停记录", "设置…", "|", "清空历史记录", "|", "退出 Plio" };
         var menu = More();
         Check(Titles(menu).SequenceEqual(controls) && !Command(menu, "暂停记录").HasItems,
             "single-selection More contains only panel commands, including one-click pause and quit");
@@ -220,7 +220,7 @@ internal static partial class Program
         Until(() => !panel.Host.State.Paused && !menu.IsOpen, "resume from panel");
 
         var unpinned = RightClick(panel.Deck.Items.OfType<Card>().First(c => c.Kind == "image"));
-        Check(Titles(unpinned).SequenceEqual(["粘贴", "加入 Paste Stack", "预览", "|", "编辑", "固定到", "重命名…", "删除"]),
+        Check(Titles(unpinned).SequenceEqual(["粘贴", "加入 Plio Stack", "预览", "|", "编辑", "固定到", "重命名…", "删除"]),
             "image menu has edit, no plain paste and no permanent delete in history");
         var groups = Command(unpinned, "固定到");
         var popup = OpenChild(groups);
@@ -231,7 +231,7 @@ internal static partial class Program
         unpinned.IsOpen = false;
         Pump(120);
         menu = RightClick(text);
-        Check(Titles(menu).SequenceEqual(["粘贴", "粘贴为纯文本", "加入 Paste Stack", "预览", "|", "编辑", "固定到", "重命名…", "删除"]) &&
+        Check(Titles(menu).SequenceEqual(["粘贴", "粘贴为纯文本", "加入 Plio Stack", "预览", "|", "编辑", "固定到", "重命名…", "删除"]) &&
               Command(menu, "编辑").InputGestureText == "Ctrl+E", "single card actions stay on the context menu");
         CheckSpacing(menu, menu);
         var pins = Command(menu, "固定到");
@@ -265,7 +265,7 @@ internal static partial class Program
         menu.IsOpen = false;
         Pump(120);
         panel.Selection.Toggle(color.Id);
-        var batch = new[] { "合并粘贴", "复制", "加入 Paste Stack", "合并预览…", "|", "批量分组…", "新建分组并固定…", "|",
+        var batch = new[] { "合并粘贴", "复制", "加入 Plio Stack", "合并预览…", "|", "批量分组…", "新建分组并固定…", "|",
             "删除", "|", "全选", "取消多选" };
         menu = More();
         Check(Titles(menu).SequenceEqual(batch.Append("|").Concat(controls)), "multi-selection More prepends batch actions");

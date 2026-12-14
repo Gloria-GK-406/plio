@@ -20,7 +20,7 @@ internal partial class SettingsWindow : Window
         this.host = host;
         InitializeComponent();
         Logo.Source = Appearance.Logo;
-        Version.Text = "Paste  " + typeof(App).Assembly.GetName().Version?.ToString(3) + "  ·  Windows";
+        Version.Text = "Plio  " + typeof(App).Assembly.GetName().Version?.ToString(3) + "  ·  Windows";
         string[] glyphs = ["\uE713", "\uE765", "\uE72E"];
         for (int i = 0; i < sections.Length; i++)
         {
@@ -327,14 +327,14 @@ internal partial class SettingsWindow : Window
 
     private void Shortcuts()
     {
-        Group("全局快捷键", ShortcutRow(Gesture.History, "打开 Paste"), ShortcutRow(Gesture.Stack, "Paste Stack"));
+        Group("全局快捷键", ShortcutRow(Gesture.History, "打开 Plio"), ShortcutRow(Gesture.Stack, "Plio Stack"));
         Group("面板操作",
             Row("快速粘贴", "修饰键加数字 1–9。默认 Ctrl 和 Shift 组合下也可用 Alt 加数字。", Pick(Prefs.QuickPasteModifier,
                 [("command", "Ctrl"), ("option", "Alt"), ("control", "Ctrl+Alt")], v => host.SaveAsync(new { quick_paste_modifier = v }))),
             Row("纯文本模式控制键", "按住修饰键，再按回车或双击卡片", Pick(Prefs.PlainTextKey,
                 [("shift", "Shift"), ("command", "Ctrl"), ("option", "Alt"), ("control", "Ctrl+Alt")],
                 v => host.SaveAsync(new { plain_text_key = v }))));
-        Group("Paste Stack",
+        Group("Plio Stack",
             Row("逐条粘贴", "仅在队列运行且队首可用时接管", new TextBlock { Text = "Ctrl+V" }),
             Row("全部粘贴", "与全局快捷键重复时，优先执行全局操作", new TextBlock { Text = Shortcut.PasteAll }));
     }

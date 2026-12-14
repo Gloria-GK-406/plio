@@ -300,7 +300,7 @@ public final class AppCoordinator: EngineEventReceiver {
 
     public static func reportStartupFailure(_ error: any Error) {
         guard error is PasteError else {
-            FileHandle.standardError.write(Data("Paste 启动失败：\(error)\n".utf8))
+            FileHandle.standardError.write(Data("Plio 启动失败：\(error)\n".utf8))
             return
         }
         presentError(error, during: .openDatabase)

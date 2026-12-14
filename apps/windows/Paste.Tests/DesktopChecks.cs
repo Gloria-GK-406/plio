@@ -66,7 +66,7 @@ internal static partial class Program
 #pragma warning disable WPF0001 // Match the ThemeMode set in App.xaml in the test dispatcher.
             ThemeMode = ThemeMode.System,
 #pragma warning restore WPF0001
-            Resources = new ResourceDictionary { Source = new Uri("/Paste;component/UI/Styles.xaml", UriKind.Relative) }
+            Resources = new ResourceDictionary { Source = new Uri("/Plio;component/UI/Styles.xaml", UriKind.Relative) }
         };
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         Appearance.Apply();
@@ -120,7 +120,7 @@ internal static partial class Program
         var document = engine.Capture(Sample(engine, "", "explorer.exe") with { Files = [file], SourceAppName = "文件资源管理器" }).Card!;
         var link = engine.Capture(Sample(engine, "https://developer.microsoft.com/windows/", "msedge.exe") with { SourceAppName = "Microsoft Edge" }).Card!;
         var work = engine.Capture(Sample(engine, "本周任务\r\n\r\n整理调研记录\r\n更新设计稿\r\n准备周五演示", "notepad.exe") with { SourceAppName = "记事本" }).Card!;
-        var icon = Application.GetResourceStream(new Uri("pack://application:,,,/Paste;component/Assets/Paste.ico"));
+        var icon = Application.GetResourceStream(new Uri("pack://application:,,,/Plio;component/Assets/Paste.ico"));
         using (icon.Stream)
         {
             var decoder = new IconBitmapDecoder(icon.Stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);

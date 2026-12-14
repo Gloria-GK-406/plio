@@ -404,7 +404,7 @@ internal sealed class DesktopHost : IDisposable
     }
 
     public async void ConfirmClear() => await ClearAsync(message =>
-        MessageBox.Show(message, "Paste", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+        MessageBox.Show(message, "Plio", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
             == MessageBoxResult.Yes);
 
     internal async Task ClearAsync(Func<string, bool> confirm, bool keepPanel = false)
@@ -418,7 +418,7 @@ internal sealed class DesktopHost : IDisposable
         {
             if (!keepPanel) Panel?.DismissForMenu();
             UpdateStackKeys();
-            var stackNote = Stack.Phase == StackPhase.Closed ? "" : "\n本次 Paste Stack 和撤销记录也会清除。";
+            var stackNote = Stack.Phase == StackPhase.Closed ? "" : "\n本次 Plio Stack 和撤销记录也会清除。";
             if (!confirm("清空全部剪贴板历史？\n已固定到分组的卡片会保留。此操作无法撤销。" + stackNote)
                 || disposed) return;
             confirmed = true;

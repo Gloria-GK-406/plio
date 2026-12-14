@@ -1,8 +1,8 @@
-# Paste 功能验证地图
+# Plio 功能验证地图
 
 ## 基线前置条件
 
-从仓库根目录运行 [verify-paste](../SKILL.md)。每轮使用签名的 `dist/Paste.app`、独立空历史、独立临时目录和合成样本。桌面保持解锁。需要真实自动粘贴时应同时验证驱动投递权限和 Paste 的辅助功能授权。
+从仓库根目录运行 [verify-paste](../SKILL.md)。每轮使用签名的 `dist/Plio.app`、独立空历史、独立临时目录和合成样本。桌面保持解锁。需要真实自动粘贴时应同时验证驱动投递权限和 Plio 的辅助功能授权。
 
 ## 驱动约定
 
@@ -25,5 +25,5 @@
 - [资源、清理与硬件体验](resources.md) E2E-12
 - [分组、手工排序、标题、清理与多选](pinboards.md) E2E-13 至 E2E-17、E2E-19
 - [搜索图片中的文字](image-text.md) E2E-18
-- [Paste Stack 逐条粘贴](paste-stack.md) E2E-20
+- [Plio Stack 逐条粘贴](paste-stack.md) E2E-20
 - [编辑卡片内容](edit-content.md) E2E-22

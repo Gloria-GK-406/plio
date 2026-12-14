@@ -263,7 +263,7 @@ fn protect(f: impl FnOnce() -> Result<String>) -> *mut c_char {
     let value = match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(value)) => value,
         Ok(Err(err)) => json!({ "error":err.to_string() }).to_string(),
-        Err(_) => json!({ "error":"Paste engine failed" }).to_string(),
+        Err(_) => json!({ "error":"Plio engine failed" }).to_string(),
     };
     CString::new(value).map_or(ptr::null_mut(), CString::into_raw)
 }

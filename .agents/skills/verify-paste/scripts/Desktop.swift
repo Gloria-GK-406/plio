@@ -63,7 +63,7 @@ struct BoardItem: Codable, Equatable {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let locked = (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
         let app = NSWorkspace.shared.frontmostApplication
-        let bundleIDs = ["com.paste.app", "local.verify-paste.denied"]
+        let bundleIDs = ["io.github.mangatal.plio", "com.paste.app", "local.verify-paste.denied"]
         let instances = bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
             .filter { !$0.isTerminated }.map(\.processIdentifier)
         print("session=\(session != nil) locked=\(session == nil ? "unknown" : locked ? "1" : "0") frontmost=\(app?.bundleIdentifier ?? "unknown") AXIsProcessTrusted=\(AXIsProcessTrusted()) CGPreflightPostEventAccess=\(CGPreflightPostEventAccess()) paste_pids=\(instances)")
@@ -71,7 +71,7 @@ struct BoardItem: Codable, Equatable {
             throw VerificationFailure("无法确认桌面已解锁且可驱动")
         }
         guard instances == (expectedPID.map { [$0] } ?? []) else {
-            throw VerificationFailure("桌面上的 Paste 实例与本次运行记录不符")
+            throw VerificationFailure("桌面上的 Plio 或旧版 Paste 实例与本次运行记录不符")
         }
         Thread.sleep(forTimeInterval: 0.2)
     } while ProcessInfo.processInfo.systemUptime < deadline
@@ -171,7 +171,7 @@ func windowBounds(_ window: [String: Any]) -> CGRect? {
         try trace.check()
         return firstVisible != nil
     }), let firstVisible else {
-        throw VerificationFailure("⇧⌘V 投递后 2 秒内未见 Paste 面板")
+        throw VerificationFailure("⇧⌘V 投递后 2 秒内未见 Plio 面板")
     }
     try trace.check()
     return (firstVisible - posted) * 1000

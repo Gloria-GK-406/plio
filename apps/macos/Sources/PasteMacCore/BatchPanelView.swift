@@ -28,7 +28,7 @@ extension PanelViewModel {
         var clipboard = [
             action(textual ? "合并粘贴" : "批量粘贴") { $0.pasteSelection() },
             action("复制") { $0.pasteSelection(copyOnly: true) },
-            action("加入 Paste Stack") { $0.addToStack() }
+            action("加入 Plio Stack") { $0.addToStack() }
         ]
         if textual {
             clipboard.append(action("合并预览…") { $0.dispatch(.openModal(.batch(.preview(ids: ids)))) })

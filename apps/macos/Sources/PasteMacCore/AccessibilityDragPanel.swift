@@ -11,12 +11,12 @@ import SwiftUI
         collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         isOpaque = false
         backgroundColor = .clear
-        title = "Paste 辅助功能授权"
+        title = "Plio 辅助功能授权"
         contentView = NSHostingView(rootView: HStack(spacing: 10) {
             HStack(spacing: 10) {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: bundleURL.path))
                     .resizable().frame(width: 42, height: 42)
-                Text("将 Paste 拖入辅助功能列表")
+                Text("将 Plio 拖入辅助功能列表")
                     .font(.callout.weight(.medium))
             }
             .contentShape(Rectangle())

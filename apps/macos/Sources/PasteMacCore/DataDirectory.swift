@@ -9,12 +9,27 @@ public enum DataDirectory {
             guard let value = arguments.dropFirst(index + 1).first, !value.isEmpty,
                   !value.hasPrefix("--") else { throw Failure.missingPath }
             path = value
+        } else if let value = environment["PLIO_DATA_DIR"], !value.isEmpty {
+            path = value
         } else if let value = environment["PASTE_DATA_DIR"], !value.isEmpty {
             path = value
         } else {
-            return URL.applicationSupportDirectory.appendingPathComponent("Paste", isDirectory: true)
+            return defaultDirectory(in: .applicationSupportDirectory)
         }
         return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+    }
+
+    // Reuse pre-rename profiles in place so the WAL, blobs and device ID stay together.
+    static func defaultDirectory(in root: URL) -> URL {
+        let current = root.appendingPathComponent("Plio", isDirectory: true)
+        let legacy = root.appendingPathComponent("Paste", isDirectory: true)
+        let files = FileManager.default
+        if !files.fileExists(atPath: current.path),
+           files.fileExists(atPath: legacy.appendingPathComponent("device_id").path),
+           files.fileExists(atPath: legacy.appendingPathComponent("paste.sqlite3").path) {
+            return legacy
+        }
+        return current
     }
 
     public static func deviceID(in directory: URL) throws -> String {

@@ -32,11 +32,11 @@ struct MultiSelectionTests {
         model.onDismissPanel = { received.append("dismiss") }
         model.selectCard("four")
         model.selectCard("one", toggling: true)
-        let stale = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Paste Stack" })
+        let stale = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Plio Stack" })
         model.selectCard("three", toggling: true)
         stale.perform()
         #expect(received.isEmpty)
-        let action = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Paste Stack" })
+        let action = try #require(model.batchActionGroups.flatMap { $0 }.first { $0.title == "加入 Plio Stack" })
         action.perform()
         #expect(received == ["four", "one", "three", "dismiss"])
         #expect(!model.focusState.isVisible)
@@ -77,7 +77,7 @@ struct MultiSelectionTests {
                 windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
             ))
             let menu = try #require(view.menu(for: event))
-            let action = menu.indexOfItem(withTitle: "加入 Paste Stack")
+            let action = menu.indexOfItem(withTitle: "加入 Plio Stack")
             try #require(action >= 0)
             menu.performActionForItem(at: action)
         }

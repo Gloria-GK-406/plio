@@ -1,5 +1,5 @@
 #!/bin/bash
-# Loaded only by verify while it owns the isolated Paste, targets and clipboard.
+# Loaded only by verify while it owns the isolated Plio, targets and clipboard.
 [[ ${PASTE_VERIFY_IN_SESSION:-} == 1 ]] || exit 2
 context_step=0
 
@@ -100,7 +100,7 @@ board_paste() {
     grep -Fq 'com.paste.app.self-origin' "$evidence/$label-board.log"
     "$helper" ax "$paste_pid" >"$evidence/$label-hud.ax.txt"
     if grep -Fq 'AXButton | 开启自动粘贴' "$evidence/$label-hud.ax.txt"; then
-        echo "Untrusted Paste copied the card. Selecting Paste in the target app."
+        echo "Untrusted Plio copied the card. Selecting Paste in the target app."
         "$helper" frontmost | grep -F "pid=$target_b"
         target B focus
         "$helper" ax "$target_b" > "$evidence/$label-target.ax.txt"

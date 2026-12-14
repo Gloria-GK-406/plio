@@ -44,7 +44,7 @@ internal partial class HistoryWindow
         clear.Foreground = Appearance.Resource("Danger");
         popup.Items.Add(clear);
         popup.Items.Add(new Separator());
-        popup.Items.Add(Appearance.ActionItem("退出 Paste", () => Application.Current.Shutdown()));
+        popup.Items.Add(Appearance.ActionItem("退出 Plio", () => Application.Current.Shutdown()));
         OpenMenu(More, popup, PlacementMode.Top);
     }
 
@@ -78,7 +78,7 @@ internal partial class HistoryWindow
             var textual = selected.All(c => c.IsText);
             Add(textual ? "合并粘贴" : "批量粘贴", () => Deliver());
             Add("复制", () => Deliver(copy: true));
-            Add("加入 Paste Stack", AddToStack);
+            Add("加入 Plio Stack", AddToStack);
             if (textual) Add("合并预览…", () => ShowMergedPreview(ids));
             popup.Items.Add(new Separator());
             if (Boards.Length > 0) Add("批量分组…", () => ShowBatchBoards(selected));
@@ -90,7 +90,7 @@ internal partial class HistoryWindow
             var card = selected[0];
             Add("粘贴", () => Deliver());
             if (card.Kind != "image") Add("粘贴为纯文本", () => Deliver(plain: true));
-            Add("加入 Paste Stack", AddToStack);
+            Add("加入 Plio Stack", AddToStack);
             Add("预览", TogglePreview);
             if (card.Kind is "files" or "link")
                 Add(card.Kind == "link" ? "在浏览器中打开" : "在资源管理器中显示", () => OpenExternal(card));

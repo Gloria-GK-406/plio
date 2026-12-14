@@ -320,8 +320,8 @@ struct PasteStackTests {
         let model = SettingsViewModel(engine: store.engine, settings: try store.engine.getSettings(),
                                       register: { _ in }, login: { _ in }, registerStack: { registered.append($0) })
         #expect(model.tokens(for: .stack) == ["⇧", "⌘", "C"])
-        #expect(GlobalShortcut.stack.title == "Paste Stack")
-        #expect(GlobalShortcut.history.title == "打开 Paste")
+        #expect(GlobalShortcut.stack.title == "Plio Stack")
+        #expect(GlobalShortcut.history.title == "打开 Plio")
         for reserved in ["cmd+shift+v", "⌘V", "command+c"] {
             #expect(throws: HotkeyShortcut.Failure.self) { try model.setShortcut(reserved, for: .stack) }
         }

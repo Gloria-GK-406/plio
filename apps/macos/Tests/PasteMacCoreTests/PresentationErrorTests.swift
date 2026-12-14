@@ -27,7 +27,7 @@ struct PresentationErrorTests {
     @Test func unsupportedDatabaseExplainsHowToAccessTheOriginalData() {
         let error = PasteError.UnsupportedSchema(message: Self.diagnostic)
         let presented = PresentationError(error, during: .openDatabase)
-        #expect(presented.localizedDescription == "当前版本的 Paste 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。")
+        #expect(presented.localizedDescription == "当前版本的 Plio 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。")
     }
 
     @Test func actionableHintsComeFromKnownConditions() {

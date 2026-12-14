@@ -131,7 +131,7 @@ struct SettingsView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Paste")
+                    Text("Plio")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
                     Text("剪贴板偏好设置")
@@ -221,7 +221,7 @@ struct SettingsView: View {
                     title: "登录时打开",
                     subtitle: Bundle.main.bundleURL.pathExtension == "app"
                         ? "随 macOS 启动并在菜单栏静默运行"
-                        : "从 Paste.app 启动后可设置开机自启"
+                        : "从 Plio.app 启动后可设置开机自启"
                 ) {
                     Toggle("", isOn: binding(\.launchAtLogin, model.setLogin))
                         .labelsHidden()
@@ -381,7 +381,7 @@ struct SettingsView: View {
         ) {
             HStack(spacing: 6) {
                 ShortcutKeycapRecorder(
-                    title: action == .history ? "录制全局呼出快捷键" : "录制 Paste Stack 快捷键",
+                    title: action == .history ? "录制全局呼出快捷键" : "录制 Plio Stack 快捷键",
                     tokens: model.tokens(for: action),
                     isRecording: Binding(get: { recordingShortcut == action }, set: { enabled in
                         if enabled { recordingShortcut = action }

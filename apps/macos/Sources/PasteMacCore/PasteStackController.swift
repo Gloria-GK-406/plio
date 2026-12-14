@@ -233,7 +233,7 @@ final class PasteStackController {
                     let live = try await engine.readLiveIDs(Array(Set(checked.values)))
                     if !Task.isCancelled { session.reconcile(checked, live: live) }
                 } catch {
-                    Logger.paste.error("Could not verify Paste Stack references: \(error.localizedDescription)")
+                    Logger.paste.error("Could not verify Plio Stack references: \(error.localizedDescription)")
                 }
                 if historyRevision == revision { return }
             }

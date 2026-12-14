@@ -133,7 +133,7 @@ private final class LockedEngine: PasteEngine, @unchecked Sendable {
     // Wait for our own window, even when other tests also open settings.
     try await waitUntil {
         engine.blockedReads.withLock { $0 >= 2 } &&
-            NSApp.windows.contains { $0.delegate === window && $0.title == "Paste 设置" && $0.isVisible }
+            NSApp.windows.contains { $0.delegate === window && $0.title == "Plio 设置" && $0.isVisible }
     }
     #expect(engine.holding.withLock { $0 })
     #expect(engine.mainThreadReads.withLock { $0 } == 0)

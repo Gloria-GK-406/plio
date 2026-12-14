@@ -1,5 +1,5 @@
 #!/bin/bash
-# Loaded by verify while it owns the isolated Paste, targets, and clipboard backup.
+# Loaded by verify while it owns the isolated Plio, targets, and clipboard backup.
 case ${PASTE_VERIFY_IN_SESSION:-} in
     1) ;;
     *) echo '从 scripts/verify paste 运行。' >&2; exit 2 ;;
@@ -259,8 +259,8 @@ PY
 }
 
 menu_item() {
-    local title="$1" status='Paste · 正在记录'
-    if [[ "$title" == '恢复记录' ]]; then status='Paste · 已暂停记录'; fi
+    local title="$1" status='Plio · 正在记录'
+    if [[ "$title" == '恢复记录' ]]; then status='Plio · 已暂停记录'; fi
     click_element "$paste_pid" AXMenuBarItem "$status" right
     "$helper" press "$paste_pid" AXMenuItem "$title"
     sleep 0.35
@@ -273,7 +273,7 @@ pause_menu() {
     fi
     menu_item '直到手动恢复'
     snapshot_ax paused-menu
-    grep -Fq 'Paste · 已暂停记录' "$evidence/paused-menu.ax.txt"
+    grep -Fq 'Plio · 已暂停记录' "$evidence/paused-menu.ax.txt"
     target B copy 'paste verify paused specimen'
     sleep 0.35
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify paused specimen'" 0
@@ -282,7 +282,7 @@ pause_menu() {
     grep -Fq '已暂停记录 · 点击恢复' "$evidence/paused-panel.ax.txt"
     menu_item '恢复记录'
     snapshot_ax resumed-panel
-    grep -Fq 'Paste · 正在记录' "$evidence/resumed-panel.ax.txt"
+    grep -Fq 'Plio · 正在记录' "$evidence/resumed-panel.ax.txt"
     target B copy 'paste verify resumed specimen'
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify resumed specimen'" 1
 }
@@ -296,7 +296,7 @@ settings_clear() {
     snapshot_ax settings-privacy
     "$helper" press "$paste_pid" AXCheckBox '生成链接预览'
     expect_sql "SELECT json_extract(settings,'$.link_previews') FROM config" 0
-    "$helper" close-window "$paste_pid" 'Paste 设置'
+    "$helper" close-window "$paste_pid" 'Plio 设置'
     disabled_network
     menu_item '打开设置…'
     snapshot_ax settings-reopened 'AXButton | 通用'
@@ -334,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b"<html><head><title>Paste loopback fixture</title></head></html>")
+        self.wfile.write(b"<html><head><title>Plio loopback fixture</title></head></html>")
 
 with HTTPServer(("127.0.0.1", 0), Handler) as server:
     Path(sys.argv[1]).write_text(str(server.server_port), encoding="utf-8")
@@ -469,7 +469,7 @@ paste_preferences() {
     grep -Fq 'Shift' "$evidence/shortcut-settings.ax.txt"
     click_element "$paste_pid" AXButton '权限'
     snapshot_ax granted-settings '辅助功能'
-    "$helper" close-window "$paste_pid" 'Paste 设置'
+    "$helper" close-window "$paste_pid" 'Plio 设置'
     target B plain 'paste verify copy-only'
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify copy-only'" 1
     show_for_target copy-only
@@ -489,7 +489,7 @@ NORECEIPT
     expect_sql "SELECT json_extract(settings,'$.retention_policy.CustomDays.days') FROM config" 60
     "$helper" press "$paste_pid" AXRadioButton '粘贴到当前应用'
     expect_sql "SELECT json_extract(settings,'$.paste_mode') FROM config" paste_to_active_app
-    "$helper" close-window "$paste_pid" 'Paste 设置'
+    "$helper" close-window "$paste_pid" 'Plio 设置'
     # Collect the copy-only evidence even when automatic paste is unavailable.
     grep -Fq '已授权' "$evidence/granted-settings.ax.txt"
 }

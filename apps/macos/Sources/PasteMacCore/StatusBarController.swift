@@ -14,7 +14,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         item.button?.action = #selector(statusClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.setAccessibilityCustomActions([
-            NSAccessibilityCustomAction(name: "打开 Paste 菜单") { [weak self] in
+            NSAccessibilityCustomAction(name: "打开 Plio 菜单") { [weak self] in
                 guard let self, let button = self.item.button else { return false }
                 self.showMenu(at: button)
                 return true
@@ -23,7 +23,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     func update(paused: Bool) {
-        let description = paused ? "Paste · 已暂停记录" : "Paste · 正在记录"
+        let description = paused ? "Plio · 已暂停记录" : "Plio · 正在记录"
         item.button?.image = NSImage(systemSymbolName: paused ? "pause.circle" : "list.clipboard",
                                      accessibilityDescription: description)
         item.button?.setAccessibilityLabel(description)
@@ -44,7 +44,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         add("清空全部历史…", #selector(confirmClear), to: menu)
         add("打开设置…", #selector(showSettings), to: menu)
         menu.addItem(.separator())
-        add("退出 Paste", #selector(quit), to: menu)
+        add("退出 Plio", #selector(quit), to: menu)
     }
 
     @discardableResult

@@ -3,7 +3,7 @@ import OSLog
 import ServiceManagement
 
 extension Logger {
-    static let paste = Logger(subsystem: "com.paste.app", category: "daemon")
+    static let paste = Logger(subsystem: "io.github.mangatal.plio", category: "daemon")
 }
 
 @MainActor

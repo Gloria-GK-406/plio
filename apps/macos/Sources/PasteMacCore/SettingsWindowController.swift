@@ -145,7 +145,7 @@ final class SettingsViewModel {
     }
 
     static func clearHistoryAlertMessage(for stats: StorageStats?) -> String {
-        let detail = "本次 Paste Stack 将同时结束。已固定到分组的内容不会被删除。"
+        let detail = "本次 Plio Stack 将同时结束。已固定到分组的内容不会被删除。"
         guard let stats, stats.itemCount > 0 else { return "清空剪贴板历史后无法撤销。" + detail }
         return "将清空 \(stats.itemCount) 条历史记录，且无法撤销。" + detail
     }
@@ -267,7 +267,7 @@ extension UInt8 {
                 try self?.openAccessibilitySettings()
             }))
         window.delegate = self
-        window.title = "Paste 设置"
+        window.title = "Plio 设置"
         window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         if let closeButton = window.standardWindowButton(.closeButton) {
             closeButton.keyEquivalent = "w"

@@ -10,7 +10,7 @@ case "$mode" in
     *) echo "Usage: $0 {doctor|capture|paste|fallback|manual}" >&2; exit 2 ;;
 esac
 
-app="$repo/dist/Paste.app"
+app="$repo/dist/Plio.app"
 evidence=$(mktemp -d /tmp/verify-paste.XXXXXXXX)
 scratch=$(mktemp -d /tmp/verify-paste-private.XXXXXXXX)
 helper="$scratch/Desktop"
@@ -123,7 +123,7 @@ export TMPDIR="$scratch/tmp/"
 /usr/bin/codesign --verify --strict --verbose "$app" >"$evidence/signature.log" 2>&1
 {
     /usr/bin/git -C "$repo" rev-parse HEAD
-    /usr/bin/shasum -a 256 "$app/Contents/MacOS/PasteApp"
+    /usr/bin/shasum -a 256 "$app/Contents/MacOS/Plio"
     /usr/bin/sw_vers
 } >"$evidence/build.log"
 "$helper" doctor | tee "$evidence/preflight.log"
@@ -156,7 +156,7 @@ if [[ "$mode" == paste || "$mode" == fallback ]]; then
     paste_pid=$("$helper" launch-paste "$launch_app" "$data")
     /bin/ps -ww -o command= -p "$paste_pid" >"$evidence/paste-command.log"
 else
-    "$app/Contents/MacOS/PasteApp" --data-dir "$data" >"$evidence/paste.log" 2>&1 &
+    "$app/Contents/MacOS/Plio" --data-dir "$data" >"$evidence/paste.log" 2>&1 &
     paste_pid=$!
 fi
 printf '%s\n' "$paste_pid" >"$evidence/paste.pid"
@@ -195,9 +195,9 @@ blank_pid=$!
 sleep 2
 {
     printf 'process\tpid\tphys_footprint_bytes\tRSS_KiB\n'
-    for role in Paste AppKit; do
+    for role in Plio AppKit; do
         pid="$paste_pid"
-        [[ "$role" == Paste ]] || pid="$blank_pid"
+        [[ "$role" == Plio ]] || pid="$blank_pid"
         bytes=$("$helper" memory "$pid")
         rss=$(/bin/ps -o rss= -p "$pid" | tr -d '[:space:]')
         [[ -n "$rss" ]]
@@ -280,7 +280,7 @@ capture() {
     expect_sql "SELECT count(*) FROM items WHERE kind='color'" 1
     target B plain 'https://example.org/'
     expect_sql "SELECT count(*) FROM items WHERE kind='link'" 1
-    printf 'independent Paste E2E file\n' >"$file"
+    printf 'independent Plio E2E file\n' >"$file"
     target B file "$file"
     expect_sql "SELECT count(*) FROM items WHERE kind='files'" 1
     /usr/bin/python3 - "$image" <<'PY'
@@ -433,7 +433,7 @@ elif [[ "$mode" == fallback ]]; then
     sleep 0.26
     "$helper" ax "$paste_pid" >"$evidence/fallback-permission-status.log"
     grep -Fq 'AXButton | 授权…' "$evidence/fallback-permission-status.log"
-    "$helper" close-window "$paste_pid" 'Paste 设置'
+    "$helper" close-window "$paste_pid" 'Plio 设置'
     target B copy 'paste verify permission fallback'
     expect_sql "SELECT COUNT(*) FROM items WHERE inline_text='paste verify permission fallback'" 1
     target B focus
@@ -468,7 +468,7 @@ elif [[ "$mode" == fallback ]]; then
     "$helper" visible "$paste_pid" no
     expect_sql 'SELECT count(*) FROM items' "$baseline"
     if grep -q '"event":"paste"' "$evidence/target-B.jsonl"; then
-        echo '收到自动粘贴，Paste 未处于未授权降级分支' >&2
+        echo '收到自动粘贴，Plio 未处于未授权降级分支' >&2
         exit 1
     fi
     grep -Fq '开启自动粘贴' "$evidence/ax-fallback.log"
@@ -478,7 +478,7 @@ elif [[ "$mode" == fallback ]]; then
 elif [[ "$mode" == manual ]]; then
     export PASTE_VERIFY_DESKTOP="$helper" PASTE_VERIFY_PID="$paste_pid" PASTE_VERIFY_TARGET="$target_b"
     export PASTE_VERIFY_DB="$db" PASTE_VERIFY_EVIDENCE="$evidence"
-    echo '已装载五类卡片。退出此 shell 会触发清理。只在本次 Paste、CopySource、PasteTarget 内操作。'
+    echo '已装载五类卡片。退出此 shell 会触发清理。只在本次 Plio、CopySource、PasteTarget 内操作。'
     /bin/bash --noprofile --norc -i
 fi
 awk 'NR == 2 { exit ($3 >= 35000000) }' "$evidence/memory.tsv"

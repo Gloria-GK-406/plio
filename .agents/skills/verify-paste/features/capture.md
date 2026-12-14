@@ -10,7 +10,7 @@
 
 ## 用户入口（How to get to it）
 
-从 CopySource 或 PasteTarget 的 Edit → Copy 复制文本。在 Paste 中通过 `⇧⌘V` 或菜单栏「呼出面板」浏览历史。
+从 CopySource 或 PasteTarget 的 Edit → Copy 复制文本。在 Plio 中通过 `⇧⌘V` 或菜单栏「呼出面板」浏览历史。
 
 ## 使用 verify 驱动
 

@@ -38,7 +38,7 @@
         </Setter>
     </Style>
 
-    <!-- Scope these templates to Paste's menus. Text editors keep their native commands. -->
+    <!-- Scope these templates to Plio's menus. Text editors keep their native commands. -->
     <Style x:Key="PasteMenu" TargetType="ContextMenu">
         <Style.Resources>
             <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator" BasedOn="{StaticResource MenuDivider}"/>

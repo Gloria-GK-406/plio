@@ -14,17 +14,17 @@ if [[ "$identity" != - ]] && ! security find-certificate -c "$identity" >/dev/nu
 fi
 
 ./scripts/build-macos-ffi.sh
-swift build --package-path apps/macos -c release --product PasteApp
+swift build --package-path apps/macos -c release --product Plio
 products=$(swift build --package-path apps/macos -c release --show-bin-path)
 
 mkdir -p dist
 # The asset compiler can reuse a working directory from a different checkout.
 tmp=$(mktemp -d "$PWD/dist/.paste-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-staged="$tmp/Paste.app"
+staged="$tmp/Plio.app"
 bundle="$staged/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
-install -m 755 "$products/PasteApp" "$bundle/MacOS/PasteApp"
+install -m 755 "$products/Plio" "$bundle/MacOS/Plio"
 install -m 644 apps/macos/Sources/PasteMacCore/Sounds/{Copy,Paste}.aiff "$bundle/Resources/"
 if ! xcrun actool "$PWD/assets/Paste.icon" \
     --compile "$bundle/Resources" \
@@ -45,9 +45,10 @@ cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleIdentifier</key><string>com.paste.app</string>
-    <key>CFBundleExecutable</key><string>PasteApp</string>
-    <key>CFBundleName</key><string>Paste</string>
+    <key>CFBundleIdentifier</key><string>io.github.mangatal.plio</string>
+    <key>CFBundleExecutable</key><string>Plio</string>
+    <key>CFBundleName</key><string>Plio</string>
+    <key>CFBundleDisplayName</key><string>Plio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -62,13 +63,13 @@ codesign --force --sign "$identity" "$staged"
 codesign --verify --strict --verbose "$staged"
 
 # Both directories are on the same volume. A failed swap leaves the installed bundle intact.
-swift - "$staged" dist/Paste.app <<'SWIFT'
+swift - "$staged" dist/Plio.app <<'SWIFT'
 import Darwin
 
 let staged = CommandLine.arguments[1], destination = CommandLine.arguments[2]
 if renamex_np(staged, destination, UInt32(RENAME_EXCL)) != 0 {
     guard errno == EEXIST, renamex_np(staged, destination, UInt32(RENAME_SWAP)) == 0 else {
-        perror("publish Paste.app")
+        perror("publish Plio.app")
         exit(1)
     }
 }

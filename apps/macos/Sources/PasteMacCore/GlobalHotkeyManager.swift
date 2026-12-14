@@ -53,7 +53,7 @@ enum GlobalShortcut: CaseIterable {
 
     var defaultValue: String { self == .history ? "⇧⌘V" : "⇧⌘C" }
     var other: Self { self == .history ? .stack : .history }
-    var title: String { self == .history ? "打开 Paste" : "Paste Stack" }
+    var title: String { self == .history ? "打开 Plio" : "Plio Stack" }
 
     func value(in settings: Settings) -> String {
         (self == .history ? settings.shortcut : settings.stackShortcut) ?? defaultValue

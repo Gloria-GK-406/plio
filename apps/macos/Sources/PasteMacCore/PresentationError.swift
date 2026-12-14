@@ -24,7 +24,7 @@ struct PresentationError: LocalizedError {
         Logger.paste.error("\(operation.rawValue, privacy: .public) \(String(reflecting: error), privacy: .private)")
         switch error {
         case PasteError.UnsupportedSchema:
-            message = "当前版本的 Paste 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。"
+            message = "当前版本的 Plio 无法打开这份剪贴板数据库。原数据已保留，请使用创建它的版本打开。"
         case let shortcut as HotkeyShortcut.Failure:
             message = shortcut.errorDescription ?? operation.rawValue
         case let settings as SettingsFailure:

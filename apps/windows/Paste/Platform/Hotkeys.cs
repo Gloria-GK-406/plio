@@ -71,7 +71,7 @@ internal sealed class Hotkeys : IDisposable
 
     public Hotkeys()
     {
-        source = new HwndSource(new HwndSourceParameters("Paste.Events")
+        source = new HwndSource(new HwndSourceParameters("Plio.Events")
         {
             ParentWindow = -3,
             WindowStyle = 0,

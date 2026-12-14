@@ -71,11 +71,11 @@ else
 fi
 
 if [ "$skip_bundle" -eq 0 ]; then
-    echo "==> 5/5 Build & strictly verify dist/Paste.app"
+    echo "==> 5/5 Build & strictly verify dist/Plio.app"
     ./scripts/build-macos-app.sh
-    codesign --verify --strict --verbose dist/Paste.app
+    codesign --verify --strict --verbose dist/Plio.app
 else
-    echo "==> 5/5 Skipped dist/Paste.app bundle (--skip-bundle)"
+    echo "==> 5/5 Skipped dist/Plio.app bundle (--skip-bundle)"
 fi
 
 echo "All checks passed."
