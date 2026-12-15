@@ -17,7 +17,7 @@ final class FileAvailability {
         self.source = source
     }
 
-    var hasMissingFiles: Bool { files?.contains { !$0.exists } == true }
+    var hasMissingFiles: Bool { files?.contains { !$0.exists && $0.image == nil } == true }
 
     @discardableResult
     func refresh(maxAge: Duration = FileAvailability.freshness) async throws -> [FileReference] {

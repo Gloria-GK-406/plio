@@ -191,6 +191,8 @@ final class PasteStackController {
                 finish(request, outcome)
             } catch PasteExecutor.Failure.clipboardChanged {
                 session.finish(request, message: "剪贴板已变化，请检查后重试")
+            } catch PasteExecutor.Failure.fileAccessDenied {
+                session.finish(request, message: HUDNotice.fileAccessDenied.message)
             } catch is CancellationError {
                 session.finish(request, message: "发送已取消，请检查目标后重试")
                 historyChanged()
@@ -209,6 +211,10 @@ final class PasteStackController {
     private func finish(_ request: PasteStackSession.Delivery, _ outcome: PasteOutcome) {
         switch outcome {
         case .pasted: break
+        case .pastedStaticPreview:
+            session.notice = "无法读取 GIF 原图，已粘贴为静态 PNG"
+        case .copiedStaticPreview:
+            session.finish(request, message: "已复制静态 PNG，按 ⌘V 粘贴后，点「下一条」", copiedForManualPaste: true)
         case .copied:
             session.finish(request, message: "按 ⌘V 粘贴后，点「下一条」", copiedForManualPaste: true)
         case .missingFiles: session.finish(request, message: "找不到文件，请重试或移除")

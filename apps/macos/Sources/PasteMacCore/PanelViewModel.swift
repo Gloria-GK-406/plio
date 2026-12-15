@@ -25,6 +25,7 @@ public struct HUDNotice: Equatable, Sendable {
     )
 
     public static let missingFiles = HUDNotice(message: "文件已失效，无法粘贴")
+    static let fileAccessDenied = HUDNotice(message: "无法访问文件，请先在原应用中另存后再复制")
     static let missingDragFiles = HUDNotice(message: "文件已失效")
     public static let readFailed = HUDNotice(message: "无法读取该条记录")
     public static let noPlainText = HUDNotice(message: "当前项目不支持纯文本粘贴")
@@ -697,6 +698,12 @@ public final class PanelViewModel: EngineEventReceiver {
             })
             handlePasteOutcome(outcome)
             return outcome
+        } catch PasteExecutor.Failure.fileAccessDenied {
+            if interactionGeneration == generation { presentHUD(.fileAccessDenied) }
+            return nil
+        } catch PasteExecutor.Failure.clipboardChanged {
+            if interactionGeneration == generation { presentHUD(.init(message: "剪贴板已变化，请重试")) }
+            return nil
         } catch is CancellationError {
             return nil
         } catch {
@@ -734,7 +741,7 @@ public final class PanelViewModel: EngineEventReceiver {
     public func revealInFinder(cardID: String) {
         loadDetailForAction(cardID: cardID, label: "Reveal in Finder") { detail in
             guard case let .files(files) = detail else { return }
-            let existing = files.filter(\.exists).map { URL(fileURLWithPath: $0.path) }
+            let existing = files.filter(\.exists).compactMap(\.path).map { URL(fileURLWithPath: $0) }
             guard !existing.isEmpty else {
                 self.presentHUD(.missingFiles)
                 return
@@ -1232,6 +1239,10 @@ public final class PanelViewModel: EngineEventReceiver {
         switch outcome {
         case .pasted, .copied:
             break
+        case .pastedStaticPreview:
+            presentHUD(.init(message: "无法读取 GIF 原图，已粘贴为静态 PNG"))
+        case .copiedStaticPreview:
+            presentHUD(.init(message: "无法读取 GIF 原图，已复制为静态 PNG"))
         case .copiedTargetChanged:
             presentHUD(.init(message: "已复制，按 ⌘V 粘贴"))
         case .copiedNeedsAccessibilityPermission:

@@ -54,7 +54,9 @@ pub struct RawClipboardSnapshot {
     pub text: Option<String>,
     pub rich: Option<RichPayload>,
     pub image: Option<Vec<u8>>,
-    pub files: Vec<String>,
+    pub files: Vec<Option<String>>,
+    /// Same index as files. Never infer an association from a board-wide image.
+    pub file_images: Vec<Option<Vec<u8>>>,
     pub concealed: bool,
     pub transient: bool,
     pub auto_generated: bool,
@@ -130,8 +132,20 @@ pub struct CardSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileReference {
-    pub path: String,
+    pub path: Option<String>,
     pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<FileImage>,
+}
+
+/// A byte range in the card's single immutable payload, read only on delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileImage {
+    #[serde(skip)]
+    pub blob_path: std::path::PathBuf,
+    pub offset: u64,
+    pub length: u64,
+    pub format: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

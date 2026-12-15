@@ -183,6 +183,7 @@ public final class AppCoordinator: EngineEventReceiver {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval) } catch { return }
                 DragImageExports.shared.removeExpired()
+                FilePasteExports.shared.removeExpired()
                 do { try engine.runMaintenanceGc() }
                 catch { Logger.paste.error("History maintenance failed: \(error.localizedDescription)") }
                 interval = .seconds(3600)

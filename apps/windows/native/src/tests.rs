@@ -119,3 +119,47 @@ fn grouped_page_cursor_and_atomic_removal() {
     send(json!({"op":"delete_board","confirmed":true,"id":board["id"]}));
     assert_eq!(send(json!({"op":"live","ids":ids})), json!([]));
 }
+
+#[test]
+fn single_file_image_survives_deletion_without_pairing_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Bridge::open(dir.path().to_str().unwrap()).unwrap();
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4b84EAANxATmj6axwAAAAAElFTkSuQmCC").unwrap();
+    let path = dir.path().join("企业微信.png");
+    std::fs::write(&path, &png).unwrap();
+    let mut cmd = json!({"op":"capture","generation":0,"source_app_id":"WXWork.exe",
+        "source_app_name":"企业微信","files":[path]});
+    let saved = send(&bridge, cmd.clone(), &png);
+    let id = &saved["card"]["id"];
+    assert_eq!(saved["card"]["kind"], "files");
+    assert_eq!(
+        saved["card"]["byte_size"],
+        path.to_str().unwrap().len() + png.len()
+    );
+    let load = |id: &Value| send(&bridge, json!({"op":"detail","id":id}), &[]);
+    assert_eq!(load(id)["files"][0]["exists"], true);
+    std::fs::remove_file(&path).unwrap();
+    let file = &load(id)["files"][0];
+    assert_eq!(file["path"], json!(path));
+    assert_eq!(file["exists"], false);
+    let image = &file["image"];
+    assert_eq!(image["format"], "png");
+    assert_eq!(image["offset"], 0);
+    assert_eq!(image["length"], png.len());
+    assert_eq!(
+        std::fs::read(image["blob_path"].as_str().unwrap()).unwrap(),
+        png
+    );
+
+    let invalid = send(&bridge, cmd.clone(), b"not an image");
+    assert_ne!(invalid["card"]["id"], *id);
+    assert!(load(&invalid["card"]["id"])["files"][0]["image"].is_null());
+    cmd["files"] = json!([path, dir.path().join("second.png")]);
+    let batch = send(&bridge, cmd, &png);
+    let files = load(&batch["card"]["id"])["files"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| f["image"].is_null()));
+}

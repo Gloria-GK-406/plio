@@ -201,7 +201,7 @@ internal sealed partial class PreviewPane
             var item = host.Engine.Detail(selection[i].Id, omitRich: true);
             if (i > 0) merged.AppendLine();
             merged.Append(item.Text ?? (item.Files == null ? $"[图片 {item.Width} × {item.Height}]" :
-                string.Join("\n", item.Files.Select(f => (f.Exists ? "" : "文件已失效 · ") + f.Path))));
+                string.Join("\n", item.Files.Select(f => (f.Exists ? "" : f.Status + " · ") + f.Path))));
         }
         return TextBlocks(merged.ToString(), token);
     }

@@ -61,7 +61,12 @@ internal record MonitorState(Preferences Settings, bool Paused, long ImageTextRe
 internal record StorageStats(long ItemCount, long TotalBytes);
 internal record Pinboard(string Id, string Name, string Color, long Position, int ItemCount);
 internal record SourceApp(string Id, string Name, int Count);
-internal record FileRef(string Path, bool Exists);
+internal record FileImage(string BlobPath, long Offset, int Length, string Format);
+internal record FileRef(string Path, bool Exists, FileImage? Image = null)
+{
+    public bool Available => Exists || Image != null;
+    public string Status => Exists ? "存在" : Image != null ? "已保存图片" : "已失效";
+}
 internal record ColorInfo(string Hex, int[] Rgba, double[] Hsl)
 {
     // JSON materializes fresh arrays on each page. Compare their values so

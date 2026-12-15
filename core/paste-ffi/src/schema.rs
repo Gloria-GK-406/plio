@@ -1,7 +1,7 @@
 //! The FFI schema mirrors the domain types. Rust type-checks each field against paste-core.
 use paste_core::{
     CardBatchAction, CardCursor, CardMetadata, CardPage, CardSummary, ColorMetadata,
-    ContentVersion, DeletePinboardResult, EditableContent, FileReference, IgnoreReason,
+    ContentVersion, DeletePinboardResult, EditableContent, FileImage, FileReference, IgnoreReason,
     ImageTextJob, IngestResult, ItemDetail, ItemKind, ItemUpdateCause, MonitorState, PasteError,
     PasteMode, Pinboard, PinboardColor, PlainTextModifier, QueryFilter, QueryScope,
     QuickPasteModifier, RawClipboardSnapshot, RetentionPolicy, RichFormat, RichPayload, Settings,
@@ -77,7 +77,9 @@ struct RawClipboardSnapshot {
     #[uniffi(default = None)]
     image: Option<Vec<u8>>,
     #[uniffi(default = [])]
-    files: Vec<String>,
+    files: Vec<Option<String>>,
+    #[uniffi(default = [])]
+    file_images: Vec<Option<Vec<u8>>>,
     #[uniffi(default = false)]
     concealed: bool,
     #[uniffi(default = false)]
@@ -145,8 +147,18 @@ struct CardSummary {
 
 #[uniffi::remote(Record)]
 struct FileReference {
-    path: String,
+    path: Option<String>,
     exists: bool,
+    #[uniffi(default = None)]
+    image: Option<FileImage>,
+}
+
+#[uniffi::remote(Record)]
+struct FileImage {
+    blob_path: PathBuf,
+    offset: u64,
+    length: u64,
+    format: String,
 }
 
 #[uniffi::remote(Record)]
