@@ -13,7 +13,7 @@ internal sealed class ClipboardPayload : IDisposable
     private readonly List<string> paths = [];
     private string? text;
     private BitmapSource? bitmap;
-    private byte[]? png, rich;
+    private byte[]? png, gif, rich;
     private ClipboardFormats.PreparedWrite? prepared;
     private string? richFormat;
     private bool link;
@@ -32,13 +32,14 @@ internal sealed class ClipboardPayload : IDisposable
             {
                 if (item.Files is { } files)
                 {
-                    if (files.Length == 0 || files.Any(f => !f.Exists)) throw new MissingFileException();
+                    if (files.Length == 0 || files.Any(f => plain ? !f.Exists : !f.Available)) throw new MissingFileException();
                     if (plain) lines.AddRange(files.Select(f => f.Path));
-                    else payload.paths.AddRange(files.Select(f => f.Path));
+                    else foreach (var file in files) payload.AddFile(file, items.Count == 1 && files.Length == 1);
                 }
                 else if (item.Kind == "image")
                 {
-                    if (drag || items.Count > 1) payload.ExportImage(item);
+                    if (drag || items.Count > 1)
+                        payload.ExportImage(item.Format, path => File.Copy(item.Path!, path, overwrite: false));
                     if (items.Count == 1)
                     {
                         var bytes = File.ReadAllBytes(item.Path!);
@@ -72,17 +73,62 @@ internal sealed class ClipboardPayload : IDisposable
         }
     }
 
-    private void ExportImage(Detail image)
+    private void AddFile(FileRef file, bool single)
     {
-        var ext = image.Format switch
+        if (file.Image is not { } image)
         {
-            "png" or "jpg" or "jpeg" or "gif" or "bmp" or "tiff" or "tif" or "webp" or "ico" => image.Format,
+            paths.Add(file.Path);
+            return;
+        }
+
+        // A path can still exist while its producer has locked or removed it.
+        bool useOriginal = false;
+        if (file.Exists)
+        {
+            try
+            {
+                using var original = File.Open(file.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                useOriginal = true;
+                paths.Add(file.Path);
+                // A bitmap recipient could otherwise prefer a still over the animated file.
+                if (!single || (Path.GetExtension(file.Path).Equals(".gif", StringComparison.OrdinalIgnoreCase)
+                                && image.Format != "gif")) return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        try
+        {
+            using var blob = File.OpenRead(image.BlobPath);
+            blob.Position = image.Offset;
+            var bytes = new byte[image.Length];
+            blob.ReadExactly(bytes);
+            if (!useOriginal) ExportImage(image.Format, path => File.WriteAllBytes(path, bytes));
+            if (!single) return;
+            if (image.Format == "gif") gif = bytes;
+            else
+            {
+                bitmap = Images.Decode(bytes);
+                png = image.Format == "png" ? bytes : Images.Encode(bitmap, new PngBitmapEncoder());
+            }
+        }
+        catch (Exception ex) when (useOriginal && ex is IOException or UnauthorizedAccessException or NotSupportedException or FormatException)
+        {
+            // Keep the original file available even if the cached pixels are no longer readable.
+        }
+    }
+
+    private void ExportImage(string? format, Action<string> write)
+    {
+        var ext = format switch
+        {
+            "png" or "jpg" or "jpeg" or "gif" or "bmp" or "tiff" or "tif" or "webp" or "ico" => format,
             _ => throw new InvalidDataException("不支持此图片格式。")
         };
         Directory.CreateDirectory(ExportFolder);
         var path = Path.Combine(ExportFolder, $"{Guid.NewGuid():N}.{ext}");
-        File.Copy(image.Path!, path, overwrite: false);
         exports.Add(path);
+        write(path);
         paths.Add(path);
     }
 
@@ -91,6 +137,7 @@ internal sealed class ClipboardPayload : IDisposable
         var values = new Dictionary<uint, byte[]> { [ClipboardFormats.Origin] = [1, 0, 0, 0] };
         if (rich != null) values[richFormat == "rtf" ? ClipboardFormats.Rtf : ClipboardFormats.Html] = rich;
         if (link) values[ClipboardFormats.Url] = ClipboardFormats.Text(text!);
+        if (gif != null) values[ClipboardFormats.Gif] = gif;
         if (png != null) values[ClipboardFormats.Png] = png;
         if (paths.Count != 0) values[ClipboardFormats.FileDrop] = ClipboardFormats.DropList([.. paths]);
         if (text != null) values[ClipboardFormats.Unicode] = ClipboardFormats.Text(text);
@@ -110,6 +157,7 @@ internal sealed class ClipboardPayload : IDisposable
         if (link) data.SetData("UniformResourceLocatorW", new MemoryStream(ClipboardFormats.Text(text!)), false);
         if (paths.Count > 0) data.SetData(DataFormats.FileDrop, paths.ToArray());
         if (bitmap != null) data.SetImage(bitmap);
+        if (gif != null) data.SetData("GIF", new MemoryStream(gif, writable: false), false);
         if (png != null) data.SetData("PNG", new MemoryStream(png, writable: false), false);
         return data;
     }

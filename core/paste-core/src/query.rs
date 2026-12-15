@@ -2,7 +2,7 @@ use crate::{blob::Blobs, capture::normalize, *};
 use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
 const CARD_FIELDS: &str = "i.id, i.preview_text,
-    CASE WHEN i.kind='files' THEN json_remove(i.meta_json,'$.paths') ELSE i.meta_json END,
+    CASE WHEN i.kind='files' THEN json_remove(i.meta_json,'$.paths','$.file_images') ELSE i.meta_json END,
     i.thumb_blob_hash,i.source_app_id,i.source_app_name,i.byte_size,i.created_at,i.updated_at,i.custom_title,
     i.history_removed_at IS NULL,coalesce(json_extract(i.meta_json,'$.content_revision'),0)";
 

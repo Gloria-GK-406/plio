@@ -226,7 +226,7 @@ internal partial class CardView : UserControl
         {
             var files = await Task.Run(() => engine.Detail(card.Id).Files);
             if (probe != fileProbe || !ReferenceEquals(DataContext, card) || window == null) return;
-            missingFiles = files?.Count(f => !f.Exists) ?? 0;
+            missingFiles = files?.Count(f => !f.Available) ?? 0;
             UpdateState();
         }
         catch (Exception ex) when (ex is EngineException or ObjectDisposedException) { }

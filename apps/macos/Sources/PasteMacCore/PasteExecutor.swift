@@ -6,6 +6,7 @@ import PasteCoreBridge
 import UniformTypeIdentifiers
 
 public enum PasteOutcome: Equatable, Sendable {
+    case pastedStaticPreview, copiedStaticPreview
     case pasted, copied, copiedTargetChanged, copiedNeedsAccessibilityPermission, missingFiles, noPlainText
 }
 
@@ -18,34 +19,38 @@ extension ItemDetail {
     }
 }
 
-/// Each component owns only its disposable image export. File cards
-/// always refer to the user's originals.
+/// Own temporary exports until a clipboard write or drag hands them off.
 @MainActor
 final class PasteboardPayload {
     let items: [NSPasteboardItem]
-    private var imageExport: URL?
+    let hasStaticPreview: Bool
+    private var exports: [URL]
     private let components: [PasteboardPayload]
 
-    fileprivate init(_ items: [NSPasteboardItem], imageExport: URL? = nil) {
+    fileprivate init(_ items: [NSPasteboardItem], exports: [URL] = [], hasStaticPreview: Bool = false) {
+        self.hasStaticPreview = hasStaticPreview
         self.items = items
-        self.imageExport = imageExport
+        self.exports = exports
         self.components = []
     }
 
     fileprivate init(combining components: [PasteboardPayload]) {
+        exports = []
         self.components = components
+        hasStaticPreview = components.contains(where: \.hasStaticPreview)
         items = components.flatMap(\.items)
     }
 
     func handedToReceiver() {
-        imageExport = nil
+        exports = []
         for component in components { component.handedToReceiver() }
     }
 
     deinit {
-        guard let imageExport else { return }
+        let exports = self.exports
+        guard !exports.isEmpty else { return }
         Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: imageExport)
+            for url in exports { try? FileManager.default.removeItem(at: url) }
         }
     }
 }
@@ -82,7 +87,7 @@ struct StackFocus: Equatable {
 
 @MainActor
 public final class PasteExecutor {
-    enum Failure: Error { case writeFailed, eventUnavailable, clipboardChanged }
+    enum Failure: Error { case writeFailed, eventUnavailable, clipboardChanged, fileAccessDenied }
     private let engine: PasteEngine
     private let board: NSPasteboard
     private let monitor: ClipboardMonitor
@@ -131,30 +136,43 @@ public final class PasteExecutor {
         isPasting = true
         defer { isPasting = false }
         let settings = try await engine.readSettings()
-        let items = try await prepare(ids, plain: asPlainText || settings.alwaysPastePlainText, isCurrent: isCurrent)
-        guard !items.isEmpty else { return .missingFiles }
-        let version = try write(items)
+        let plain = asPlainText || settings.alwaysPastePlainText
+        let payload = try await prepare(ids, plain: plain, isCurrent: isCurrent)
+        guard !payload.items.isEmpty else { return .missingFiles }
+        // An unchanged source clipboard can still carry formats and file
+        // access that we cannot reproduce from a cached still frame.
+        let version: Int
+        let usedPreview: Bool
+        if payload.hasStaticPreview, ids.count == 1, let original = monitor.originalGIF,
+           original.id == ids[0], original.version == board.changeCount {
+            version = original.version
+            usedPreview = false
+        } else {
+            version = try write(payload)
+            usedPreview = payload.hasStaticPreview
+        }
         dismiss()
         if copyOnly || settings.pasteMode == .copyToClipboard {
             if settings.soundEnabled { SoundFeedback.copy.play() }
-            return .copied
+            return usedPreview ? .copiedStaticPreview : .copied
         }
-        return try await pasteIfTargetUnchanged(
+        let outcome = try await pasteIfTargetUnchanged(
             ids: ids, version: version, target: target, isCurrent: isCurrent, soundEnabled: settings.soundEnabled
         )
+        return usedPreview && outcome == .pasted ? .pastedStaticPreview : outcome
     }
 
-    private func prepare(_ ids: [String], plain: Bool, isCurrent: () -> Bool) async throws -> [NSPasteboardItem] {
+    private func prepare(_ ids: [String], plain: Bool, isCurrent: () -> Bool) async throws -> PasteboardPayload {
         var details = [ItemDetail]()
         for id in ids {
             try Task.checkCancellation()
             guard isCurrent() else { throw CancellationError() }
             details.append(try await readDetail(id))
         }
-        let items = try await Self.representations(of: details, plain: plain).items
+        let payload = try await Self.representations(of: details, plain: plain)
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
-        return items
+        return payload
     }
 
     /// The Stack panel never takes focus. Validate before writing, then post and
@@ -173,18 +191,19 @@ public final class PasteExecutor {
         let destination = target.map { StackTarget(pid: $0, focus: readStackFocus($0)) }
         monitor.sampleStack()
         let defaultPlain = monitor.settings.alwaysPastePlainText
-        let items = try await prepare(ids, plain: plain || defaultPlain, isCurrent: isCurrent)
-        guard !items.isEmpty else { return .missingFiles }
+        let payload = try await prepare(ids, plain: plain || defaultPlain, isCurrent: isCurrent)
+        guard !payload.items.isEmpty else { return .missingFiles }
         let settings = try await validatedStackSettings(for: ids, plain: defaultPlain)
         try validateTarget(destination, settings: settings)
         guard isCurrent() else { throw CancellationError() }
-        let outcome = try sendStack(items, target: destination, version: version, settings: settings, isCurrent: isCurrent)
+        let outcome = try sendStack(payload, target: destination, version: version, settings: settings, isCurrent: isCurrent)
         if outcome == .pasted {
             onSent()
             if settings.soundEnabled { SoundFeedback.paste.play() }
             await recordPaste(ids)
+            if payload.hasStaticPreview { return .pastedStaticPreview }
         }
-        return outcome
+        return outcome == .copied && payload.hasStaticPreview ? .copiedStaticPreview : outcome
     }
 
     private func validatedStackSettings(for ids: [String], plain: Bool) async throws -> Settings {
@@ -197,15 +216,15 @@ public final class PasteExecutor {
         return state.settings
     }
 
-    private func sendStack(_ items: [NSPasteboardItem], target: StackTarget?, version: Int,
+    private func sendStack(_ payload: PasteboardPayload, target: StackTarget?, version: Int,
                            settings: Settings, isCurrent: () -> Bool) throws -> PasteOutcome {
         guard board.changeCount == version, monitor.canReplaceCurrentCopy else { throw Failure.clipboardChanged }
         guard let target else {
-            _ = try write(items)
+            _ = try write(payload)
             if settings.soundEnabled { SoundFeedback.copy.play() }
             return .copied
         }
-        let written = try write(items)
+        let written = try write(payload)
         guard stillFocused(target), isCurrent() else { return .copiedTargetChanged }
         guard board.changeCount == written else { throw Failure.clipboardChanged }
         do { try sendToTarget(target.pid) }
@@ -241,10 +260,12 @@ public final class PasteExecutor {
     }
 
     func copyText(_ text: String) throws {
-        _ = try write([Self.textItem(text, rich: nil)])
+        _ = try write(PasteboardPayload([Self.textItem(text, rich: nil)]))
     }
 
-    private func write(_ items: [NSPasteboardItem]) throws -> Int {
+    private func write(_ payload: PasteboardPayload) throws -> Int {
+        let items = payload.items
+        let fileURLs = items.map { $0.string(forType: .fileURL) }
         for item in items {
             guard item.setData(Data(), forType: .pasteSelfOrigin) else { throw Failure.writeFailed }
         }
@@ -252,6 +273,13 @@ public final class PasteExecutor {
         guard board.writeObjects(items) else { throw Failure.writeFailed }
         let version = board.changeCount
         monitor.recordInternalWrite(version)
+        // macOS may accept our marker but reject public.file-url and still return true.
+        if fileURLs.contains(where: { $0 != nil }) {
+            let written = board.pasteboardItems?.map { $0.string(forType: .fileURL) }
+            guard board.changeCount == version else { throw Failure.clipboardChanged }
+            guard written == fileURLs else { throw Failure.fileAccessDenied }
+        }
+        payload.handedToReceiver()
         return version
     }
 
@@ -293,7 +321,7 @@ public final class PasteExecutor {
         case let .image(path, _, _, format):
             return try await imageItem(path: path, format: format, includeURL: forDrag)
         case let .files(files):
-            return PasteboardPayload(fileItems(files, plain: plain))
+            return try await fileItems(files, plain: plain, forDrag: forDrag)
         }
         return PasteboardPayload([item])
     }
@@ -311,7 +339,7 @@ public final class PasteExecutor {
         let (bytes, export) = try await imageData(at: URL(fileURLWithPath: path), exportExtension: includeURL ? format : nil)
         item.setData(bytes, forType: .init(type.identifier))
         if let export { item.setString(export.absoluteString, forType: .fileURL) }
-        return PasteboardPayload([item], imageExport: export)
+        return PasteboardPayload([item], exports: export.map { [$0] } ?? [])
     }
 
     @concurrent
@@ -322,20 +350,24 @@ public final class PasteExecutor {
         return (bytes, export)
     }
 
-    private static func fileItems(_ files: [FileReference], plain: Bool) -> [NSPasteboardItem] {
-        guard files.allSatisfy(\.exists) else { return [] }
-        let paths = files.map(\.path)
-        guard !paths.isEmpty else { return [] }
+    private static func fileItems(_ files: [FileReference], plain: Bool, forDrag: Bool) async throws -> PasteboardPayload {
+        guard !files.isEmpty, files.allSatisfy({ $0.exists || (!plain && $0.image != nil) }) else {
+            return PasteboardPayload([])
+        }
         if plain {
-            let item = NSPasteboardItem()
-            item.setString(paths.joined(separator: "\n"), forType: .string)
-            return [item]
+            return PasteboardPayload([textItem(files.compactMap(\.path).joined(separator: "\n"), rich: nil)])
         }
-        return paths.map { path in
-            let item = NSPasteboardItem()
-            item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
-            return item
+        let prepared = try await FilePasteExports.shared.prepare(files, forDrag: forDrag)
+        let payload = PasteboardPayload(files.map { _ in NSPasteboardItem() }, exports: prepared.directories,
+                                        hasStaticPreview: prepared.items.contains(where: \.isStaticPreview))
+        for (index, item) in payload.items.enumerated() {
+            let representation = prepared.items[index]
+            guard item.setString(representation.url.absoluteString, forType: .fileURL) else { throw Failure.writeFailed }
+            if let image = representation.image {
+                guard item.setData(image.data, forType: .init(image.type.identifier)) else { throw Failure.writeFailed }
+            }
         }
+        return payload
     }
 
     private static func sendCommandV() throws {

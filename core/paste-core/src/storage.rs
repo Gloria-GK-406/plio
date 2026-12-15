@@ -264,7 +264,7 @@ impl BlobHashes {
         item: &Prepared<'_>,
     ) -> Result<Self> {
         Ok(Self {
-            payload: access.put_optional(item.payload)?,
+            payload: access.put_optional(item.payload.as_deref())?,
             rich: access.put_optional(item.rich)?,
             thumb: access.put_optional(item.thumb.as_deref())?,
         })

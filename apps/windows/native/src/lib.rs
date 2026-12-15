@@ -136,7 +136,23 @@ fn detail(item: ItemDetail) -> serde_json::Value {
             height,
             format,
         } => json!({"kind":"image", "path":path, "width":width, "height":height, "format":format}),
-        ItemDetail::Files { files } => json!({"kind":"files", "files":files}),
+        ItemDetail::Files { files } => {
+            // The stored metadata omits the local blob path. Only supply it
+            // to the desktop client when loading the full detail.
+            let files: Vec<_> = files
+                .into_iter()
+                .map(|file| {
+                    json!({
+                        "path":file.path, "exists":file.exists,
+                        "image":file.image.map(|image| json!({
+                            "blob_path":image.blob_path, "offset":image.offset,
+                            "length":image.length, "format":image.format
+                        }))
+                    })
+                })
+                .collect();
+            json!({"kind":"files", "files":files})
+        }
         ItemDetail::Link {
             url,
             title,
@@ -169,19 +185,28 @@ impl Bridge {
                 concealed,
                 transient,
             } => {
+                let mut image =
+                    (rich_format.is_none() && !bytes.is_empty()).then(|| bytes.to_vec());
+                // Win32 has one image for the whole clipboard, not per HDROP entry.
+                let file_images = if files.len() == 1 && image.is_some() {
+                    vec![image.take()]
+                } else {
+                    Vec::new()
+                };
                 let result = engine.ingest(RawClipboardSnapshot {
                     expected_clear_generation: Some(generation),
                     source_app_id,
                     source_app_name,
                     text,
-                    files,
+                    files: files.into_iter().map(Some).collect(),
                     concealed,
                     transient,
                     rich: rich_format.map(|format| RichPayload {
                         format,
                         data: bytes.to_vec(),
                     }),
-                    image: (rich_format.is_none() && !bytes.is_empty()).then(|| bytes.to_vec()),
+                    file_images,
+                    image,
                     ..Default::default()
                 })?;
                 match result {

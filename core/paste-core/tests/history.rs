@@ -239,7 +239,7 @@ fn files_precede_images_and_only_paths_are_stored() {
     std::fs::write(&path, vec![0; 65536]).unwrap();
     let card = inserted(
         e.ingest(RawClipboardSnapshot {
-            files: vec![path.to_str().unwrap().to_owned()],
+            files: vec![Some(path.to_str().unwrap().to_owned())],
             image: Some(vec![0]),
             ..snapshot("#abc", "Files")
         })
@@ -258,7 +258,8 @@ fn files_precede_images_and_only_paths_are_stored() {
         assert_eq!(
             files,
             [FileReference {
-                path: path.to_str().unwrap().into(),
+                image: None,
+                path: Some(path.to_str().unwrap().into()),
                 exists
             }]
         );
@@ -279,7 +280,7 @@ fn files_detail_marks_only_the_symlink_loop_unavailable() {
     let card = inserted(
         engine
             .ingest(RawClipboardSnapshot {
-                files: vec![looping.clone(), readable.clone()],
+                files: vec![Some(looping.clone()), Some(readable.clone())],
                 ..Default::default()
             })
             .unwrap(),
@@ -290,11 +291,13 @@ fn files_detail_marks_only_the_symlink_loop_unavailable() {
         ItemDetail::Files {
             files: vec![
                 FileReference {
-                    path: looping,
+                    image: None,
+                    path: Some(looping),
                     exists: false,
                 },
                 FileReference {
-                    path: readable,
+                    image: None,
+                    path: Some(readable),
                     exists: true,
                 },
             ]
@@ -2036,7 +2039,7 @@ fn edit_loads_the_original_image_but_excludes_file_references() {
     let file = inserted(
         engine
             .ingest(RawClipboardSnapshot {
-                files: vec!["/tmp/image.png".into()],
+                files: vec![Some("/tmp/image.png".into())],
                 ..tombstone_image()
             })
             .unwrap(),
@@ -2447,4 +2450,81 @@ fn edit_image_png_color_fallbacks_survive_first_frame_and_rotation() {
     for png in rotation_pngs(bytes) {
         check(&png);
     }
+}
+
+#[test]
+fn paired_images_preserve_file_identity_and_follow_blob_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let mut snap = RawClipboardSnapshot {
+        files: vec![Some("/missing/a.png".into()), Some("/missing/b.png".into())],
+        ..Default::default()
+    };
+    let original = inserted(engine.ingest(snap.clone()).unwrap());
+    snap.file_images = vec![None, Some(bytes.clone())];
+    let card = inserted(engine.ingest(snap.clone()).unwrap());
+    assert_ne!(card.id, original.id);
+    assert!(
+        matches!(engine.ingest(snap.clone()).unwrap(), IngestResult::Bumped(c) if c.id == card.id)
+    );
+    snap.file_images.reverse();
+    let other = inserted(engine.ingest(snap).unwrap());
+    drop(engine);
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let ItemDetail::Files { files } = engine.load_item_detail(&card.id).unwrap() else {
+        panic!()
+    };
+    assert!(files[0].image.is_none());
+    let image = files[1].image.as_ref().unwrap();
+    assert_eq!(image.format, "png");
+    assert_eq!(std::fs::read(&image.blob_path).unwrap(), bytes);
+    engine.delete_item_permanently(&card.id).unwrap();
+    engine.run_maintenance_gc().unwrap();
+    assert!(image.blob_path.exists());
+    engine.delete_item_permanently(&other.id).unwrap();
+    engine.run_maintenance_gc().unwrap();
+    assert!(!image.blob_path.exists());
+}
+
+#[test]
+fn image_only_sibling_survives_without_a_path_and_respects_the_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PasteEngine::open(dir.path(), "device", None).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let snap = RawClipboardSnapshot {
+        files: vec![None, Some("/a.gif".into()), Some("/b.png".into())],
+        file_images: vec![Some(bytes.clone()), Some(bytes.clone()), Some(vec![0])],
+        ..Default::default()
+    };
+    let card = inserted(engine.ingest(snap.clone()).unwrap());
+    let ItemDetail::Files { files } = engine.load_item_detail(&card.id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].path, None);
+    assert!(!files[0].exists);
+    assert_eq!(files[0].image.as_ref().unwrap().format, "png");
+    // Keep the preview's actual encoding separate from the original GIF path.
+    assert_eq!(files[1].image.as_ref().unwrap().format, "png");
+    assert!(files[2].image.is_none());
+    assert_eq!(card.byte_size, 2 * bytes.len() as u64 + 12);
+    engine
+        .update_settings(SettingsPatch {
+            max_item_bytes: Some(bytes.len() as u64),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine.ingest(snap).unwrap(),
+        IngestResult::Ignored(IgnoreReason::TooLarge)
+    );
 }

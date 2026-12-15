@@ -184,13 +184,12 @@
                         <TextBlock FontFamily="{StaticResource Symbols}" FontSize="22" Width="24" VerticalAlignment="Center"
                                    Foreground="{DynamicResource Primary}" Text="&#xE8A5;"/>
                         <TextBlock DockPanel.Dock="Right" FontWeight="Medium" FontSize="11" Name="FileStatus"
-                                   VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Text="存在"/>
+                                   VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Text="{Binding Status}"/>
                         <TextBlock Text="{Binding Path}" TextWrapping="Wrap" Margin="10,0" VerticalAlignment="Center"
                                    FontSize="12.5"/>
                     </DockPanel>
                     <DataTemplate.Triggers>
-                        <DataTrigger Binding="{Binding Exists}" Value="False">
-                            <Setter TargetName="FileStatus" Property="Text" Value="已失效"/>
+                        <DataTrigger Binding="{Binding Available}" Value="False">
                             <Setter TargetName="FileStatus" Property="Foreground" Value="{DynamicResource Warning}"/>
                         </DataTrigger>
                     </DataTemplate.Triggers>

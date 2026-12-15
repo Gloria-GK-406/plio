@@ -201,6 +201,7 @@ internal static partial class Program
         using var fileText = ClipboardPayload.Prepare([fileDetail], true, false);
         Check(fileText.Text == file + "\r\n" + folder && fileText.Paths.Count == 0, "file path text override");
         var png = ImageBytes();
+        FileImageChecks();
         var picture = WriteRead(new() { [ClipboardFormats.Png] = png });
         var imageCard = engine.Capture(picture!).Card!;
         var image = engine.Detail(imageCard.Id);
@@ -238,6 +239,77 @@ internal static partial class Program
         }
         catch (InvalidOperationException) { }
         engine.Clear();
+
+        void FileImageChecks()
+        {
+            // WeCom-style file + pixels. The file list and the bitmap belong to
+            // one card, even after the producer removes its temporary file.
+            var original = Path.Combine(folder, "企业微信.PNG");
+            File.WriteAllBytes(original, png);
+            var drop = ClipboardFormats.DropList([original]);
+            var paired = WriteRead(new() { [ClipboardFormats.FileDrop] = drop, [ClipboardFormats.Png] = png })!;
+            var pairedCard = engine.Capture(paired).Card!;
+            var pairedDetail = engine.Detail(pairedCard.Id);
+            Check(pairedDetail.Files is [{ Exists: true, Image.Format: "png" }], "file and PNG captured together");
+            using (var live = ClipboardPayload.Prepare([pairedDetail], false, false))
+            {
+                Check(live.Paths.SequenceEqual([original]) && live.Formats()[ClipboardFormats.Png].SequenceEqual(png),
+                    "readable file and inline PNG");
+            }
+            using (var locked = File.Open(original, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            using (var restored = ClipboardPayload.Prepare([pairedDetail], false, false))
+                Check(restored.Paths.Single() != original && File.ReadAllBytes(restored.Paths.Single()).SequenceEqual(png),
+                    "locked original uses cached pixels");
+
+            var pairedDib = WriteRead(new() { [ClipboardFormats.FileDrop] = drop }, Images.Decode(png))!;
+            Check(pairedDib.Data != null && Images.Decode(pairedDib.Data).PixelWidth == 2, "file plus DIB captured as PNG");
+            var invalidDib = WriteRead(new() { [ClipboardFormats.FileDrop] = drop, [ClipboardFormats.Dib] = new byte[40] });
+            Check(invalidDib is { Data: null } && invalidDib.Files.SequenceEqual([original]), "malformed DIB leaves file intact");
+            var small = engine.State();
+            small = small with { Settings = small.Settings with { MaxItemBytes = Encoding.UTF8.GetByteCount(original) + 1 } };
+            var limitedVersion = ClipboardFormats.Write(keys.Handle, Native.GetClipboardSequenceNumber(),
+                new Dictionary<uint, byte[]> { [ClipboardFormats.FileDrop] = drop, [ClipboardFormats.Png] = png });
+            var limited = ClipboardFormats.Read(limitedVersion, small, new("copy.exe", "Copy"));
+            Check(limited is { Data: null } && limited.Files.SequenceEqual([original]), "oversized optional pixels keep the file");
+            var batch = WriteRead(new() { [ClipboardFormats.FileDrop] = ClipboardFormats.DropList([original, file]),
+                                          [ClipboardFormats.Png] = png });
+            Check(batch is { Data: null } && batch.Files.SequenceEqual([original, file]), "no shared pixels assigned to a batch");
+            var document = WriteRead(new() { [ClipboardFormats.FileDrop] = ClipboardFormats.DropList([file]),
+                                             [ClipboardFormats.Png] = png });
+            Check(document is { Data: null }, "document icon is not a file backup");
+
+            File.Delete(original);
+            var recovered = engine.Detail(pairedCard.Id);
+            Check(recovered.Files is [{ Exists: false, Available: true }], "missing file has a saved image");
+            string recoveryPath;
+            using (var restored = ClipboardPayload.Prepare([recovered], false, false))
+            {
+                recoveryPath = restored.Paths.Single();
+                Check(Path.GetDirectoryName(recoveryPath) == ClipboardPayload.ExportFolder &&
+                      Path.GetExtension(recoveryPath) == ".png" && File.ReadAllBytes(recoveryPath).SequenceEqual(png),
+                    "recovered image is an independent PNG");
+                var pending = restored.WriteAsync(keys.Handle, Native.GetClipboardSequenceNumber(), () => { });
+                Until(() => pending.IsCompleted, "deliver recovered file");
+                _ = pending.GetAwaiter().GetResult();
+                Check(ClipboardBytes(ClipboardFormats.Png, png.Length).SequenceEqual(png) &&
+                      ClipboardBytes(ClipboardFormats.Dib, 40).Length == 40 &&
+                      Clipboard.GetFileDropList().Cast<string>().SequenceEqual([recoveryPath]), "PNG, DIB and file list delivered");
+                File.WriteAllText(recoveryPath, "destination edit");
+            }
+            Check(!File.Exists(recoveryPath), "unclaimed recovery export cleaned");
+            using (var restored = ClipboardPayload.Prepare([recovered, fileDetail], false, true))
+                Check(restored.Paths.Count == 3 && File.ReadAllBytes(restored.Paths[0]).SequenceEqual(png) &&
+                      restored.Paths[1] == file && restored.Paths[2] == folder && !restored.ForDrag().ContainsImage(),
+                    "mixed recovery preserves file order and never exports a batch as one image");
+
+            var gif = Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7");
+            var gifDrop = ClipboardFormats.DropList([Path.Combine(folder, "QQ.gif")]);
+            var pairedGif = WriteRead(new() { [ClipboardFormats.FileDrop] = gifDrop, [ClipboardFormats.Gif] = gif,
+                                              [ClipboardFormats.Png] = png })!;
+            using (var restored = ClipboardPayload.Prepare([engine.Detail(engine.Capture(pairedGif).Card!.Id)], false, false))
+                Check(restored.Paths.Single().EndsWith(".gif") && File.ReadAllBytes(restored.Paths.Single()).SequenceEqual(gif) &&
+                      restored.Formats()[ClipboardFormats.Gif].SequenceEqual(gif), "GIF beats static preview");
+        }
     }
 
     private static void HistoryChecks(Engine engine)

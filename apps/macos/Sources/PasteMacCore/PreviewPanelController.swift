@@ -686,19 +686,20 @@ private struct PreviewModalView: View {
         case .files(let files):
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                    ForEach(Array(files.enumerated()), id: \.offset) { index, file in
+                        let path = file.displayPath(at: index)
                         HStack(spacing: 10) {
                             Image(
                                 nsImage: NSWorkspace.shared.icon(
-                                    for: UTType(filenameExtension: (file.path as NSString).pathExtension) ?? .item)
+                                    for: UTType(filenameExtension: (path as NSString).pathExtension) ?? .item)
                             )
                             .resizable()
                             .frame(width: 24, height: 24)
-                            Text(verbatim: file.path)
+                            Text(verbatim: path)
                                 .font(.system(size: 12.5))
                                 .textSelection(.enabled)
                             Spacer()
-                            Text(file.exists ? "存在" : "已失效")
+                            Text(file.exists ? "存在" : (file.image == nil ? "已失效" : "可粘贴已保存的图片"))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(file.exists ? Color.secondary : Color.orange)
                         }

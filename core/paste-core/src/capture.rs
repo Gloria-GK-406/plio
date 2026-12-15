@@ -2,7 +2,7 @@ use crate::*;
 mod raster;
 use image::GenericImageView;
 pub(crate) use raster::Raster;
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use url::Url;
 
 pub(crate) fn ignore(
@@ -26,15 +26,21 @@ pub(crate) fn ignore(
     {
         return Some(IgnoreReason::IgnoredApp);
     }
-    let bytes = s.files.iter().map(String::len).sum::<usize>()
+    let bytes = s.files.iter().flatten().map(String::len).sum::<usize>()
+        + s.file_images.iter().flatten().map(Vec::len).sum::<usize>()
         + s.image.as_ref().map_or(0, Vec::len)
         + s.text.as_ref().map_or(0, String::len)
         + s.rich.as_ref().map_or(0, |r| r.data.len());
     (bytes as u64 > settings.max_item_bytes).then_some(IgnoreReason::TooLarge)
 }
 
+pub(crate) struct FileItem<'a> {
+    path: Option<&'a str>,
+    image: Option<(&'a [u8], &'static str)>,
+}
+
 pub(crate) enum Content<'a> {
-    Files(&'a [String]),
+    Files(Vec<FileItem<'a>>),
     Image(&'a [u8]),
     Text(&'a str, Option<&'a RichPayload>),
     Link(&'a str, Url),
@@ -76,7 +82,26 @@ pub(crate) fn http_url(text: &str) -> Option<Url> {
 impl<'a> Content<'a> {
     pub fn select(s: &'a RawClipboardSnapshot) -> Option<Self> {
         if !s.files.is_empty() {
-            return Some(Self::Files(&s.files));
+            let paired = s.files.len() == s.file_images.len();
+            let files: Vec<_> = s
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(index, path)| {
+                    let path = path.as_deref();
+                    let image = paired
+                        .then(|| s.file_images[index].as_deref())
+                        .flatten()
+                        .and_then(|bytes| {
+                            let format = Raster::decode(bytes).ok()?.format;
+                            Some((bytes, format.extensions_str()[0]))
+                        });
+                    (path.is_some() || image.is_some()).then_some(FileItem { path, image })
+                })
+                .collect();
+            if !files.is_empty() {
+                return Some(Self::Files(files));
+            }
         }
         if let Some(bytes) = s.image.as_deref().filter(|b| !b.is_empty()) {
             return Some(Self::Image(bytes));
@@ -102,10 +127,14 @@ impl<'a> Content<'a> {
             h.update(data);
         };
         match self {
-            Self::Files(paths) => {
-                part(b"files");
-                for path in *paths {
-                    part(path.as_bytes());
+            Self::Files(files) => {
+                let paired = files.iter().any(|file| file.image.is_some());
+                part(if paired { b"files+images" } else { b"files" });
+                for file in files {
+                    part(file.path.unwrap_or_default().as_bytes());
+                    if paired {
+                        part(file.image.map_or(&[], |(bytes, _)| bytes));
+                    }
                 }
             }
             Self::Image(data) => {
@@ -149,7 +178,7 @@ impl<'a> Content<'a> {
 
     pub(crate) fn prepare(self) -> std::result::Result<Prepared<'a>, IgnoreReason> {
         Ok(match self {
-            Self::Files(paths) => Prepared::files(paths),
+            Self::Files(files) => Prepared::files(&files),
             Self::Image(bytes) => Prepared::image(bytes).map_err(|e| match e {
                 image::ImageError::Limits(_) => IgnoreReason::TooLarge,
                 _ => IgnoreReason::Unsupported,
@@ -200,7 +229,7 @@ pub(crate) struct Prepared<'a> {
     pub search: String,
     pub byte_size: usize,
     pub inline: Option<&'a str>,
-    pub payload: Option<&'a [u8]>,
+    pub payload: Option<Cow<'a, [u8]>>,
     pub rich: Option<&'a [u8]>,
     pub thumb: Option<Vec<u8>>,
 }
@@ -227,7 +256,7 @@ impl<'a> Prepared<'a> {
         if text.len() <= 16 * 1024 {
             item.inline = Some(text);
         } else {
-            item.payload = Some(text.as_bytes());
+            item.payload = Some(Cow::Borrowed(text.as_bytes()));
         }
         item
     }
@@ -244,25 +273,50 @@ impl<'a> Prepared<'a> {
         }
         item
     }
-    fn files(paths: &[String]) -> Self {
-        let names: Vec<_> = paths
-            .iter()
-            .map(|p| {
-                Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(p)
-            })
-            .collect();
+    fn files(files: &[FileItem<'_>]) -> Self {
+        let mut names = Vec::with_capacity(files.len());
+        let mut paths = Vec::with_capacity(files.len());
+        let mut ranges = Vec::with_capacity(files.len());
+        // One immutable payload keeps all original encodings under the card's GC lifetime.
+        let mut payload = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            paths.push(file.path);
+            if let Some(path) = file.path {
+                names.push(
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(path)
+                        .to_owned(),
+                );
+            }
+            ranges.push(file.image.map(|(bytes, format)| {
+                if file.path.is_none() {
+                    names.push(format!("Image-{}.{}", index + 1, format));
+                }
+                let offset = payload.len() as u64;
+                payload.extend_from_slice(bytes);
+                FileImage {
+                    blob_path: Default::default(),
+                    offset,
+                    length: bytes.len() as u64,
+                    format: format.into(),
+                }
+            }));
+        }
         let mut item = Self::new(
             CardMetadata::Files {
-                count: paths.len(),
-                first_name: preview(names[0]),
+                count: files.len(),
+                first_name: preview(&names[0]),
             },
             &names.join("\n"),
-            paths.iter().map(String::len).sum(),
+            paths.iter().flatten().map(|p| p.len()).sum::<usize>() + payload.len(),
         );
         item.meta["paths"] = serde_json::json!(paths);
+        if !payload.is_empty() {
+            item.meta["file_images"] = serde_json::json!(ranges);
+            item.payload = Some(Cow::Owned(payload));
+        }
         item
     }
     fn image(bytes: &'a [u8]) -> image::ImageResult<Self> {
@@ -276,7 +330,7 @@ impl<'a> Prepared<'a> {
             format: image.format.extensions_str()[0].into(),
         };
         let mut item = Self::new(meta, &format!("{width} × {height}"), bytes.len());
-        item.payload = Some(bytes);
+        item.payload = Some(Cow::Borrowed(bytes));
         item.thumb = Some(image.thumbnail()?);
         Ok(item)
     }

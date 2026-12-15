@@ -190,6 +190,105 @@ extension LiveCardArrivalTests {
     #expect(throws: (any Error).self) { try HotkeyShortcut.parse("v") }
 }
 
+@Test func containerFileExportsPreserveNamesOrderAndContents() async throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    let exports = FilePasteExports(library: root, directory: root.appendingPathComponent("exports"))
+    let files = ["Containers/AppA", "Containers-other", "Group Containers/AppB"].map {
+        root.appendingPathComponent($0).appendingPathComponent("同名 图片.gif")
+    }
+    for (index, file) in files.enumerated() {
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([UInt8(index)]).write(to: file)
+    }
+    let references = files.map { FileReference(path: $0.path, exists: true) }
+    let result = try await exports.prepare(references)
+    let urls = result.items.map(\.url)
+    #expect(result.directories.count == 2)
+    #expect(Set(urls).count == 3)
+    #expect(urls[1] == files[1])
+    for (index, url) in urls.enumerated() {
+        #expect(url.lastPathComponent == files[index].lastPathComponent)
+        #expect(try Data(contentsOf: url) == Data([UInt8(index)]))
+    }
+    try Data("edited".utf8).write(to: urls[0])
+    #expect(try Data(contentsOf: files[0]) == Data([0]))
+    await #expect(throws: PasteExecutor.Failure.fileAccessDenied) {
+        _ = try await exports.prepare(references + [.init(path: files[0].path + ".missing", exists: true)])
+    }
+    exports.removeExpired()
+    #expect(try manager.contentsOfDirectory(atPath: exports.directory.path).count == 2)
+    exports.removeExpired(now: .now.addingTimeInterval(25 * 3600))
+    #expect(try manager.contentsOfDirectory(atPath: exports.directory.path).isEmpty)
+    #expect(files.allSatisfy { manager.fileExists(atPath: $0.path) })
+}
+
+@MainActor @Test func deniedFileLeavesHistoryReadyForNextPaste() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let engine = f.store.engine
+    let file = f.store.dir.appendingPathComponent("restricted.gif")
+    guard case let .inserted(first) = try engine.ingest(snapshot: .init(
+        sourceAppId: "test", sourceAppName: "Test", files: [file.path]
+    )), case let .inserted(next) = try engine.ingest(snapshot: .init(
+        sourceAppId: "test", sourceAppName: "Test", text: "next"
+    )) else { Issue.record("expected two cards"); return }
+    try Data("fixture".utf8).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+    let executor = PasteExecutor(engine: engine, board: f.board, monitor: f.monitor, isTrusted: { false })
+    let vm = PanelViewModel(dataSource: PasteEngineBackend(engine: engine, dataDirectory: f.store.dir),
+                            appIcons: f.icons) { id, plain, target, isCurrent, dismiss in
+        try await executor.paste(id: id, asPlainText: plain, target: target, isCurrent: isCurrent, dismiss: dismiss)
+    }
+    vm.openPanel()
+    await vm.queryTask?.value
+    let version = f.board.changeCount
+    #expect(await vm.executePaste(id: first.id) == nil)
+    #expect(vm.lastHUDNotice == .fileAccessDenied)
+    #expect(vm.focusState.isVisible)
+    #expect(f.board.changeCount == version)
+    #expect(await vm.executePaste(id: next.id) == .copiedNeedsAccessibilityPermission)
+    #expect(f.board.string(forType: .string) == "next")
+}
+
+@MainActor @Test func unreadableFileDoesNotReplaceClipboardOrCommitPaste() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let first = f.store.dir.appendingPathComponent("first.txt")
+    let restricted = f.store.dir.appendingPathComponent("受限 GIF.gif")
+    for url in [first, restricted] { try Data("fixture".utf8).write(to: url) }
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: restricted.path)
+    try #require(!FileManager.default.isReadableFile(atPath: restricted.path))
+    guard case let .inserted(card) = try f.store.engine.ingest(snapshot: .init(
+        sourceAppId: "test", sourceAppName: "Test", files: [first.path, restricted.path]
+    )) else { Issue.record("缺少文件卡片"); return }
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+                                 isTrusted: { true }, frontmostPID: { 42 },
+                                 sendPaste: { Issue.record("不应发送粘贴快捷键") },
+                                 sendToTarget: { _ in Issue.record("不应发送 Stack 粘贴快捷键") })
+    try executor.copyText("保留原剪贴板")
+    let version = f.board.changeCount
+    await #expect(throws: PasteExecutor.Failure.fileAccessDenied) {
+        _ = try await executor.paste(id: card.id) { Issue.record("不应关闭面板") }
+    }
+    await #expect(throws: PasteExecutor.Failure.fileAccessDenied) {
+        _ = try await executor.pasteStack(id: card.id, target: 42, version: version,
+                                          isCurrent: { true }, onSent: { Issue.record("不应消费队列") })
+    }
+    #expect(f.board.changeCount == version)
+    #expect(f.board.string(forType: .string) == "保留原剪贴板")
+    _ = try await executor.paste(ids: [card.id], asPlainText: true, copyOnly: true,
+                                 target: nil, isCurrent: { true }) {}
+    #expect(f.board.string(forType: .string) == [first.path, restricted.path].joined(separator: "\n"))
+
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: restricted.path)
+    _ = try await executor.paste(ids: [card.id], asPlainText: false, copyOnly: true,
+                                 target: nil, isCurrent: { true }) {}
+    let urls = f.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+    #expect(urls == [first, restricted])
+}
+
 @MainActor @Test func fileImageAndURLFormats() async throws {
     let f = try Fixture()
     defer { f.clean() }
@@ -553,4 +652,176 @@ private func pendingPasteRespectsPanelFocus(interruption: PasteInterruption) asy
         #expect(sends == 0 && dismissals == 0)
     }
     #expect(model.focusState == expectedFocus)
+}
+
+@MainActor @Test func pairedFileImagesSurviveMissingAndUnreadableOriginals() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor, isTrusted: { false })
+    let gif = try #require(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7"))
+    let gifType = NSPasteboard.PasteboardType("com.compuserve.gif")
+    let paths = ["first.gif", "document.txt", "last.png"].map { f.store.dir.appendingPathComponent($0) }
+    let bytes = [gif, Data("original".utf8), pixel]
+    let originals = try paths.enumerated().map { index, url in
+        try bytes[index].write(to: url)
+        let item = NSPasteboardItem()
+        try #require(item.setString(url.absoluteString, forType: .fileURL))
+        return item
+    }
+    originals[0].setData(pixel, forType: .png)
+    originals[0].setData(gif, forType: gifType)
+    originals[2].setData(pixel, forType: .png)
+    f.board.clearContents()
+    try #require(f.board.writeObjects(originals))
+    guard case let .inserted(card) = try await f.monitor.poll() else { Issue.record("expected files"); return }
+    #expect(card.byteSize == UInt64(paths.reduce(gif.count + pixel.count) { $0 + $1.path.utf8.count }))
+    _ = try await executor.paste(id: card.id) {}
+    #expect(f.board.pasteboardItems?.compactMap { $0.string(forType: .fileURL) } == paths.map(\.absoluteString))
+    try FileManager.default.removeItem(at: paths[0])
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: paths[2].path)
+    #expect(try await executor.paste(id: card.id) {} == .copiedNeedsAccessibilityPermission)
+    let restored = try #require(f.board.pasteboardItems)
+    try #require(restored.count == 3)
+    #expect(restored[0].data(forType: gifType) == gif)
+    #expect(!restored[0].types.contains(.png))
+    #expect(!restored[1].types.contains(.png))
+    #expect(restored[2].data(forType: .png) == pixel)
+    for (index, item) in restored.enumerated() {
+        let url = try #require(item.string(forType: .fileURL).flatMap { URL(string: $0) })
+        if index != 1 {
+            try #require(url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL == FilePasteExports.shared.directory.standardizedFileURL)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            #expect(url.lastPathComponent == paths[index].lastPathComponent)
+            #expect(try Data(contentsOf: url) == bytes[index])
+        } else {
+            #expect(url == paths[index])
+        }
+    }
+}
+
+@MainActor @Test func weComPNGWithTIFFPixelsPastesAsPNG() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let original = f.store.dir.appendingPathComponent("企业微信.PNG")
+    try pixel.write(to: original)
+    let tiff = try #require(NSImage(data: pixel)?.tiffRepresentation)
+    try f.write([(.fileURL, Data(original.absoluteString.utf8)), (.tiff, tiff)])
+    guard case let .inserted(card) = try await f.monitor.poll() else { Issue.record("expected file"); return }
+    guard case let .files(files) = try f.store.engine.loadItemDetail(id: card.id) else {
+        Issue.record("expected file details"); return
+    }
+    #expect(files.first?.image?.format == "tiff")
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor, isTrusted: { false })
+    let png = try firstFramePng(bytes: tiff)
+    _ = try await executor.paste(id: card.id) {}
+    #expect(f.board.string(forType: .fileURL) == original.absoluteString)
+    #expect(f.board.data(forType: .png) == png)
+    #expect(try Data(contentsOf: original) == pixel)
+
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: original.path)
+    let outcome = try await executor.paste(ids: [card.id], asPlainText: false, copyOnly: true,
+                                           target: nil, isCurrent: { true }) {}
+    #expect(outcome == .copied)
+    let item = try #require(f.board.pasteboardItems?.first)
+    let url = try #require(item.string(forType: .fileURL).flatMap { URL(string: $0) })
+    try #require(url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL == FilePasteExports.shared.directory.standardizedFileURL)
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    #expect(url.lastPathComponent == original.lastPathComponent)
+    #expect(item.types.contains(.png))
+    #expect(!item.types.contains(.tiff))
+    #expect(item.data(forType: .png) == png)
+    #expect(try Data(contentsOf: url) == png)
+}
+
+@MainActor @Test func gifUsesOriginalClipboardThenRestoresTIFFAsStaticPNG() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let original = f.store.dir.appendingPathComponent("QQ.GIF")
+    let gif = try #require(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7"))
+    try gif.write(to: original)
+    let tiff = try #require(NSImage(data: pixel)?.tiffRepresentation)
+    let vendor = NSPasteboard.PasteboardType("test.vendor.original")
+    try f.write([(.fileURL, Data(original.absoluteString.utf8)), (.tiff, tiff), (vendor, Data([42]))])
+    guard case let .inserted(card) = try await f.monitor.poll() else { Issue.record("expected GIF"); return }
+    #expect(card.byteSize == UInt64(original.path.utf8.count + tiff.count))
+    var sent = 0
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+                                 isTrusted: { true }, frontmostPID: { 42 }, sendPaste: { sent += 1 })
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: original.path)
+    let version = f.board.changeCount
+    #expect(try await executor.paste(id: card.id) {} == .pasted)
+    #expect(f.board.changeCount == version)
+    #expect(f.board.data(forType: vendor) == Data([42]))
+    try f.write([(.string, Data("new".utf8))])
+    #expect(try await executor.paste(id: card.id) {} == .pastedStaticPreview)
+    #expect(sent == 2)
+    let url = try #require(f.board.string(forType: .fileURL).flatMap { URL(string: $0) })
+    try #require(url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL == FilePasteExports.shared.directory.standardizedFileURL)
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    #expect(url.lastPathComponent == "QQ.png")
+    let png = try Data(contentsOf: url)
+    #expect(png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]))
+    #expect(f.board.data(forType: .png) == png)
+    #expect(f.board.pasteboardItems?.first?.types.contains(.init("com.compuserve.gif")) == false)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: original.path)
+    #expect(try await executor.paste(id: card.id) {} == .pasted)
+    #expect(f.board.string(forType: .fileURL) == original.absoluteString)
+    #expect(f.board.pasteboardItems?.first?.types.contains(.tiff) == false)
+    #expect(try Data(contentsOf: original) == gif)
+}
+
+@MainActor @Test func staticPreviewCannotReplaceAnotherItemsFile() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor, isTrusted: { false })
+    let file = NSPasteboardItem()
+    file.setString(f.store.dir.appendingPathComponent("missing.png").absoluteString, forType: .fileURL)
+    let other = NSPasteboardItem()
+    other.setData(pixel, forType: .png)
+    f.board.clearContents()
+    try #require(f.board.writeObjects([file, other]))
+    guard case let .inserted(batch) = try await f.monitor.poll() else { Issue.record("expected separate items"); return }
+    guard case let .files(references) = try f.store.engine.loadItemDetail(id: batch.id) else {
+        Issue.record("expected mixed files"); return
+    }
+    try #require(references.count == 2)
+    #expect(references[0].image == nil)
+    #expect(references[1].path == nil)
+    #expect(references[1].image?.format == "png")
+    let version = f.board.changeCount
+    #expect(try await executor.paste(id: batch.id) {} == .missingFiles)
+    #expect(f.board.changeCount == version)
+}
+
+@MainActor @Test func mixedFileAndPathlessImagePasteTogetherAfterDeletion() async throws {
+    let f = try Fixture()
+    defer { f.clean() }
+    let gif = try #require(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7"))
+    let gifType = NSPasteboard.PasteboardType("com.compuserve.gif")
+    let file = f.store.dir.appendingPathComponent("Plio-Multi-Test.gif")
+    try gif.write(to: file)
+    let first = NSPasteboardItem()
+    first.setString(file.absoluteString, forType: .fileURL)
+    first.setData(pixel, forType: .png)
+    first.setData(gif, forType: gifType)
+    let second = NSPasteboardItem()
+    second.setData(pixel, forType: .png)
+    f.board.clearContents()
+    try #require(f.board.writeObjects([first, second]))
+    guard case let .inserted(card) = try await f.monitor.poll() else { Issue.record("expected files"); return }
+    try FileManager.default.removeItem(at: file)
+    let executor = PasteExecutor(engine: f.store.engine, board: f.board, monitor: f.monitor,
+                                 isTrusted: { false })
+    #expect(try await executor.paste(id: card.id) {} == .copiedNeedsAccessibilityPermission)
+    let items = try #require(f.board.pasteboardItems)
+    try #require(items.count == 2)
+    for (index, item) in items.enumerated() {
+        let url = try #require(item.string(forType: .fileURL).flatMap { URL(string: $0) })
+        try #require(url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL == FilePasteExports.shared.directory.standardizedFileURL)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let expected = index == 0 ? gif : pixel
+        #expect(url.lastPathComponent == (index == 0 ? file.lastPathComponent : "Image-2.png"))
+        #expect(try Data(contentsOf: url) == expected)
+        #expect(item.data(forType: index == 0 ? gifType : .png) == expected)
+    }
 }

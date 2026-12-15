@@ -10,6 +10,8 @@ internal static class ClipboardFormats
 {
     internal const uint Unicode = 13, FileDrop = 15, Dib = 8, DibV5 = 17;
     internal static readonly uint Png = RegisterClipboardFormatW("PNG");
+    internal static readonly uint Gif = RegisterClipboardFormatW("GIF");
+    private static readonly uint MimeGif = RegisterClipboardFormatW("image/gif");
     internal static readonly uint Html = RegisterClipboardFormatW("HTML Format");
     internal static readonly uint Rtf = RegisterClipboardFormatW("Rich Text Format");
     internal static readonly uint Url = RegisterClipboardFormatW("UniformResourceLocatorW");
@@ -58,13 +60,14 @@ internal static class ClipboardFormats
         finally { Access.Release(); }
     }
 
-    private static byte[]? Bytes(uint format, long limit)
+    private static byte[]? Bytes(uint format, long limit, bool optional = false)
     {
         if (!IsClipboardFormatAvailable(format)) return null;
         var handle = GetClipboardData(format);
         if (handle == 0) return null;
         var size = (long)GlobalSize(handle);
         if (size <= 0) return null;
+        if (optional && size > limit) return null;
         if (size > limit || size > int.MaxValue) throw new InvalidDataException("单条内容超过体积上限。");
         var memory = GlobalLock(handle);
         if (memory == 0) return null;
@@ -124,33 +127,52 @@ internal static class ClipboardFormats
                 throw new PrivateCopyException();
 
             files = Files(limit);
-            if (files.Length == 0)
+            // A file list and the bitmap are separate clipboard formats. Only
+            // a single image path can be paired with the shared bitmap.
+            var ext = files.Length == 1 ? Path.GetExtension(files[0]).ToLowerInvariant() : null;
+            var paired = ext is ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp" or ".tif" or ".tiff" or ".ico";
+            if (paired) limit -= Encoding.UTF8.GetByteCount(files[0]);
+            if (files.Length == 0 || (paired && limit > 0))
             {
-                data = Bytes(Png, limit) ?? Bytes(MimePng, limit);
+                if (ext == ".gif") data = Bytes(Gif, limit, true) ?? Bytes(MimeGif, limit, true);
+                data ??= Bytes(Png, limit, paired) ?? Bytes(MimePng, limit, paired);
                 if (data is null)
                 {
                     // A raw screenshot can be much larger than its encoded PNG.
-                    data = Bytes(DibV5, Images.MaxBytes) ?? Bytes(Dib, Images.MaxBytes);
+                    data = Bytes(DibV5, Images.MaxBytes, paired) ?? Bytes(Dib, Images.MaxBytes, paired);
                     dib = data != null;
                 }
-                if (data is null)
+            }
+            if (files.Length == 0 && data is null)
+            {
+                text = DecodeText(Bytes(Unicode, limit * 2 + 2) ?? Bytes(Url, limit * 2 + 2));
+                if (string.IsNullOrEmpty(text)) return null;
+                if ((data = Bytes(Rtf, limit)) != null) rich = "rtf";
+                else if ((data = Bytes(Html, limit)) != null) rich = "html";
+                if (data != null)
                 {
-                    text = DecodeText(Bytes(Unicode, limit * 2 + 2) ?? Bytes(Url, limit * 2 + 2));
-                    if (string.IsNullOrEmpty(text)) return null;
-                    if ((data = Bytes(Rtf, limit)) != null) rich = "rtf";
-                    else if ((data = Bytes(Html, limit)) != null) rich = "html";
-                    if (data != null)
-                    {
-                        // GlobalSize includes allocator padding. Retain one terminator.
-                        var n = data.Length;
-                        while (n > 1 && data[n - 1] == 0 && data[n - 2] == 0) n--;
-                        if (n < data.Length) Array.Resize(ref data, n);
-                    }
+                    // GlobalSize includes allocator padding. Retain one terminator.
+                    var n = data.Length;
+                    while (n > 1 && data[n - 1] == 0 && data[n - 2] == 0) n--;
+                    if (n < data.Length) Array.Resize(ref data, n);
                 }
             }
         }
         finally { Close(); }
-        if (dib) data = Images.PngFromDib(data!);
+        if (dib)
+        {
+            try
+            {
+                data = Images.PngFromDib(data!);
+                if (files.Length != 0 && data.LongLength > limit) data = null;
+            }
+            catch (Exception ex) when (files.Length != 0 && ex is InvalidDataException or IOException
+                or FormatException or NotSupportedException or ArgumentException or COMException)
+            {
+                // An unusable optional bitmap must not discard a valid file list.
+                data = null;
+            }
+        }
         return new(state.ClearGeneration, source.Id, source.Name, text, rich, files, concealed, transient, data);
     }
 

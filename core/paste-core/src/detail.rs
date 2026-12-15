@@ -56,7 +56,7 @@ impl Stored {
 
 pub(crate) enum Snapshot {
     Ready(ItemDetail),
-    Paths(Vec<String>),
+    Paths(Vec<FileReference>),
 }
 
 impl Snapshot {
@@ -66,23 +66,27 @@ impl Snapshot {
     ) -> Result<ItemDetail> {
         match self {
             Self::Ready(item) => Ok(item),
-            Self::Paths(paths) => Ok(ItemDetail::Files {
-                files: paths
-                    .into_iter()
-                    .map(|path| {
-                        // An unresolvable path only invalidates that entry. A denied
-                        // or interrupted read tells us nothing about its existence.
-                        let exists = match probe(Path::new(&path)) {
-                            Ok(exists) => exists,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => false,
-                            #[cfg(unix)]
-                            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => false,
-                            Err(e) => return Err(e),
-                        };
-                        Ok(FileReference { path, exists })
-                    })
-                    .collect::<std::io::Result<_>>()?,
-            }),
+            Self::Paths(mut files) => {
+                for file in &mut files {
+                    let Some(path) = &file.path else { continue };
+                    // An unresolvable path only invalidates that entry. A denied
+                    // or interrupted read tells us nothing about its existence.
+                    file.exists = match probe(Path::new(path)) {
+                        Err(e)
+                            if file.image.is_some()
+                                && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            false
+                        }
+                        Ok(exists) => exists,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => false,
+                        #[cfg(unix)]
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => false,
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                Ok(ItemDetail::Files { files })
+            }
         }
     }
 }
@@ -144,17 +148,33 @@ fn decode(data: &Stored, meta: CardMetadata, blobs: &Blobs) -> Result<Snapshot> 
             favicon_blob_hash,
             ..
         } => link_detail(data, blobs, title, favicon_blob_hash),
-        CardMetadata::Files { .. } => return file_paths(&data.meta),
+        CardMetadata::Files { .. } => return file_paths(data, blobs),
     }?;
     Ok(Snapshot::Ready(ready))
 }
 
-fn file_paths(json: &str) -> Result<Snapshot> {
+fn file_paths(data: &Stored, blobs: &Blobs) -> Result<Snapshot> {
     #[derive(serde::Deserialize)]
     struct Paths {
-        paths: Vec<String>,
+        paths: Vec<Option<String>>,
+        #[serde(default)]
+        file_images: Vec<Option<FileImage>>,
     }
-    Ok(Snapshot::Paths(serde_json::from_str::<Paths>(json)?.paths))
+    let Paths { paths, file_images } = serde_json::from_str(&data.meta)?;
+    let mut images = file_images.into_iter();
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut image = images.next().flatten();
+        if let Some(image) = &mut image {
+            image.blob_path = data.payload_path(blobs)?;
+        }
+        files.push(FileReference {
+            path,
+            exists: false,
+            image,
+        });
+    }
+    Ok(Snapshot::Paths(files))
 }
 
 fn link_detail(
@@ -181,7 +201,11 @@ mod tests {
 
     #[test]
     fn a_denied_probe_is_not_a_missing_file() {
-        let paths = Snapshot::Paths(vec!["/restricted/report".into()]);
+        let paths = Snapshot::Paths(vec![FileReference {
+            path: Some("/restricted/report".into()),
+            exists: false,
+            image: None,
+        }]);
         let result = paths.resolve(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
         assert!(
             matches!(result, Err(PasteError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
@@ -271,7 +295,7 @@ mod tests {
         let engine = PasteEngine::open(dir.path(), "test", None).unwrap();
         let IngestResult::Inserted(card) = engine
             .ingest(RawClipboardSnapshot {
-                files: vec!["/slow/volume/test".into()],
+                files: vec![Some("/slow/volume/test".into())],
                 ..Default::default()
             })
             .unwrap()
@@ -310,7 +334,8 @@ mod tests {
                 reader.join().unwrap().unwrap(),
                 ItemDetail::Files {
                     files: vec![FileReference {
-                        path: "/slow/volume/test".into(),
+                        path: Some("/slow/volume/test".into()),
+                        image: None,
                         exists: false
                     }]
                 }
