@@ -240,7 +240,8 @@ struct GlassDeckView: View {
 
     private var moreMenuButton: some View {
         Button {
-            let menu = moreMenu()
+            // A fresh snapshot per click, so a late action never applies to a different selection.
+            let menu = NSHostingMenu(rootView: moreMenuItems)
             // Leave the SwiftUI button action before AppKit starts menu tracking.
             Task { @MainActor [moreMenuAnchor] in moreMenuAnchor.popUp(menu) }
         } label: {
@@ -262,25 +263,24 @@ struct GlassDeckView: View {
         .accessibilityLabel("更多操作")
     }
 
-    /// A fresh snapshot per click, so a late action never applies to a different selection.
-    private func moreMenu() -> NSMenu {
-        let menu = NSMenu()
-        for actions in viewModel.batchActionGroups {
-            for action in actions { menu.addItem(CardMenuItem(action.title, action: action.perform)) }
-            menu.addItem(.separator())
+    @ViewBuilder
+    private var moreMenuItems: some View {
+        ForEach(viewModel.batchActionGroups, id: \.first?.title) { actions in
+            ForEach(actions, id: \.title) { action in
+                Button(action.title, role: action.destructive ? .destructive : nil, action: action.perform)
+            }
+            Divider()
         }
         if viewModel.isPaused {
-            menu.addItem(CardMenuItem("恢复记录") { [viewModel] in viewModel.resumeCapture() })
+            Button("恢复记录") { viewModel.resumeCapture() }
         } else {
-            menu.addItem(CardMenuItem("暂停记录") { [viewModel] in viewModel.onPauseCapture() })
+            Button("暂停记录") { viewModel.onPauseCapture() }
         }
-        menu.addItem(CardMenuItem("设置…") { [viewModel] in viewModel.onOpenSettings() })
-        menu.addItem(.separator())
-        let confirmClear = $confirmClear
-        menu.addItem(CardMenuItem("清空历史记录") { confirmClear.wrappedValue = true })
-        menu.addItem(.separator())
-        menu.addItem(CardMenuItem("退出 Plio") { NSApp.terminate(nil) })
-        return menu
+        Button("设置…") { viewModel.onOpenSettings() }
+        Divider()
+        Button("清空历史记录", role: .destructive) { confirmClear = true }
+        Divider()
+        Button("退出 Plio") { NSApp.terminate(nil) }
     }
 
     var canActivateSearch: Bool {
